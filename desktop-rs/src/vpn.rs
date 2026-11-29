@@ -1471,6 +1471,8 @@ struct RunningEngine {
     worker: Option<Child>,
     worker_pid: Option<u32>,
     macos_helper: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    linux_helper: bool,
     running_config: Value,
     proxy_mode: bool,
     block_only: bool,
@@ -1490,10 +1492,40 @@ impl RunningEngine {
             let _ = tokio::task::spawn_blocking(stop_macos_helper_tunnel).await;
             return;
         }
+        if self.linux_helper {
+            self.linux_helper = false;
+            self.worker_pid = None;
+            #[cfg(target_os = "linux")]
+            let _ = tokio::task::spawn_blocking(linux_helper::stop_tunnel).await;
+            return;
+        }
         let child_opt = self.worker.take();
         let pid_opt = self.worker_pid.take().or_else(read_core_pid_file);
         if child_opt.is_some() || pid_opt.is_some() {
             stop_worker_process(child_opt, pid_opt).await;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VpnRuntimeSnapshot {
+    pub status: String,
+    pub mode: String,
+    pub proxy_addr: String,
+    pub device: String,
+    pub connected_since: Option<Instant>,
+    pub last_error: String,
+}
+
+impl Default for VpnRuntimeSnapshot {
+    fn default() -> Self {
+        Self {
+            status: "disconnected".to_string(),
+            mode: "tun".to_string(),
+            proxy_addr: format!("127.0.0.1:{PROXY_PORT}"),
+            device: default_tun_device().to_string(),
+            connected_since: None,
+            last_error: String::new(),
         }
     }
 }
@@ -1507,6 +1539,7 @@ pub struct VpnManager {
     stats_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     speedtest_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     last_connect_opts: Arc<Mutex<Option<String>>>,
+    runtime_state: Arc<Mutex<VpnRuntimeSnapshot>>,
     connect_gen: Arc<AtomicU64>,
     send_js: Arc<dyn Fn(String) + Send + Sync>,
 }
@@ -1530,6 +1563,7 @@ impl VpnManager {
             stats_cancel: Arc::new(Mutex::new(None)),
             speedtest_cancel: Arc::new(Mutex::new(None)),
             last_connect_opts: Arc::new(Mutex::new(None)),
+            runtime_state: Arc::new(Mutex::new(VpnRuntimeSnapshot::default())),
             connect_gen: Arc::new(AtomicU64::new(0)),
             send_js,
         }
@@ -1540,7 +1574,51 @@ impl VpnManager {
     }
 
     pub fn emit_vpn(&self, payload: Value) {
+        if let Some(st) = payload.get("state").and_then(Value::as_str)
+            && let Ok(mut snap) = self.runtime_state.lock()
+        {
+            match st {
+                "connected" | "switched" | "blocking" => {
+                    snap.status = "connected".to_string();
+                    snap.connected_since.get_or_insert_with(Instant::now);
+                    snap.last_error.clear();
+                    if let Some(mode) = payload.get("mode").and_then(Value::as_str) {
+                        snap.mode = mode.to_string();
+                    }
+                    if let Some(addr) = payload.get("proxyAddr").and_then(Value::as_str) {
+                        snap.proxy_addr = addr.to_string();
+                    }
+                    if let Some(dev) = payload.get("device").and_then(Value::as_str) {
+                        snap.device = dev.to_string();
+                    }
+                }
+                "connecting" => {
+                    snap.status = "connecting".to_string();
+                }
+                "off" | "disconnected" | "dropped" => {
+                    snap.status = "disconnected".to_string();
+                    snap.connected_since = None;
+                }
+                "error" => {
+                    snap.status = "disconnected".to_string();
+                    snap.connected_since = None;
+                    snap.last_error = payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Ошибка запуска туннеля")
+                        .to_string();
+                }
+                _ => {}
+            }
+        }
         self.emit(format!("vpn:{payload}"));
+    }
+
+    pub fn runtime_snapshot(&self) -> VpnRuntimeSnapshot {
+        self.runtime_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     #[allow(dead_code)]
@@ -3707,6 +3785,16 @@ impl VpnManager {
                     if bx.reload_in_place(&cfg_val).await.is_ok() {
                         reloaded = true;
                     }
+                } else if eng.linux_helper {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let cfg_c = cfg_path.clone();
+                        reloaded = tokio::task::spawn_blocking(move || {
+                            linux_helper::reload_tunnel(&cfg_c)
+                        })
+                        .await
+                        .unwrap_or(false);
+                    }
                 } else if eng.worker.is_some() || eng.worker_pid.is_some() || eng.macos_helper {
                     let body = json!({ "path": cfg_path.to_string_lossy() }).to_string();
                     if let Ok((status, _)) = clash_api_request(
@@ -3726,6 +3814,14 @@ impl VpnManager {
                     let _ =
                         clash_api_request(API_PORT, &self.secret, "DELETE", "/connections", None)
                             .await;
+                    let _ = clash_api_request(
+                        API_PORT,
+                        &self.secret,
+                        "POST",
+                        "/tachyon/dns/flush",
+                        None,
+                    )
+                    .await;
                     let prev_has_node = eng.has_node;
                     eng.running_config = cfg_val;
                     eng.has_node = has_node;
@@ -3804,6 +3900,7 @@ impl VpnManager {
         let mut started_worker: Option<Child> = None;
         let mut started_worker_pid: Option<u32> = None;
         let mut started_macos_helper = false;
+        let mut started_linux_helper = false;
 
         // On Windows/macOS/Linux, opening a TUN adapter (Wintun / utun / /dev/net/tun)
         // requires administrator/root privileges. Note that `core_runtime::inbound::tun::Tun::bind`
@@ -3829,6 +3926,7 @@ impl VpnManager {
                                 started_worker = w.child;
                                 started_worker_pid = w.pid;
                                 started_macos_helper = w.macos_helper;
+                                started_linux_helper = w.linux_helper;
                             }
                             Err(elev_err) => {
                                 self.emit_vpn(json!({
@@ -3861,6 +3959,7 @@ impl VpnManager {
                                 started_worker = w.child;
                                 started_worker_pid = w.pid;
                                 started_macos_helper = w.macos_helper;
+                                started_linux_helper = w.linux_helper;
                             }
                             Err(elev_err) => {
                                 self.emit_vpn(json!({
@@ -3888,6 +3987,7 @@ impl VpnManager {
                     started_worker = w.child;
                     started_worker_pid = w.pid;
                     started_macos_helper = w.macos_helper;
+                    started_linux_helper = w.linux_helper;
                 }
                 Err(elev_err) => {
                     self.emit_vpn(json!({
@@ -3905,6 +4005,7 @@ impl VpnManager {
                 worker: started_worker,
                 worker_pid: started_worker_pid,
                 macos_helper: started_macos_helper,
+                linux_helper: started_linux_helper,
                 running_config: cfg_val,
                 proxy_mode: opts.proxy_mode,
                 block_only: opts.block_only,
@@ -3925,6 +4026,7 @@ impl VpnManager {
                 worker: started_worker,
                 worker_pid: started_worker_pid,
                 macos_helper: started_macos_helper,
+                linux_helper: started_linux_helper,
                 running_config: cfg_val,
                 proxy_mode: opts.proxy_mode,
                 block_only: opts.block_only,
@@ -6251,7 +6353,9 @@ fn apply_self_binary_update(
             let staged_q = staged.to_string_lossy().replace('\'', "'\\''");
             let exe_q = exe_path.to_string_lossy().replace('\'', "'\\''");
             let sh_cmd = format!(
-                "install -m 755 '{staged_q}' '{exe_q}' && (command -v setcap >/dev/null 2>&1 && setcap cap_net_admin,cap_net_raw+eip '{exe_q}' || true)"
+                "install -m 755 '{staged_q}' '{exe_q}' && {{ \
+                 SETCAP=$(command -v setcap 2>/dev/null || ([ -x /usr/sbin/setcap ] && echo /usr/sbin/setcap) || ([ -x /sbin/setcap ] && echo /sbin/setcap) || true); \
+                 [ -n \"$SETCAP\" ] && \"$SETCAP\" cap_net_admin,cap_net_raw+eip '{exe_q}' || true; }}"
             );
             let status = Command::new("pkexec")
                 .args(["sh", "-c", &sh_cmd])
@@ -6721,11 +6825,158 @@ struct SpawnedWorker {
     child: Option<Child>,
     pid: Option<u32>,
     macos_helper: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    linux_helper: bool,
+}
+
+#[cfg(unix)]
+pub fn fix_data_dir_files_ownership(data_dir: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let Ok(c_dir) = CString::new(data_dir.as_os_str().as_bytes()) else {
+        return;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::stat(c_dir.as_ptr(), &mut st) } != 0 || st.st_uid == 0 {
+        return;
+    }
+    for name in [
+        "core.pid",
+        "core.err",
+        "tachyon-core.log",
+        "cache.db",
+        "cache.db-wal",
+        "cache.db-shm",
+    ] {
+        let p = data_dir.join(name);
+        if p.exists()
+            && let Ok(c_file) = CString::new(p.as_os_str().as_bytes())
+        {
+            unsafe {
+                let _ = libc::chown(c_file.as_ptr(), st.st_uid, st.st_gid);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn sanitize_helper_root_config(root: &mut Value, base_dir: &Path) -> Result<(), String> {
+    let base_str = base_dir.to_string_lossy();
+    let is_under_base = |raw: &str| -> bool {
+        let p = Path::new(raw);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        p.starts_with(base_dir)
+    };
+    if let Some(log_obj) = root.get_mut("log").and_then(Value::as_object_mut) {
+        let safe_log = base_dir.join("tachyon-core.log");
+        let keep = log_obj
+            .get("output")
+            .and_then(Value::as_str)
+            .is_some_and(is_under_base);
+        if !keep {
+            log_obj.insert("output".to_string(), json!(safe_log.to_string_lossy()));
+        }
+    }
+    if let Some(exp) = root.get_mut("experimental").and_then(Value::as_object_mut) {
+        if let Some(ca) = exp.get_mut("clash_api").and_then(Value::as_object_mut) {
+            let port = ca
+                .get("external_controller")
+                .and_then(Value::as_str)
+                .and_then(|s| s.rsplit_once(':'))
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .filter(|&p| p >= 1024)
+                .unwrap_or(API_PORT);
+            ca.insert(
+                "external_controller".to_string(),
+                json!(format!("127.0.0.1:{port}")),
+            );
+        }
+        if let Some(cf) = exp.get_mut("cache_file").and_then(Value::as_object_mut) {
+            let keep = cf
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(is_under_base);
+            if !keep {
+                cf.insert("path".to_string(), json!(format!("{base_str}/cache.db")));
+            }
+        }
+    }
+    if let Some(inbounds) = root.get_mut("inbounds").and_then(Value::as_array_mut) {
+        for ib in inbounds {
+            if let Some(obj) = ib.as_object_mut()
+                && obj.get("type").and_then(Value::as_str) != Some("tun")
+            {
+                let port = obj.get("listen_port").and_then(Value::as_u64).unwrap_or(0);
+                if !(1024..=65535).contains(&port) {
+                    return Err("Недопустимый порт прослушивания в конфиге".to_string());
+                }
+                let listen = obj
+                    .get("listen")
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1");
+                if listen != "127.0.0.1" && listen != "0.0.0.0" {
+                    obj.insert("listen".to_string(), json!("127.0.0.1"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn load_and_validate_helper_config(
+    cfg_str: &str,
+    peer_uid: u32,
+) -> Result<(Value, PathBuf), String> {
+    use std::ffi::OsStr;
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let canon = fs::canonicalize(cfg_str)
+        .map_err(|e| format!("Не найден файл конфигурации {cfg_str}: {e}"))?;
+    if canon.file_name() != Some(OsStr::new("config.json")) {
+        return Err("Недопустимое имя файла конфигурации".to_string());
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&canon)
+        .map_err(|e| format!("Не удалось открыть файл конфигурации: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Не удалось прочитать метаданные конфига: {e}"))?;
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return Err("Некорректный размер файла конфигурации".to_string());
+    }
+    if peer_uid != 0 && meta.uid() != peer_uid {
+        return Err("Доступ к файлу конфигурации запрещён".to_string());
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("Ошибка чтения конфигурации: {e}"))?;
+    core_config::check_str(&raw).map_err(|e| format!("Ошибка валидации конфигурации: {e}"))?;
+    let mut root: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Ошибка разбора JSON конфигурации: {e}"))?;
+    let base_dir = canon
+        .parent()
+        .ok_or_else(|| "Некорректный каталог конфигурации".to_string())?
+        .to_path_buf();
+    sanitize_helper_root_config(&mut root, &base_dir)?;
+    let sanitized = serde_json::to_string(&root)
+        .map_err(|e| format!("Ошибка сериализации конфигурации: {e}"))?;
+    core_config::check_str(&sanitized)
+        .map_err(|e| format!("Ошибка валидации конфигурации: {e}"))?;
+    Ok((root, base_dir))
 }
 
 #[cfg(target_os = "macos")]
 mod macos_helper {
-    use std::ffi::OsStr;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::MetadataExt;
@@ -7153,112 +7404,12 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
         exit_after
     }
 
-    fn sanitize_root_config(root: &mut Value, base_dir: &Path) -> Result<(), String> {
-        let base_str = base_dir.to_string_lossy();
-        let is_under_base = |raw: &str| -> bool {
-            let p = Path::new(raw);
-            if p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return false;
-            }
-            p.starts_with(base_dir)
-        };
-        if let Some(log_obj) = root.get_mut("log").and_then(Value::as_object_mut) {
-            let safe_log = base_dir.join("tachyon-core.log");
-            let keep = log_obj
-                .get("output")
-                .and_then(Value::as_str)
-                .is_some_and(is_under_base);
-            if !keep {
-                log_obj.insert("output".to_string(), json!(safe_log.to_string_lossy()));
-            }
-        }
-        if let Some(exp) = root.get_mut("experimental").and_then(Value::as_object_mut) {
-            if let Some(ca) = exp.get_mut("clash_api").and_then(Value::as_object_mut) {
-                let port = ca
-                    .get("external_controller")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.rsplit_once(':'))
-                    .and_then(|(_, p)| p.parse::<u16>().ok())
-                    .filter(|&p| p >= 1024)
-                    .unwrap_or(super::API_PORT);
-                ca.insert(
-                    "external_controller".to_string(),
-                    json!(format!("127.0.0.1:{port}")),
-                );
-            }
-            if let Some(cf) = exp.get_mut("cache_file").and_then(Value::as_object_mut) {
-                let keep = cf
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_under_base);
-                if !keep {
-                    cf.insert("path".to_string(), json!(format!("{base_str}/cache.db")));
-                }
-            }
-        }
-        if let Some(inbounds) = root.get_mut("inbounds").and_then(Value::as_array_mut) {
-            for ib in inbounds {
-                if let Some(obj) = ib.as_object_mut()
-                    && obj.get("type").and_then(Value::as_str) != Some("tun")
-                {
-                    let port = obj.get("listen_port").and_then(Value::as_u64).unwrap_or(0);
-                    if port < 1024 || port > 65535 {
-                        return Err("Недопустимый порт прослушивания в конфиге".to_string());
-                    }
-                    let listen = obj
-                        .get("listen")
-                        .and_then(Value::as_str)
-                        .unwrap_or("127.0.0.1");
-                    if listen != "127.0.0.1" && listen != "0.0.0.0" {
-                        obj.insert("listen".to_string(), json!("127.0.0.1"));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     async fn start_from_path(
         cfg_str: &str,
         peer_uid: u32,
         engine: &Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
     ) -> Result<(), String> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let canon = fs::canonicalize(cfg_str)
-            .map_err(|e| format!("Не найден файл конфигурации {cfg_str}: {e}"))?;
-        if canon.file_name() != Some(OsStr::new("config.json")) {
-            return Err("Недопустимое имя файла конфигурации".to_string());
-        }
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&canon)
-            .map_err(|e| format!("Не удалось открыть файл конфигурации: {e}"))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("Не удалось прочитать метаданные конфига: {e}"))?;
-        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
-            return Err("Некорректный размер файла конфигурации".to_string());
-        }
-        if peer_uid != 0 && meta.uid() != peer_uid {
-            return Err("Доступ к файлу конфигурации запрещён".to_string());
-        }
-        let mut raw = String::new();
-        file.read_to_string(&mut raw)
-            .map_err(|e| format!("Ошибка чтения конфигурации: {e}"))?;
-        core_config::check_str(&raw).map_err(|e| format!("Ошибка валидации конфигурации: {e}"))?;
-        let mut root: Value = serde_json::from_str(&raw)
-            .map_err(|e| format!("Ошибка разбора JSON конфигурации: {e}"))?;
-        let base_dir = canon
-            .parent()
-            .ok_or_else(|| "Некорректный каталог конфигурации".to_string())?;
-        sanitize_root_config(&mut root, base_dir)?;
-        let sanitized = serde_json::to_string(&root)
-            .map_err(|e| format!("Ошибка сериализации конфигурации: {e}"))?;
-        core_config::check_str(&sanitized)
-            .map_err(|e| format!("Ошибка валидации конфигурации: {e}"))?;
+        let (root, _base_dir) = super::load_and_validate_helper_config(cfg_str, peer_uid)?;
 
         let prev = engine.lock().await.take();
         if let Some(mut old) = prev {
@@ -7275,6 +7426,514 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
         *engine.lock().await = Some(bx);
         Ok(())
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct LinuxHelperArgs {
+    socket_path: PathBuf,
+    owner_uid: u32,
+    parent_pid: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_helper_args(args: &[String]) -> Result<LinuxHelperArgs, String> {
+    let mut socket_path: Option<PathBuf> = None;
+    let mut owner_uid: Option<u32> = None;
+    let mut parent_pid: Option<u32> = None;
+    let mut i = 0;
+    while i + 1 < args.len() {
+        match args[i].as_str() {
+            "--socket" => {
+                socket_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--owner-uid" => {
+                owner_uid = args[i + 1].trim().parse::<u32>().ok();
+                i += 2;
+            }
+            "--parent-pid" => {
+                parent_pid = args[i + 1].trim().parse::<u32>().ok().filter(|&p| p > 0);
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    let sock = socket_path
+        .filter(|p| p.is_absolute() && p.file_name().is_some())
+        .ok_or_else(|| "missing or invalid --socket".to_string())?;
+    let uid = owner_uid.ok_or_else(|| "missing or invalid --owner-uid".to_string())?;
+    let ppid = parent_pid.ok_or_else(|| "missing or invalid --parent-pid".to_string())?;
+    Ok(LinuxHelperArgs {
+        socket_path: sock,
+        owner_uid: uid,
+        parent_pid: ppid,
+    })
+}
+
+#[cfg(target_os = "linux")]
+mod linux_helper {
+    use std::ffi::CString;
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use core_runtime::BoxInstance;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::net::UnixListener;
+
+    pub fn helper_socket_path() -> PathBuf {
+        super::app_data_dir().join(format!("linux-helper-{}.sock", std::process::id()))
+    }
+
+    pub fn cleanup_stale_sockets() {
+        let dir = super::app_data_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s
+                .strip_prefix("linux-helper-")
+                .and_then(|r| r.strip_suffix(".sock"))
+                && let Ok(pid) = rest.parse::<u32>()
+                && !super::is_pid_alive(pid)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn helper_request(sock: &Path, req: &Value, timeout: Duration) -> Result<Value, String> {
+        let mut stream =
+            UnixStream::connect(sock).map_err(|e| format!("Служба Linux не отвечает ({e})"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let line = format!("{req}\n");
+        stream
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("Ошибка записи в сокет службы Linux: {e}"))?;
+        let _ = stream.flush();
+
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        reader
+            .by_ref()
+            .take(64 * 1024)
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("Таймаут ответа службы Linux: {e}"))?;
+        serde_json::from_str::<Value>(resp_line.trim())
+            .map_err(|e| format!("Некорректный ответ службы Linux: {e}"))
+    }
+
+    pub fn is_alive(sock: &Path) -> bool {
+        matches!(
+            helper_request(sock, &json!({ "cmd": "ping" }), Duration::from_millis(600)),
+            Ok(doc) if doc.get("ok").and_then(Value::as_bool) == Some(true)
+        )
+    }
+
+    pub fn ensure_running() -> Result<(), String> {
+        let sock = helper_socket_path();
+        if is_alive(&sock) {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&sock);
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let owner_uid = unsafe { libc::geteuid() }.to_string();
+        let parent_pid = std::process::id().to_string();
+        let mut child = Command::new("pkexec")
+            .arg(&exe)
+            .arg("--linux-helper")
+            .arg("--socket")
+            .arg(&sock)
+            .arg("--owner-uid")
+            .arg(&owner_uid)
+            .arg("--parent-pid")
+            .arg(&parent_pid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("pkexec error: {e}"))?;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if is_alive(&sock) {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                if is_alive(&sock) {
+                    return Ok(());
+                }
+                return Err(format!("pkexec завершился с кодом {st}"));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("Таймаут ожидания авторизации pkexec".to_string())
+    }
+
+    pub fn start_tunnel(cfg_path: &Path) -> Result<Option<u32>, String> {
+        let sock = helper_socket_path();
+        let resp = helper_request(
+            &sock,
+            &json!({
+                "cmd": "start",
+                "config_path": cfg_path.to_string_lossy()
+            }),
+            Duration::from_secs(20),
+        )?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(resp.get("pid").and_then(Value::as_u64).map(|p| p as u32))
+        } else {
+            let err = resp
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Неизвестная ошибка службы Linux");
+            Err(err.to_string())
+        }
+    }
+
+    pub fn reload_tunnel(cfg_path: &Path) -> bool {
+        let sock = helper_socket_path();
+        matches!(
+            helper_request(
+                &sock,
+                &json!({
+                    "cmd": "reload",
+                    "config_path": cfg_path.to_string_lossy()
+                }),
+                Duration::from_secs(20),
+            ),
+            Ok(doc) if doc.get("ok").and_then(Value::as_bool) == Some(true)
+        )
+    }
+
+    pub fn stop_tunnel() {
+        let sock = helper_socket_path();
+        if sock.exists() {
+            let _ = helper_request(&sock, &json!({ "cmd": "stop" }), Duration::from_secs(12));
+        }
+    }
+
+    pub fn shutdown_daemon() {
+        let sock = helper_socket_path();
+        if sock.exists() {
+            let _ = helper_request(&sock, &json!({ "cmd": "shutdown" }), Duration::from_secs(6));
+            let _ = fs::remove_file(&sock);
+        }
+    }
+
+    fn verify_peer_identity(
+        fd: std::os::unix::io::RawFd,
+        owner_uid: u32,
+        parent_pid: u32,
+    ) -> Result<u32, String> {
+        let mut ucred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut ucred as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        } != 0
+            || ucred.pid <= 0
+        {
+            return Err("SO_PEERCRED unavailable".to_string());
+        }
+        let peer_uid = ucred.uid as u32;
+        if peer_uid != owner_uid && peer_uid != 0 {
+            return Err("peer uid does not match owner user".to_string());
+        }
+        let peer_pid = ucred.pid as u32;
+        if peer_pid != parent_pid {
+            let my_exe = std::env::current_exe().ok();
+            let peer_exe = fs::read_link(format!("/proc/{peer_pid}/exe")).ok();
+            if my_exe.is_none() || peer_exe != my_exe {
+                return Err("peer executable is not Tachyon".to_string());
+            }
+        }
+        Ok(peer_uid)
+    }
+
+    async fn start_or_reload_from_path(
+        cfg_str: &str,
+        peer_uid: u32,
+        allow_in_place: bool,
+        engine: &Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+    ) -> Result<(), String> {
+        let (root, base_dir) = super::load_and_validate_helper_config(cfg_str, peer_uid)?;
+
+        if allow_in_place {
+            let mut guard = engine.lock().await;
+            if let Some(bx) = guard.as_mut()
+                && bx.reload_in_place(&root).await.is_ok()
+            {
+                super::fix_data_dir_files_ownership(&base_dir);
+                super::flush_os_dns();
+                return Ok(());
+            }
+        }
+
+        let prev = engine.lock().await.take();
+        if let Some(mut old) = prev {
+            old.shutdown_wait().await;
+        }
+
+        let mut bx = core_runtime::start(&root)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        super::fix_data_dir_files_ownership(&base_dir);
+        if let Some(msg) = super::detect_passive_tun_error(&root) {
+            bx.shutdown_wait().await;
+            return Err(msg);
+        }
+        super::flush_os_dns();
+        *engine.lock().await = Some(bx);
+        Ok(())
+    }
+
+    async fn handle_client(
+        stream: tokio::net::UnixStream,
+        owner_uid: u32,
+        parent_pid: u32,
+        engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+        op_lock: Arc<tokio::sync::Mutex<()>>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+    ) {
+        let peer_auth = verify_peer_identity(stream.as_raw_fd(), owner_uid, parent_pid);
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = TokioBufReader::new(read_half);
+        let mut line = String::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = Vec::with_capacity(512);
+            loop {
+                let mut byte = [0u8; 1];
+                let n = reader.read(&mut byte).await?;
+                if n == 0 || byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+                if buf.len() > 8192 {
+                    return Err(std::io::Error::other("request too large"));
+                }
+            }
+            line = String::from_utf8_lossy(&buf).into_owned();
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+
+        let Ok(Ok(())) = read_res else {
+            return;
+        };
+        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+            let _ = write_half
+                .write_all(b"{\"ok\":false,\"error\":\"invalid json\"}\n")
+                .await;
+            return;
+        };
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        let mut stop_daemon = false;
+
+        let reply = match cmd {
+            "ping" => match peer_auth {
+                Err(e) => json!({ "ok": false, "error": e }),
+                Ok(_) => {
+                    let running = engine.lock().await.is_some();
+                    json!({
+                        "ok": true,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "running": running,
+                        "pid": std::process::id()
+                    })
+                }
+            },
+            "start" | "reload" => match peer_auth {
+                Err(e) => json!({ "ok": false, "error": e }),
+                Ok(peer_uid) => {
+                    if let Some(cfg_str) = req.get("config_path").and_then(Value::as_str) {
+                        let _op = op_lock.lock().await;
+                        match start_or_reload_from_path(cfg_str, peer_uid, cmd == "reload", &engine)
+                            .await
+                        {
+                            Ok(()) => json!({ "ok": true, "pid": std::process::id() }),
+                            Err(err) => json!({ "ok": false, "error": err }),
+                        }
+                    } else {
+                        json!({ "ok": false, "error": "missing config_path" })
+                    }
+                }
+            },
+            "stop" => match peer_auth {
+                Err(e) => json!({ "ok": false, "error": e }),
+                Ok(_) => {
+                    let _op = op_lock.lock().await;
+                    let prev = engine.lock().await.take();
+                    if let Some(mut bx) = prev {
+                        bx.shutdown_wait().await;
+                    }
+                    super::flush_os_dns();
+                    json!({ "ok": true })
+                }
+            },
+            "shutdown" => match peer_auth {
+                Err(e) => json!({ "ok": false, "error": e }),
+                Ok(_) => {
+                    let _op = op_lock.lock().await;
+                    let prev = engine.lock().await.take();
+                    if let Some(mut bx) = prev {
+                        bx.shutdown_wait().await;
+                    }
+                    super::flush_os_dns();
+                    stop_daemon = true;
+                    json!({ "ok": true })
+                }
+            },
+            _ => json!({ "ok": false, "error": "unknown command" }),
+        };
+
+        let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = write_half.flush().await;
+        if stop_daemon {
+            let _ = shutdown_tx.send(true);
+        }
+    }
+
+    pub fn run_daemon(args: &[String]) -> i32 {
+        let parsed = match super::parse_linux_helper_args(args) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("linux-helper: {e}");
+                return 2;
+            }
+        };
+        if let Some(parent) = parsed.socket_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime for Linux helper");
+
+        rt.block_on(async move {
+            let _ = fs::remove_file(&parsed.socket_path);
+            let listener = match UnixListener::bind(&parsed.socket_path) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!(
+                        "linux-helper: bind {} failed: {e}",
+                        parsed.socket_path.display()
+                    );
+                    return 1;
+                }
+            };
+            if let Ok(c_sock) = CString::new(parsed.socket_path.as_os_str().as_bytes()) {
+                let owner_gid = parsed
+                    .socket_path
+                    .parent()
+                    .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok())
+                    .and_then(|c_dir| {
+                        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                        (unsafe { libc::stat(c_dir.as_ptr(), &mut st) } == 0).then_some(st.st_gid)
+                    })
+                    .unwrap_or(parsed.owner_uid);
+                unsafe {
+                    let _ = libc::chown(c_sock.as_ptr(), parsed.owner_uid, owner_gid);
+                    let _ = libc::chmod(c_sock.as_ptr(), 0o600);
+                }
+            }
+
+            let engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
+            let op_lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            let mut parent_tick = tokio::time::interval(Duration::from_millis(500));
+
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break,
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => break,
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = parent_tick.tick() => {
+                        if !super::is_pid_alive(parsed.parent_pid) {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        let (stream, _) = match accept_res {
+                            Ok(pair) => pair,
+                            Err(_) => continue,
+                        };
+                        let eng = Arc::clone(&engine);
+                        let op = Arc::clone(&op_lock);
+                        let stx = shutdown_tx.clone();
+                        tokio::spawn(async move {
+                            handle_client(
+                                stream,
+                                parsed.owner_uid,
+                                parsed.parent_pid,
+                                eng,
+                                op,
+                                stx,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+
+            let _op = op_lock.lock().await;
+            let prev = engine.lock().await.take();
+            if let Some(mut bx) = prev {
+                bx.shutdown_wait().await;
+            }
+            super::flush_os_dns();
+            let _ = fs::remove_file(&parsed.socket_path);
+            0
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_linux_helper_daemon(args: &[String]) -> i32 {
+    linux_helper::run_daemon(args)
+}
+
+pub fn shutdown_linux_helper() {
+    #[cfg(target_os = "linux")]
+    linux_helper::shutdown_daemon();
 }
 
 #[cfg(target_os = "macos")]
@@ -7309,6 +7968,8 @@ pub fn cleanup_stale_state_on_startup() {
             macos_helper::stop_tunnel();
         }
     }
+    #[cfg(target_os = "linux")]
+    linux_helper::cleanup_stale_sockets();
     if let Some(stale_pid) = read_core_pid_file()
         && is_pid_alive(stale_pid)
     {
@@ -7369,6 +8030,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
                     child: None,
                     pid,
                     macos_helper: true,
+                    linux_helper: false,
                 });
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -7377,7 +8039,44 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
         return Err("Таймаут запуска ядра через службу macOS".to_string());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(stale_pid) = read_core_pid_file()
+            && is_pid_alive(stale_pid)
+        {
+            stop_worker_process(None, Some(stale_pid)).await;
+        }
+        let _ = fs::remove_file(app_data_dir().join("config.stop"));
+        let _ = fs::remove_file(core_pid_path());
+        let _ = fs::remove_file(core_err_path());
+
+        let cfg_owned = cfg_path.to_path_buf();
+        let pid = tokio::task::spawn_blocking(move || -> Result<Option<u32>, String> {
+            linux_helper::ensure_running()?;
+            linux_helper::start_tunnel(&cfg_owned)
+        })
+        .await
+        .map_err(|e| format!("Ошибка задачи службы Linux: {e}"))??;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok((200, _)) =
+                clash_api_request(API_PORT, secret, "GET", "/connections", None).await
+            {
+                return Ok(SpawnedWorker {
+                    child: None,
+                    pid,
+                    macos_helper: false,
+                    linux_helper: true,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let _ = tokio::task::spawn_blocking(linux_helper::stop_tunnel).await;
+        return Err("Таймаут запуска ядра через службу Linux".to_string());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         if let Some(stale_pid) = read_core_pid_file()
             && is_pid_alive(stale_pid)
@@ -7391,30 +8090,6 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let cfg_str = cfg_path.to_string_lossy().into_owned();
         let parent_pid = std::process::id().to_string();
-
-        #[cfg(target_os = "linux")]
-        let (mut child_opt, mut worker_pid): (Option<Child>, Option<u32>) = {
-            let exe_c = exe.clone();
-            let cfg_c = cfg_str.clone();
-            let ppid_c = parent_pid.clone();
-            let ch = tokio::task::spawn_blocking(move || {
-                Command::new("pkexec")
-                    .arg(&exe_c)
-                    .arg("--run-core")
-                    .arg(&cfg_c)
-                    .arg("--parent-pid")
-                    .arg(&ppid_c)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("pkexec error: {e}"))
-            })
-            .await
-            .map_err(|e| format!("pkexec task error: {e}"))??;
-            let pid = Some(ch.id());
-            (Some(ch), pid)
-        };
 
         #[cfg(target_os = "windows")]
         let (mut child_opt, mut worker_pid): (Option<Child>, Option<u32>) = {
@@ -7523,6 +8198,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
                     child: child_opt,
                     pid: worker_pid,
                     macos_helper: false,
+                    linux_helper: false,
                 });
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -9369,7 +10045,12 @@ pub fn set_system_proxy(enable: bool) {
 pub fn flush_os_dns() {
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("resolvectl").arg("flush-caches").status();
+        let _ = Command::new("resolvectl")
+            .args(["--no-ask-password", "flush-caches"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     #[cfg(target_os = "macos")]
     {
@@ -11390,5 +12071,51 @@ Endpoint = 198.51.100.1:51820\n";
             2500,
         ));
         assert_eq!(res.get("bad").copied(), Some(-1));
+    }
+
+    #[test]
+    fn runtime_snapshot_and_linux_helper_args_work() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        assert_eq!(mgr.runtime_snapshot().status, "disconnected");
+
+        mgr.emit_vpn(json!({ "state": "connecting", "stage": "tun" }));
+        assert_eq!(mgr.runtime_snapshot().status, "connecting");
+
+        mgr.emit_vpn(json!({
+            "state": "connected",
+            "mode": "tun",
+            "proxyAddr": "127.0.0.1:7897",
+            "device": "tachyon0"
+        }));
+        let snap = mgr.runtime_snapshot();
+        assert_eq!(snap.status, "connected");
+        assert_eq!(snap.mode, "tun");
+        assert!(snap.connected_since.is_some());
+
+        mgr.emit_vpn(json!({ "state": "error", "error": "boom" }));
+        let err_snap = mgr.runtime_snapshot();
+        assert_eq!(err_snap.status, "disconnected");
+        assert_eq!(err_snap.last_error, "boom");
+        assert!(err_snap.connected_since.is_none());
+
+        #[cfg(unix)]
+        let valid_sock = "/tmp/linux-helper-123.sock";
+        #[cfg(windows)]
+        let valid_sock = r"C:\Temp\linux-helper-123.sock";
+        let parsed = parse_linux_helper_args(&[
+            "--socket".to_string(),
+            valid_sock.to_string(),
+            "--owner-uid".to_string(),
+            "1000".to_string(),
+            "--parent-pid".to_string(),
+            "4321".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.owner_uid, 1000);
+        assert_eq!(parsed.parent_pid, 4321);
+        assert!(
+            parse_linux_helper_args(&["--socket".to_string(), "relative.sock".to_string()])
+                .is_err()
+        );
     }
 }

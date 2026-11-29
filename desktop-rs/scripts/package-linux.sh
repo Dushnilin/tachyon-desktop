@@ -31,6 +31,7 @@ mkdir -p "${STAGE_DEB}/DEBIAN"
 mkdir -p "${STAGE_DEB}/usr/bin"
 mkdir -p "${STAGE_DEB}/usr/share/applications"
 mkdir -p "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps"
+mkdir -p "${STAGE_DEB}/usr/share/polkit-1/actions"
 
 cp "${BIN_PATH}" "${DIST_DIR}/tachyon-desktop-linux-${DEB_ARCH}"
 chmod 0755 "${DIST_DIR}/tachyon-desktop-linux-${DEB_ARCH}"
@@ -57,6 +58,29 @@ cat > "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/tachyon.svg" << 'EOF'
   <rect x="4" y="4" width="248" height="248" rx="52" fill="none" stroke="#26262B" stroke-width="4"/>
   <path d="M146 36L68 140h54l-12 80 78-104h-54L146 36z" fill="#6FD08C"/>
 </svg>
+EOF
+
+cat > "${STAGE_DEB}/usr/share/polkit-1/actions/io.tachyon.desktop.policy" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Tachyon</vendor>
+  <vendor_url>https://github.com/Dushnilin/tachyon-desktop</vendor_url>
+  <action id="io.tachyon.desktop.run-core">
+    <description>Run Tachyon privileged network helper</description>
+    <description xml:lang="ru">Запуск привилегированного сетевого модуля Tachyon</description>
+    <message>Authentication is required to configure the Tachyon virtual network interface</message>
+    <message xml:lang="ru">Для настройки виртуального сетевого интерфейса Tachyon требуются права администратора</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/tachyon</annotate>
+  </action>
+</policyconfig>
 EOF
 
 INSTALLED_SIZE="$(du -sk "${STAGE_DEB}/usr" | awk '{print $1}')"
@@ -86,8 +110,15 @@ EOF
 cat > "${STAGE_DEB}/DEBIAN/postinst" << 'EOF'
 #!/bin/sh
 set -e
-if command -v setcap >/dev/null 2>&1 && [ -f /usr/bin/tachyon ]; then
-    setcap cap_net_admin,cap_net_raw+eip /usr/bin/tachyon || true
+SETCAP_BIN=""
+for cand in "$(command -v setcap 2>/dev/null || true)" /usr/sbin/setcap /sbin/setcap; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        SETCAP_BIN="$cand"
+        break
+    fi
+done
+if [ -n "$SETCAP_BIN" ] && [ -f /usr/bin/tachyon ]; then
+    "$SETCAP_BIN" cap_net_admin,cap_net_raw+eip /usr/bin/tachyon || true
 fi
 exit 0
 EOF
@@ -112,6 +143,7 @@ mkdir -p "${STAGE_TAR}"
 cp "${BIN_PATH}" "${STAGE_TAR}/tachyon"
 cp "${STAGE_DEB}/usr/share/applications/tachyon.desktop" "${STAGE_TAR}/"
 cp "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/tachyon.svg" "${STAGE_TAR}/"
+cp "${STAGE_DEB}/usr/share/polkit-1/actions/io.tachyon.desktop.policy" "${STAGE_TAR}/"
 
 cat > "${STAGE_TAR}/install.sh" << 'EOF'
 #!/usr/bin/env bash
@@ -120,8 +152,18 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 sudo install -Dm755 "${DIR}/tachyon" /usr/bin/tachyon
 sudo install -Dm644 "${DIR}/tachyon.desktop" /usr/share/applications/tachyon.desktop
 sudo install -Dm644 "${DIR}/tachyon.svg" /usr/share/icons/hicolor/scalable/apps/tachyon.svg
-if command -v setcap >/dev/null 2>&1; then
-  sudo setcap cap_net_admin,cap_net_raw+eip /usr/bin/tachyon || true
+if [[ -d /usr/share/polkit-1/actions ]]; then
+  sudo install -Dm644 "${DIR}/io.tachyon.desktop.policy" /usr/share/polkit-1/actions/io.tachyon.desktop.policy || true
+fi
+SETCAP_BIN=""
+for cand in "$(command -v setcap 2>/dev/null || true)" /usr/sbin/setcap /sbin/setcap; do
+  if [[ -n "${cand}" && -x "${cand}" ]]; then
+    SETCAP_BIN="${cand}"
+    break
+  fi
+done
+if [[ -n "${SETCAP_BIN}" ]]; then
+  sudo "${SETCAP_BIN}" cap_net_admin,cap_net_raw+eip /usr/bin/tachyon || true
 fi
 echo "Tachyon установлен в /usr/bin/tachyon (с правами CAP_NET_ADMIN для TUN и Desync)!"
 EOF
