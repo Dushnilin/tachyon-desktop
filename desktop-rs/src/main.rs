@@ -100,42 +100,6 @@ fn is_parent_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(unix)]
-fn fix_data_dir_files_ownership(data_dir: &std::path::Path) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    if unsafe { libc::geteuid() } != 0 {
-        return;
-    }
-    let Ok(c_dir) = CString::new(data_dir.as_os_str().as_bytes()) else {
-        return;
-    };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(c_dir.as_ptr(), &mut st) } != 0 {
-        return;
-    }
-    if st.st_uid == 0 {
-        return;
-    }
-    for name in [
-        "core.pid",
-        "core.err",
-        "tachyon-core.log",
-        "cache.db",
-        "cache.db-wal",
-        "cache.db-shm",
-    ] {
-        let p = data_dir.join(name);
-        if p.exists()
-            && let Ok(c_file) = CString::new(p.as_os_str().as_bytes())
-        {
-            unsafe {
-                let _ = libc::chown(c_file.as_ptr(), st.st_uid, st.st_gid);
-            }
-        }
-    }
-}
-
 fn parse_parent_pid(args: &[String]) -> Option<u32> {
     for w in args.windows(2) {
         if w[0] == "--parent-pid"
@@ -192,7 +156,7 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
         };
 
         #[cfg(unix)]
-        fix_data_dir_files_ownership(&data_dir_fix);
+        crate::vpn::fix_data_dir_files_ownership(&data_dir_fix);
         #[cfg(not(unix))]
         let _ = &data_dir_fix;
 
@@ -298,6 +262,23 @@ pub fn take_pending_uri() -> Option<String> {
     }
 }
 
+fn build_main_window_options(cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1120.0), px(760.0)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Tachyon".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.0), px(12.0))),
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        app_owns_titlebar_drag: true,
+        window_min_size: Some(size(px(460.0), px(500.0))),
+        app_id: Some("io.tachyon.desktop".to_string()),
+        ..Default::default()
+    }
+}
+
 fn main() {
     #[cfg(unix)]
     raise_nofile_limit();
@@ -318,6 +299,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     if args.len() >= 2 && args[1] == "--macos-helper" {
         std::process::exit(crate::vpn::run_macos_helper_daemon());
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() >= 2 && args[1] == "--linux-helper" {
+        std::process::exit(crate::vpn::run_linux_helper_daemon(&args[2..]));
     }
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "version" || args[1] == "-v") {
         println!(
@@ -367,36 +352,117 @@ fn main() {
     let vpn_exit = vpn.clone();
     let rt_exit = rt.clone();
 
-    gpui_kit::application()
-        .with_assets(TachyonAssetSource)
-        .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
-            let bounds = Bounds::centered(None, size(px(1120.0), px(760.0)), cx);
-            let opts = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Tachyon".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.0), px(12.0))),
-                }),
-                window_decorations: Some(WindowDecorations::Client),
-                app_owns_titlebar_drag: true,
-                window_min_size: Some(size(px(460.0), px(500.0))),
-                app_id: Some("io.tachyon.desktop".to_string()),
-                ..Default::default()
-            };
+    let app_builder = gpui_kit::application().with_assets(TachyonAssetSource);
+    #[cfg(target_os = "linux")]
+    let app_builder = app_builder.with_quit_mode(gpui::QuitMode::Explicit);
 
-            let vpn_win = vpn.clone();
-            let rt_win = rt.clone();
-            let eq_win = event_queue.clone();
+    app_builder.run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        let opts = build_main_window_options(cx);
 
-            let _ = gpui_kit::open_window(opts, cx, move |window, cx| {
-                cx.new(|cx| TachyonApp::new(vpn_win, rt_win, eq_win, window, cx))
-            });
-            cx.activate(true);
+        let vpn_win = vpn.clone();
+        let rt_win = rt.clone();
+        let eq_win = event_queue.clone();
+
+        let _ = gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| TachyonApp::new(vpn_win, rt_win, eq_win, true, window, cx))
         });
 
+        #[cfg(target_os = "linux")]
+        {
+            let vpn_bg = vpn.clone();
+            let rt_bg = rt.clone();
+            let eq_bg = event_queue.clone();
+            cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                    let keep = cx.update(|cx| {
+                        if !cx.windows().is_empty() {
+                            return true;
+                        }
+                        let mut tray_events = Vec::new();
+                        if let Ok(mut guard) = eq_bg.lock() {
+                            let mut kept = Vec::with_capacity(guard.len());
+                            for ev in guard.drain(..) {
+                                if ev == "tray:show"
+                                    || ev == "tray:toggle-vpn"
+                                    || ev == "tray:exit"
+                                    || ev.starts_with("vpn:")
+                                {
+                                    tray_events.push(ev);
+                                } else {
+                                    kept.push(ev);
+                                }
+                            }
+                            *guard = kept;
+                        }
+
+                        for ev in tray_events {
+                            if ev == "tray:exit" {
+                                let v_disc = vpn_bg.clone();
+                                rt_bg.block_on(async move {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(3),
+                                        v_disc.disconnect(),
+                                    )
+                                    .await;
+                                });
+                                crate::vpn::shutdown_linux_helper();
+                                crate::tray::shutdown();
+                                cx.quit();
+                                return false;
+                            } else if ev == "tray:toggle-vpn" {
+                                let snap = vpn_bg.runtime_snapshot();
+                                let v_op = vpn_bg.clone();
+                                if snap.status == "connected" || snap.status == "connecting" {
+                                    rt_bg.spawn(async move {
+                                        v_op.disconnect().await;
+                                    });
+                                } else {
+                                    let payload = crate::state::PersistedState::load()
+                                        .build_connect_payload(None);
+                                    rt_bg.spawn(async move {
+                                        v_op.connect(payload).await;
+                                    });
+                                }
+                            } else if ev.starts_with("vpn:") {
+                                let snap = vpn_bg.runtime_snapshot();
+                                let is_en = crate::state::PersistedState::load()
+                                    .language
+                                    .eq_ignore_ascii_case("en");
+                                crate::tray::update_status(snap.status == "connected", is_en);
+                            } else if ev == "tray:show" && cx.windows().is_empty() {
+                                let opts = build_main_window_options(cx);
+                                let v_reopen = vpn_bg.clone();
+                                let r_reopen = rt_bg.clone();
+                                let e_reopen = eq_bg.clone();
+                                let _ = gpui_kit::open_window(opts, cx, move |window, cx| {
+                                    cx.new(|cx| {
+                                        TachyonApp::new(
+                                            v_reopen, r_reopen, e_reopen, false, window, cx,
+                                        )
+                                    })
+                                });
+                                cx.activate(true);
+                            }
+                        }
+                        true
+                    });
+                    if !keep {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        cx.activate(true);
+    });
+
     rt_exit.block_on(vpn_exit.disconnect());
+    crate::vpn::shutdown_linux_helper();
     crate::tray::shutdown();
 }
 

@@ -475,36 +475,339 @@ mod imp {
             let _ = jh.join();
         }
     }
+
+    pub fn is_supported() -> bool {
+        true
+    }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Готовит ARGB32 (big-endian bytes per pixel для `org.kde.StatusNotifierItem` `IconPixmap`)
+/// размером 64x64 из PNG и при активном подключении добавляет зелёный индикатор статуса.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_tray_argb32_icon(png_bytes: &[u8], connected: bool) -> Option<(i32, i32, Vec<u8>)> {
+    const SIZE: u32 = 64;
+    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
+    let rgba_src = img.to_rgba8();
+    let mut resized =
+        image::imageops::resize(&rgba_src, SIZE, SIZE, image::imageops::FilterType::Triangle);
+
+    if connected {
+        let cx: i32 = 51;
+        let cy: i32 = 51;
+        let outer_r2: i32 = 10 * 10;
+        let inner_r2: i32 = 7 * 7;
+        for y in 40..SIZE {
+            for x in 40..SIZE {
+                let dx = x as i32 - cx;
+                let dy = y as i32 - cy;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= inner_r2 {
+                    resized.put_pixel(x, y, image::Rgba([0x4A, 0xDE, 0x80, 0xFF]));
+                } else if d2 <= outer_r2 {
+                    resized.put_pixel(x, y, image::Rgba([0x0B, 0x0B, 0x0D, 0xFF]));
+                }
+            }
+        }
+    }
+
+    let mut data = resized.into_raw();
+    for px in data.as_chunks_mut::<4>().0 {
+        px.rotate_right(1);
+    }
+    Some((SIZE as i32, SIZE as i32, data))
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use ksni::blocking::TrayMethods;
+
+    static LOCK_FILE: OnceLock<fs::File> = OnceLock::new();
+    static TRAY_HANDLE: Mutex<Option<ksni::blocking::Handle<LinuxTray>>> = Mutex::new(None);
+    static TRAY_READY: AtomicBool = AtomicBool::new(false);
+    static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
+    static IPC_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+    fn ipc_socket_path() -> PathBuf {
+        crate::vpn::app_data_dir().join("tachyon-ipc.sock")
+    }
+
+    fn push_event(queue: &Arc<Mutex<Vec<String>>>, ev: &str) {
+        if let Ok(mut guard) = queue.lock() {
+            guard.push(ev.to_string());
+        }
+    }
+
+    fn cached_icon(connected: bool) -> Vec<ksni::Icon> {
+        static ICON_OFF: OnceLock<Option<ksni::Icon>> = OnceLock::new();
+        static ICON_ON: OnceLock<Option<ksni::Icon>> = OnceLock::new();
+        let slot = if connected { &ICON_ON } else { &ICON_OFF };
+        let built = slot.get_or_init(|| {
+            let (width, height, data) =
+                super::build_tray_argb32_icon(include_bytes!("../assets/AppIcon.png"), connected)?;
+            Some(ksni::Icon {
+                width,
+                height,
+                data,
+            })
+        });
+        built.iter().cloned().collect()
+    }
+
+    struct LinuxTray {
+        connected: bool,
+        is_en: bool,
+        event_queue: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ksni::Tray for LinuxTray {
+        fn id(&self) -> String {
+            "io.tachyon.desktop".to_string()
+        }
+
+        fn category(&self) -> ksni::Category {
+            ksni::Category::ApplicationStatus
+        }
+
+        fn title(&self) -> String {
+            match (self.connected, self.is_en) {
+                (true, true) => "Tachyon — Connected".to_string(),
+                (true, false) => "Tachyon — Подключено".to_string(),
+                (false, true) => "Tachyon — Disconnected".to_string(),
+                (false, false) => "Tachyon — Отключено".to_string(),
+            }
+        }
+
+        fn icon_name(&self) -> String {
+            "tachyon".to_string()
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            cached_icon(self.connected)
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            push_event(&self.event_queue, "tray:show");
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            use ksni::menu::*;
+            let show_lbl = if self.is_en {
+                "Open Tachyon"
+            } else {
+                "Открыть Tachyon"
+            };
+            let toggle_lbl = match (self.connected, self.is_en) {
+                (true, true) => "Disconnect",
+                (true, false) => "Отключить",
+                (false, true) => "Connect",
+                (false, false) => "Подключить",
+            };
+            let exit_lbl = if self.is_en { "Quit" } else { "Выход" };
+            vec![
+                StandardItem {
+                    label: show_lbl.to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        push_event(&this.event_queue, "tray:show");
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: toggle_lbl.to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        push_event(&this.event_queue, "tray:toggle-vpn");
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: exit_lbl.to_string(),
+                    icon_name: "application-exit".to_string(),
+                    activate: Box::new(|this: &mut Self| {
+                        push_event(&this.event_queue, "tray:exit");
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+
+    pub fn acquire_single_instance_or_focus_existing() -> bool {
+        let dir = crate::vpn::app_data_dir();
+        let _ = fs::create_dir_all(&dir);
+        let lock_path = dir.join("tachyon.lock");
+        if let Ok(file) = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN) {
+                    if let Ok(mut stream) = UnixStream::connect(ipc_socket_path()) {
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = stream.write_all(b"show\n");
+                        let _ = stream.flush();
+                    }
+                    return false;
+                }
+            }
+            let _ = LOCK_FILE.set(file);
+        }
+        true
+    }
+
+    pub fn init(event_queue: Arc<Mutex<Vec<String>>>) {
+        SHUTDOWN_REQ.store(false, Ordering::SeqCst);
+
+        let eq_ipc = event_queue.clone();
+        if let Ok(jh) = std::thread::Builder::new()
+            .name("tachyon-ipc".to_string())
+            .spawn(move || {
+                let sock = ipc_socket_path();
+                if let Some(parent) = sock.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::remove_file(&sock);
+                let Ok(listener) = UnixListener::bind(&sock) else {
+                    return;
+                };
+                let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+                for stream_res in listener.incoming() {
+                    if SHUTDOWN_REQ.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(stream) = stream_res {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_ok() && line.trim() == "show" {
+                            push_event(&eq_ipc, "tray:show");
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&sock);
+            })
+            && let Ok(mut guard) = IPC_THREAD.lock()
+        {
+            *guard = Some(jh);
+        }
+
+        let eq_tray = event_queue;
+        let _ = std::thread::Builder::new()
+            .name("tachyon-linux-tray".to_string())
+            .spawn(move || {
+                let tray = LinuxTray {
+                    connected: false,
+                    is_en: false,
+                    event_queue: eq_tray,
+                };
+                if let Ok(handle) = tray.spawn() {
+                    if let Ok(mut guard) = TRAY_HANDLE.lock() {
+                        *guard = Some(handle);
+                    }
+                    TRAY_READY.store(true, Ordering::Release);
+                }
+            });
+    }
+
+    pub fn register_main_window() {}
+
+    pub fn toggle_maximize_window() -> bool {
+        false
+    }
+
+    pub fn is_supported() -> bool {
+        if !TRAY_READY.load(Ordering::Acquire) {
+            return false;
+        }
+        TRAY_HANDLE
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|h| !h.is_closed()))
+    }
+
+    pub fn hide_to_tray() -> bool {
+        is_supported()
+    }
+
+    #[allow(dead_code)]
+    pub fn show_from_tray() {}
+
+    pub fn update_status(connected: bool, is_en: bool) {
+        if let Ok(guard) = TRAY_HANDLE.lock()
+            && let Some(handle) = guard.as_ref()
+            && !handle.is_closed()
+        {
+            let _ = handle.update(|st| {
+                st.connected = connected;
+                st.is_en = is_en;
+            });
+        }
+    }
+
+    pub fn shutdown() {
+        SHUTDOWN_REQ.store(true, Ordering::SeqCst);
+        TRAY_READY.store(false, Ordering::Release);
+        let sock = ipc_socket_path();
+        if sock.exists() {
+            let _ = UnixStream::connect(&sock);
+            let _ = fs::remove_file(&sock);
+        }
+        if let Ok(mut guard) = IPC_THREAD.lock()
+            && let Some(jh) = guard.take()
+            && std::thread::current().id() != jh.thread().id()
+        {
+            let _ = jh.join();
+        }
+        if let Ok(mut guard) = TRAY_HANDLE.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.shutdown().wait();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod imp {
     use std::sync::{Arc, Mutex};
 
-    #[cfg(unix)]
     static LOCK_FILE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
     pub fn acquire_single_instance_or_focus_existing() -> bool {
-        #[cfg(unix)]
+        use std::os::unix::io::AsRawFd;
+        let lock_path = crate::vpn::app_data_dir().join("tachyon.lock");
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
         {
-            use std::os::unix::io::AsRawFd;
-            let lock_path = crate::vpn::app_data_dir().join("tachyon.lock");
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-            {
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc != 0 {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN) {
-                        return false;
-                    }
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN) {
+                    return false;
                 }
-                let _ = LOCK_FILE.set(file);
             }
+            let _ = LOCK_FILE.set(file);
         }
         true
     }
@@ -512,6 +815,9 @@ mod imp {
     pub fn init(_event_queue: Arc<Mutex<Vec<String>>>) {}
     pub fn register_main_window() {}
     pub fn toggle_maximize_window() -> bool {
+        false
+    }
+    pub fn is_supported() -> bool {
         false
     }
     pub fn hide_to_tray() -> bool {
@@ -539,6 +845,10 @@ pub fn toggle_maximize_window() -> bool {
     imp::toggle_maximize_window()
 }
 
+pub fn is_supported() -> bool {
+    imp::is_supported()
+}
+
 pub fn hide_to_tray() -> bool {
     imp::hide_to_tray()
 }
@@ -554,4 +864,23 @@ pub fn update_status(connected: bool, is_en: bool) {
 
 pub fn shutdown() {
     imp::shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_tray_argb32_icon_produces_64x64_argb_with_connected_badge() {
+        let png = include_bytes!("../assets/AppIcon.png");
+        let (w_off, h_off, data_off) = build_tray_argb32_icon(png, false).unwrap();
+        let (w_on, h_on, data_on) = build_tray_argb32_icon(png, true).unwrap();
+        assert_eq!((w_off, h_off), (64, 64));
+        assert_eq!((w_on, h_on), (64, 64));
+        assert_eq!(data_off.len(), 64 * 64 * 4);
+        assert_eq!(data_on.len(), 64 * 64 * 4);
+        let idx = ((51 * 64) + 51) * 4;
+        assert_eq!(&data_on[idx..idx + 4], &[0xFF, 0x4A, 0xDE, 0x80]);
+        assert_ne!(&data_off[idx..idx + 4], &data_on[idx..idx + 4]);
+    }
 }

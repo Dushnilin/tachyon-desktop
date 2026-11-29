@@ -309,6 +309,7 @@ impl TachyonApp {
         vpn: Arc<VpnManager>,
         rt: Arc<tokio::runtime::Runtime>,
         event_queue: Arc<Mutex<Vec<String>>>,
+        is_initial_launch: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -753,13 +754,14 @@ impl TachyonApp {
             ),
         ];
 
+        let snap = vpn.runtime_snapshot();
         crate::tray::register_main_window();
-        crate::tray::update_status(false, is_en);
+        crate::tray::update_status(snap.status == "connected", is_en);
         let ctt_flag = close_to_tray_flag.clone();
         let eq_close = event_queue.clone();
         window.on_window_should_close(cx, move |_window, _cx| {
             if ctt_flag.load(Ordering::Acquire) && crate::tray::hide_to_tray() {
-                return false;
+                return cfg!(target_os = "linux");
             }
             if let Ok(mut g) = eq_close.lock() {
                 g.push("tray:exit".to_string());
@@ -798,10 +800,10 @@ impl TachyonApp {
             rename_node_input,
             pasted_multiline_uri: None,
             _input_subscriptions: subs,
-            vpn_status: "disconnected".to_string(),
+            vpn_status: snap.status,
             connect_stage: String::new(),
-            last_error: String::new(),
-            connected_since: None,
+            last_error: snap.last_error,
+            connected_since: snap.connected_since,
             rx_bps: 0,
             tx_bps: 0,
             rx_total: 0,
@@ -879,18 +881,22 @@ impl TachyonApp {
         };
 
         // Initial background tasks
-        app.ping_all_nodes();
         if let Some(pending) = crate::take_pending_uri() {
             app.add_single_server_uri(&pending, None);
         }
-        if app.state.vpn_prefs.auto_connect && app.state.active_server().is_some() {
-            app.toggle_connection();
+        if is_initial_launch {
+            app.ping_all_nodes();
+            if app.state.vpn_prefs.auto_connect && app.state.active_server().is_some() {
+                app.toggle_connection();
+            }
+            let v_upd = app.vpn.clone();
+            app.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                v_upd.check_github_update(true).await;
+            });
+        } else if app.vpn_status == "connected" {
+            app.refresh_exit_info();
         }
-        let v_upd = app.vpn.clone();
-        app.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            v_upd.check_github_update(true).await;
-        });
 
         // 150ms UI tick for event queue draining, speed history & timers
         cx.spawn(async move |this, cx| {
@@ -926,6 +932,7 @@ impl TachyonApp {
         self.rt.block_on(async move {
             let _ = tokio::time::timeout(Duration::from_secs(3), v.disconnect()).await;
         });
+        crate::vpn::shutdown_linux_helper();
         crate::tray::shutdown();
         std::process::exit(0);
     }
@@ -1177,6 +1184,7 @@ impl TachyonApp {
                 if let Some(pending) = crate::take_pending_uri() {
                     self.add_single_server_uri(&pending, None);
                 }
+                cx.activate(true);
             } else if msg == "tray:exit" {
                 self.quit_app();
             } else if let Some(warp_str) = msg.strip_prefix("warp:result:") {
@@ -3433,29 +3441,38 @@ impl TachyonApp {
                                     .text_color(t.text_dim),
                             ),
                     )
-                    .when(cfg!(target_os = "windows"), |el| {
-                        el.child(
-                            div()
-                                .id("btn-win-tray")
-                                .w(px(28.0))
-                                .h(px(26.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(t.bg_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(|_, _, _| {
-                                    let _ = crate::tray::hide_to_tray();
-                                })
-                                .child(
-                                    svg()
-                                        .path("icons/tray.svg")
-                                        .size(px(12.0))
-                                        .text_color(t.text_dim),
-                                ),
-                        )
-                    })
+                    .when(
+                        cfg!(target_os = "windows")
+                            || (cfg!(target_os = "linux") && crate::tray::is_supported()),
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("btn-win-tray")
+                                    .w(px(28.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(|_, window, _| {
+                                        if crate::tray::hide_to_tray() {
+                                            #[cfg(target_os = "linux")]
+                                            window.remove_window();
+                                            #[cfg(not(target_os = "linux"))]
+                                            let _ = window;
+                                        }
+                                    })
+                                    .child(
+                                        svg()
+                                            .path("icons/tray.svg")
+                                            .size(px(12.0))
+                                            .text_color(t.text_dim),
+                                    ),
+                            )
+                        },
+                    )
                     .when(cfg!(not(target_os = "macos")), |el| {
                         el.child(
                             div()
@@ -3472,6 +3489,8 @@ impl TachyonApp {
                                     if this.state.vpn_prefs.minimize_to_tray
                                         && crate::tray::hide_to_tray()
                                     {
+                                        #[cfg(target_os = "linux")]
+                                        window.remove_window();
                                         return;
                                     }
                                     window.minimize_window();
@@ -3521,10 +3540,14 @@ impl TachyonApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _, _| {
+                                .on_click(cx.listener(|this, _, window, _| {
                                     if this.state.vpn_prefs.close_to_tray
                                         && crate::tray::hide_to_tray()
                                     {
+                                        #[cfg(target_os = "linux")]
+                                        window.remove_window();
+                                        #[cfg(not(target_os = "linux"))]
+                                        let _ = window;
                                         return;
                                     }
                                     this.quit_app();
