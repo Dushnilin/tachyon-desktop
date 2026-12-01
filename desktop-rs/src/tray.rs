@@ -718,7 +718,7 @@ mod imp {
                     is_en: false,
                     event_queue: eq_tray,
                 };
-                if let Ok(handle) = tray.spawn() {
+                if let Ok(handle) = tray.assume_sni_available(true).spawn() {
                     if let Ok(mut guard) = TRAY_HANDLE.lock() {
                         *guard = Some(handle);
                     }

@@ -8036,7 +8036,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         let _ = tokio::task::spawn_blocking(macos_helper::stop_tunnel).await;
-        return Err("Таймаут запуска ядра через службу macOS".to_string());
+        Err("Таймаут запуска ядра через службу macOS".to_string())
     }
 
     #[cfg(target_os = "linux")]
@@ -8073,7 +8073,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         let _ = tokio::task::spawn_blocking(linux_helper::stop_tunnel).await;
-        return Err("Таймаут запуска ядра через службу Linux".to_string());
+        Err("Таймаут запуска ядра через службу Linux".to_string())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
