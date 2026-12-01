@@ -55,7 +55,7 @@ pub fn detect_current_wifi_ssid() -> Option<String> {
         if !out.status.success() {
             return None;
         }
-        return parse_macos_airport_ssid(&String::from_utf8_lossy(&out.stdout));
+        parse_macos_airport_ssid(&String::from_utf8_lossy(&out.stdout))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
@@ -63,6 +63,7 @@ pub fn detect_current_wifi_ssid() -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn parse_netsh_wlan_ssid(stdout: &str) -> Option<String> {
     let mut connected = false;
     let mut ssid = None;
@@ -197,19 +198,19 @@ fn ping_df_once(host: &str, payload: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        return Command::new("ping")
+        Command::new("ping")
             .args(["-c", "1", "-W", "2", "-M", "do", "-s", &p_str, host])
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false);
+            .unwrap_or(false)
     }
     #[cfg(target_os = "macos")]
     {
-        return Command::new("ping")
+        Command::new("ping")
             .args(["-c", "1", "-W", "1500", "-D", "-s", &p_str, host])
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false);
+            .unwrap_or(false)
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {

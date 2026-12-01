@@ -9919,6 +9919,7 @@ fn default_macos_phys_ifindex() -> Option<libc::c_uint> {
 fn proxy_points_to_us() -> bool {
     let our_host = "127.0.0.1";
     let our_port = PROXY_PORT.to_string();
+    #[allow(unused_variables)]
     let our_addr = format!("{our_host}:{our_port}");
 
     #[cfg(target_os = "windows")]
@@ -10659,7 +10660,7 @@ pub fn apply_kill_switch_with_allowed(enable: bool, allowed_ips: &[String]) {
             rules.push_str("block drop out all\n");
             if let Ok(mut child) = Command::new("/sbin/pfctl")
                 .args(["-a", "tachyon_ks", "-f", "-"])
-                .stdin(Stdio::piped())
+                .stdin(std::process::Stdio::piped())
                 .spawn()
             {
                 if let Some(mut stdin) = child.stdin.take() {
