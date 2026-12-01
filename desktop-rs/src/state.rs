@@ -197,6 +197,9 @@ pub struct VpnPrefs {
     pub ntp_enabled: bool,
     #[serde(default = "default_ntp_server")]
     pub ntp_server: String,
+    /// true — кнопка «Молния» ищет быстрейший узел внутри активного балансировщика, если выбран балансировщик.
+    #[serde(default = "default_true")]
+    pub lightning_in_balancer: bool,
 }
 
 fn default_mode() -> String {
@@ -329,6 +332,7 @@ impl Default for VpnPrefs {
             dns_transport: default_dns_transport(),
             ntp_enabled: false,
             ntp_server: default_ntp_server(),
+            lightning_in_balancer: true,
         }
     }
 }

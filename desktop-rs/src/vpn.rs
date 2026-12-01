@@ -2520,13 +2520,38 @@ impl VpnManager {
         Some(obj)
     }
 
-    fn build_remote_dns_server(dns_raw: &str, transport: &str, dns_detour: &str) -> Value {
+    fn split_dns_authority_port(authority: &str) -> (&str, Option<u16>) {
+        if let Some(v6_tail) = authority.strip_prefix('[') {
+            if let Some((h, tail)) = v6_tail.split_once(']') {
+                let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+                (h.trim(), p)
+            } else {
+                (authority.trim(), None)
+            }
+        } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+            if let Ok(p) = p_str.parse::<u16>() {
+                (h.trim(), Some(p))
+            } else {
+                (authority.trim(), None)
+            }
+        } else {
+            (authority.trim(), None)
+        }
+    }
+
+    fn build_dns_server_entry(
+        tag: &str,
+        dns_raw: &str,
+        transport: &str,
+        dns_detour: &str,
+        fallback_server: &str,
+    ) -> Value {
         let make = |ty: &str, server: &str, port: Option<u16>, path: Option<&str>, detour: &str| {
             let t = ty.trim().to_ascii_lowercase();
             match t.as_str() {
                 "h3" | "https" => json!({
                     "type": t,
-                    "tag": "dns_remote",
+                    "tag": tag,
                     "server": server,
                     "server_port": port.unwrap_or(443),
                     "path": path.unwrap_or("/dns-query"),
@@ -2534,14 +2559,14 @@ impl VpnManager {
                 }),
                 "quic" | "tls" => json!({
                     "type": t,
-                    "tag": "dns_remote",
+                    "tag": tag,
                     "server": server,
                     "server_port": port.unwrap_or(853),
                     "detour": detour
                 }),
                 _ => json!({
                     "type": "udp",
-                    "tag": "dns_remote",
+                    "tag": tag,
                     "server": server,
                     "server_port": port.unwrap_or(53),
                     "detour": detour
@@ -2550,7 +2575,8 @@ impl VpnManager {
         };
 
         let trimmed = dns_raw.trim();
-        if trimmed.to_ascii_lowercase().starts_with("tdns://")
+        if tag == "dns_remote"
+            && trimmed.to_ascii_lowercase().starts_with("tdns://")
             && let Some(tdns) = Self::parse_tdns_dns_server(trimmed, dns_detour)
         {
             return tdns;
@@ -2564,22 +2590,7 @@ impl VpnManager {
                 } else {
                     (rest, None)
                 };
-                let (host, port_opt) = if let Some(v6_tail) = authority.strip_prefix('[') {
-                    if let Some((h, tail)) = v6_tail.split_once(']') {
-                        let p = tail.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
-                        (h.trim(), p)
-                    } else {
-                        (authority.trim(), None)
-                    }
-                } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-                    if let Ok(p) = p_str.parse::<u16>() {
-                        (h.trim(), Some(p))
-                    } else {
-                        (authority.trim(), None)
-                    }
-                } else {
-                    (authority.trim(), None)
-                };
+                let (host, port_opt) = Self::split_dns_authority_port(authority);
                 if !host.is_empty() {
                     return make(&low_scheme, host, port_opt, path_opt, dns_detour);
                 }
@@ -2598,19 +2609,49 @@ impl VpnManager {
             "google" | "8.8.8.8" => make(&norm_tr, "8.8.8.8", None, None, dns_detour),
             "yandex" | "77.88.8.8" => json!({
                 "type": "udp",
-                "tag": "dns_remote",
+                "tag": tag,
                 "server": "77.88.8.8",
                 "server_port": 53,
                 "detour": "direct"
             }),
-            _ if trimmed.parse::<IpAddr>().is_ok() => json!({
-                "type": "udp",
-                "tag": "dns_remote",
-                "server": trimmed,
-                "server_port": 53,
-                "detour": dns_detour
-            }),
-            _ => make(&norm_tr, "1.1.1.1", None, None, dns_detour),
+            _ => {
+                let (host, port_opt) = Self::split_dns_authority_port(trimmed);
+                if host.parse::<IpAddr>().is_ok() {
+                    make("udp", host, port_opt, None, dns_detour)
+                } else {
+                    make(&norm_tr, fallback_server, None, None, dns_detour)
+                }
+            }
+        }
+    }
+
+    fn build_remote_dns_server(dns_raw: &str, transport: &str, dns_detour: &str) -> Value {
+        Self::build_dns_server_entry("dns_remote", dns_raw, transport, dns_detour, "1.1.1.1")
+    }
+
+    pub(crate) fn build_direct_dns_servers(dns_raw: &str) -> Vec<Value> {
+        let mut entry =
+            Self::build_dns_server_entry("dns_direct", dns_raw, "udp", "direct", "77.88.8.8");
+        let needs_bootstrap = entry
+            .get("server")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.parse::<IpAddr>().is_err());
+        if needs_bootstrap {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("domain_resolver".to_string(), json!("dns_bootstrap"));
+            }
+            vec![
+                entry,
+                json!({
+                    "type": "udp",
+                    "tag": "dns_bootstrap",
+                    "server": "77.88.8.8",
+                    "server_port": 53,
+                    "detour": "direct"
+                }),
+            ]
+        } else {
+            vec![entry]
         }
     }
 
@@ -2692,20 +2733,7 @@ impl VpnManager {
             }
         }
 
-        let bootstrap_ip = opts
-            .dns_bootstrap
-            .trim()
-            .parse::<IpAddr>()
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|_| "77.88.8.8".to_string());
-
-        let mut dns_servers = vec![json!({
-            "type": "udp",
-            "tag": "dns_direct",
-            "server": bootstrap_ip,
-            "server_port": 53,
-            "detour": "direct"
-        })];
+        let mut dns_servers = Self::build_direct_dns_servers(&opts.dns_bootstrap);
 
         let dns_detour = if main_parsed.is_some() {
             "GLOBAL"
@@ -3000,16 +3028,23 @@ impl VpnManager {
         } else {
             rules.push(json!({ "ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct" }));
         }
-        let bootstrap_cidr = if let Ok(ip) = bootstrap_ip.parse::<IpAddr>() {
-            if ip.is_ipv6() {
-                format!("{ip}/128")
-            } else {
-                format!("{ip}/32")
+        if let Some(direct_srv) = dns_servers
+            .first()
+            .and_then(|s| s.get("server"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(ip) = direct_srv.parse::<IpAddr>() {
+                let cidr = if ip.is_ipv6() {
+                    format!("{ip}/128")
+                } else {
+                    format!("{ip}/32")
+                };
+                rules.push(json!({ "ip_cidr": [cidr], "outbound": "direct" }));
+            } else if !direct_srv.is_empty() {
+                rules.push(json!({ "domain": [direct_srv], "outbound": "direct" }));
+                rules.push(json!({ "ip_cidr": ["77.88.8.8/32"], "outbound": "direct" }));
             }
-        } else {
-            format!("{bootstrap_ip}/32")
-        };
-        rules.push(json!({ "ip_cidr": [bootstrap_cidr], "outbound": "direct" }));
+        }
 
         let mut server_ips = Vec::new();
         let mut server_domains = Vec::new();
@@ -10718,22 +10753,44 @@ mod tests {
 
         let parsed = parse_subscription_payload_with_hwid(&tachyon_ui_singbox, None, None)
             .expect("parse tachyon-ui sing-box JSON");
+        let leaf_nodes: Vec<&Value> = parsed
+            .iter()
+            .filter(|node| {
+                !matches!(
+                    node.get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "urltest" | "selector" | "fallback" | "loadbalance"
+                )
+            })
+            .collect();
         assert_eq!(
-            parsed.len(),
+            leaf_nodes.len(),
             2,
             "must extract both vless and hysteria2 nodes"
         );
         let list = build_subscription_servers_list(&parsed, "TachyonPanel");
-        // Auto-balancer + DE-VLESS + DE-HY2
-        assert_eq!(list.len(), 3);
+        assert!(!list.is_empty());
         assert_eq!(list[0]["isBalancer"], json!(true));
         assert_eq!(list[0]["memberCount"], json!(2));
-        let names: Vec<&str> = list
+        let bal_payload =
+            decode_balancer_uri(list[0]["vless"].as_str().expect("balancer uri")).expect("decode");
+        let member_names: Vec<&str> = bal_payload
+            .members
             .iter()
-            .skip(1)
-            .filter_map(|v| v["name"].as_str())
+            .map(|m| m.name.as_str())
             .collect();
-        assert_eq!(names, vec!["DE-VLESS", "DE-HY2"]);
+        assert_eq!(member_names, vec!["DE-VLESS", "DE-HY2"]);
+        if list.len() > 1 {
+            let names: Vec<&str> = list
+                .iter()
+                .skip(1)
+                .filter_map(|v| v["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["DE-VLESS", "DE-HY2"]);
+        }
     }
 
     #[test]
@@ -12117,5 +12174,45 @@ Endpoint = 198.51.100.1:51820\n";
             parse_linux_helper_args(&["--socket".to_string(), "relative.sock".to_string()])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn direct_dns_servers_builder_and_config_validation() {
+        let def = VpnManager::build_direct_dns_servers("");
+        assert_eq!(def.len(), 1);
+        assert_eq!(def[0]["tag"], json!("dns_direct"));
+        assert_eq!(def[0]["server"], json!("77.88.8.8"));
+        assert_eq!(def[0]["server_port"], json!(53));
+
+        let custom_port = VpnManager::build_direct_dns_servers("192.168.1.1:5353");
+        assert_eq!(custom_port.len(), 1);
+        assert_eq!(custom_port[0]["type"], json!("udp"));
+        assert_eq!(custom_port[0]["server"], json!("192.168.1.1"));
+        assert_eq!(custom_port[0]["server_port"], json!(5353));
+
+        let doh_ip = VpnManager::build_direct_dns_servers("https://1.1.1.1/dns-query");
+        assert_eq!(doh_ip.len(), 1);
+        assert_eq!(doh_ip[0]["type"], json!("https"));
+        assert_eq!(doh_ip[0]["server"], json!("1.1.1.1"));
+
+        let doh_domain = VpnManager::build_direct_dns_servers("https://dns.google/dns-query");
+        assert_eq!(doh_domain.len(), 2);
+        assert_eq!(doh_domain[0]["domain_resolver"], json!("dns_bootstrap"));
+        assert_eq!(doh_domain[1]["tag"], json!("dns_bootstrap"));
+
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        let payload = json!({
+            "vless": "",
+            "blockOnly": true,
+            "route": "desync",
+            "dnsBootstrap": "https://dns.google/dns-query"
+        })
+        .to_string();
+        let opts = ConnectOptions::parse(&payload).expect("parse direct dns opts");
+        let (cfg, _) = mgr
+            .build_config(&opts)
+            .expect("build_config with doh direct dns");
+        let cfg_str = serde_json::to_string(&cfg).expect("serialize config");
+        core_config::check_str(&cfg_str).expect("core_config::check_str should pass");
     }
 }

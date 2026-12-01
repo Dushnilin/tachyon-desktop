@@ -536,6 +536,8 @@ mod imp {
     static TRAY_HANDLE: Mutex<Option<ksni::blocking::Handle<LinuxTray>>> = Mutex::new(None);
     static TRAY_READY: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
+    static CONNECTED: AtomicBool = AtomicBool::new(false);
+    static LANG_EN: AtomicBool = AtomicBool::new(false);
     static IPC_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
     fn ipc_socket_path() -> PathBuf {
@@ -589,7 +591,7 @@ mod imp {
         }
 
         fn icon_name(&self) -> String {
-            "tachyon".to_string()
+            String::new()
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
@@ -713,16 +715,31 @@ mod imp {
         let _ = std::thread::Builder::new()
             .name("tachyon-linux-tray".to_string())
             .spawn(move || {
-                let tray = LinuxTray {
-                    connected: false,
-                    is_en: false,
-                    event_queue: eq_tray,
-                };
-                if let Ok(handle) = tray.assume_sni_available(true).spawn() {
-                    if let Ok(mut guard) = TRAY_HANDLE.lock() {
-                        *guard = Some(handle);
+                for attempt in 0..3 {
+                    if SHUTDOWN_REQ.load(Ordering::SeqCst) {
+                        return;
                     }
-                    TRAY_READY.store(true, Ordering::Release);
+                    let tray = LinuxTray {
+                        connected: CONNECTED.load(Ordering::Acquire),
+                        is_en: LANG_EN.load(Ordering::Acquire),
+                        event_queue: eq_tray.clone(),
+                    };
+                    if let Ok(handle) = tray.assume_sni_available(true).spawn() {
+                        let conn = CONNECTED.load(Ordering::Acquire);
+                        let is_en = LANG_EN.load(Ordering::Acquire);
+                        let _ = handle.update(|st| {
+                            st.connected = conn;
+                            st.is_en = is_en;
+                        });
+                        if let Ok(mut guard) = TRAY_HANDLE.lock() {
+                            *guard = Some(handle);
+                        }
+                        TRAY_READY.store(true, Ordering::Release);
+                        return;
+                    }
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                 }
             });
     }
@@ -751,6 +768,8 @@ mod imp {
     pub fn show_from_tray() {}
 
     pub fn update_status(connected: bool, is_en: bool) {
+        CONNECTED.store(connected, Ordering::Release);
+        LANG_EN.store(is_en, Ordering::Release);
         if let Ok(guard) = TRAY_HANDLE.lock()
             && let Some(handle) = guard.as_ref()
             && !handle.is_closed()

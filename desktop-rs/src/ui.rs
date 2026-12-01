@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use gpui::MouseDownEvent;
 use gpui::component::Sizable as _;
 use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::scroll::ScrollableElement as _;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FontWeight, KeyDownEvent, MouseButton, Render,
@@ -22,8 +23,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 
 use crate::icons::flag_image;
 use crate::state::{
-    CustomRule, PersistedState, ROUTE_CATALOG, ServerNode, SubscriptionItem, SubscriptionMeta,
-    country_title_for_lang, detect_country_code, detect_protocol_badge, extract_host_port_from_uri,
+    AutoPingPrefs, CustomRule, DesyncPrefs, PersistedState, ROUTE_CATALOG, ServerNode,
+    SubscriptionItem, SubscriptionMeta, VpnPrefs, country_title_for_lang, detect_country_code,
+    detect_protocol_badge, extract_host_port_from_uri,
 };
 use crate::theme::Theme;
 use crate::vpn::{
@@ -188,6 +190,7 @@ pub struct TachyonApp {
     pub node_name_input_state: Entity<InputState>,
     pub sub_url_input_state: Entity<InputState>,
     pub custom_dns_input_state: Entity<InputState>,
+    pub direct_dns_input_state: Entity<InputState>,
     pub ntp_server_input_state: Entity<InputState>,
     pub fake_sni_input_state: Entity<InputState>,
     pub udp_out_range_input_state: Entity<InputState>,
@@ -222,7 +225,16 @@ pub struct TachyonApp {
     // Inputs & filters
     pub server_search: String,
     pub node_filter: String,
+    pub node_sort: String,
     pub hide_ru_by: bool,
+    pub tunnel_filter_kind: String,
+    pub tunnel_filter_country: String,
+    pub tunnel_filter_proto: String,
+    pub tunnel_sort: String,
+    pub tunnel_balancers_collapsed: bool,
+    pub tunnel_servers_collapsed: bool,
+    pub nodes_balancers_collapsed: bool,
+    pub nodes_servers_collapsed: bool,
     pub conn_filter: String,
     pub speedtest_size_mb: u32,
     pub speedtest_provider: String,
@@ -284,6 +296,8 @@ pub struct TachyonApp {
     pub edit_bal_selected_remove: HashSet<usize>,
     pub balancer_select_mode: bool,
     pub balancer_draft_ids: HashSet<String>,
+    pub balancer_group_select_mode: bool,
+    pub selected_balancer_ids: HashSet<String>,
     pub renaming_node_id: Option<String>,
     pub node_picker_target: Option<NodePickerTarget>,
     #[cfg(target_os = "macos")]
@@ -317,6 +331,7 @@ impl TachyonApp {
         crate::theme::sync_kit_theme(state.light_theme, cx);
         let is_en = state.language.eq_ignore_ascii_case("en");
         let custom_dns_init = state.vpn_prefs.custom_dns.clone();
+        let direct_dns_init = state.vpn_prefs.dns_bootstrap.clone();
         let ntp_server_init = state.vpn_prefs.ntp_server.clone();
         let fake_sni_init = state.desync_prefs.fake_sni.clone();
         let udp_out_range_init = state.desync_prefs.udp_out_range.clone();
@@ -377,6 +392,11 @@ impl TachyonApp {
                 } else {
                     "https://dns.example.com/dns-query или 1.1.1.1"
                 })
+        });
+        let direct_dns_input_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(direct_dns_init)
+                .placeholder("77.88.8.8, 192.168.1.1:5353, https://..., tls://...")
         });
         let custom_rule_tw_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if is_en {
@@ -560,6 +580,33 @@ impl TachyonApp {
                         if this.state.vpn_prefs.dns == "custom" {
                             this.reconnect_if_active();
                         }
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &direct_dns_input_state,
+                window,
+                |this, state, event, _, cx| match event {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().trim().to_string();
+                        this.state.vpn_prefs.dns_bootstrap = if val.is_empty() {
+                            VpnPrefs::default().dns_bootstrap
+                        } else {
+                            val
+                        };
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        let val = state.read(cx).value().trim().to_string();
+                        this.state.vpn_prefs.dns_bootstrap = if val.is_empty() {
+                            VpnPrefs::default().dns_bootstrap
+                        } else {
+                            val
+                        };
+                        this.state.save();
+                        this.reconnect_if_active();
                         cx.notify();
                     }
                     _ => {}
@@ -785,6 +832,7 @@ impl TachyonApp {
             node_name_input_state,
             sub_url_input_state,
             custom_dns_input_state,
+            direct_dns_input_state,
             ntp_server_input_state,
             fake_sni_input_state,
             udp_out_range_input_state,
@@ -815,7 +863,16 @@ impl TachyonApp {
             self_check_items: Vec::new(),
             server_search: String::new(),
             node_filter: "all".to_string(),
+            node_sort: "default".to_string(),
             hide_ru_by: false,
+            tunnel_filter_kind: "all".to_string(),
+            tunnel_filter_country: "all".to_string(),
+            tunnel_filter_proto: "all".to_string(),
+            tunnel_sort: "default".to_string(),
+            tunnel_balancers_collapsed: false,
+            tunnel_servers_collapsed: false,
+            nodes_balancers_collapsed: false,
+            nodes_servers_collapsed: false,
             conn_filter: "all".to_string(),
             speedtest_size_mb: 100,
             speedtest_provider: "auto".to_string(),
@@ -872,6 +929,8 @@ impl TachyonApp {
             edit_bal_selected_remove: HashSet::new(),
             balancer_select_mode: false,
             balancer_draft_ids: HashSet::new(),
+            balancer_group_select_mode: false,
+            selected_balancer_ids: HashSet::new(),
             renaming_node_id: None,
             node_picker_target: None,
             #[cfg(target_os = "macos")]
@@ -2097,9 +2156,28 @@ impl TachyonApp {
     }
 
     pub fn ping_country_nodes(&mut self, cc: String) {
+        let norm_target = normalize_country_group(&cc);
         let mut targets = Vec::new();
         for srv in &mut self.state.servers {
-            if !srv.is_balancer && srv.country == cc {
+            if !srv.is_balancer && normalize_country_group(&srv.country) == norm_target {
+                srv.ping_ms = None;
+                targets.push((srv.id.clone(), srv.vless.clone()));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.spawn_ping_batch(targets, false);
+    }
+
+    pub fn ping_nodes_by_ids(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut targets = Vec::new();
+        for srv in &mut self.state.servers {
+            if !srv.is_balancer && id_set.contains(srv.id.as_str()) {
                 srv.ping_ms = None;
                 targets.push((srv.id.clone(), srv.vless.clone()));
             }
@@ -2374,24 +2452,74 @@ impl TachyonApp {
         self.show_toast(msg);
     }
 
+    pub fn delete_nodes_by_ids(&mut self, ids: &HashSet<String>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let before = self.state.servers.len();
+        let was_used = ids.contains(&self.state.active_id)
+            || (!self.state.vpn_prefs.relay_id.is_empty()
+                && ids.contains(&self.state.vpn_prefs.relay_id));
+        self.state.servers.retain(|s| !ids.contains(&s.id));
+        self.state.auto_ping.ids.retain(|x| !ids.contains(x));
+        self.balancer_draft_ids.retain(|x| !ids.contains(x));
+        self.selected_balancer_ids.retain(|x| !ids.contains(x));
+        if ids.contains(&self.state.vpn_prefs.relay_id) {
+            self.state.vpn_prefs.relay_id.clear();
+        }
+        if ids.contains(&self.state.active_id) {
+            self.state.active_id = self
+                .state
+                .servers
+                .first()
+                .map(|s| s.id.clone())
+                .unwrap_or_default();
+        }
+        self.sanitize_draft_custom_rule_action();
+        let removed = before.saturating_sub(self.state.servers.len());
+        if was_used {
+            self.reconnect_if_active();
+        } else if removed > 0 {
+            self.state.save();
+        }
+        removed
+    }
+
     pub fn select_fastest_node(&mut self) {
-        if let Some(best) = self
-            .state
-            .servers
-            .iter()
-            .filter(|s| !s.is_balancer && s.ping_ms.unwrap_or(-1) > 0)
-            .min_by_key(|s| s.ping_ms.unwrap_or(999_999))
+        let (best_id_opt, from_balancer, member_ids) = select_fastest_node_id(
+            &self.state.servers,
+            &self.state.active_id,
+            self.state.vpn_prefs.lightning_in_balancer,
+        );
+        if let Some(best_id) = best_id_opt
+            && let Some(best) = self.state.servers.iter().find(|s| s.id == best_id)
         {
-            let best_id = best.id.clone();
             let best_name = best.name.clone();
             let best_ms = best.ping_ms.unwrap_or(0);
             self.state.active_id = best_id;
-            self.show_toast(if self.is_en() {
+            self.show_toast(if from_balancer {
+                if self.is_en() {
+                    format!("Fastest in balancer: {best_name} ({best_ms} ms)")
+                } else {
+                    format!("Быстрый узел из балансировщика: {best_name} ({best_ms} мс)")
+                }
+            } else if self.is_en() {
                 format!("Fastest node selected: {best_name} ({best_ms} ms)")
             } else {
                 format!("Выбран быстрый узел: {best_name} ({best_ms} мс)")
             });
             self.reconnect_if_active();
+        } else if from_balancer && !member_ids.is_empty() {
+            self.ping_nodes_by_ids(&member_ids);
+            self.show_toast(self.tr(
+                "Запущен замер узлов активного балансировщика...",
+                "Pinging active balancer members...",
+            ));
+        } else if from_balancer {
+            self.show_toast(self.tr(
+                "У активного балансировщика нет доступных узлов",
+                "Active balancer has no available members",
+            ));
         } else {
             self.ping_all_nodes();
             self.show_toast(self.tr("Запущен замер задержки узлов...", "Pinging nodes..."));
@@ -3825,6 +3953,127 @@ impl TachyonApp {
             )
     }
 
+    fn render_tunnel_server_card(
+        &self,
+        srv: &ServerNode,
+        srv_card_w: f32,
+        t: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_sel = srv.id == self.state.active_id;
+        let sid = srv.id.clone();
+        let sid_ping = srv.id.clone();
+        let proto = detect_protocol_badge(&srv.vless);
+        let stale_thresh = (self.state.auto_ping.interval_s * 2).max(300);
+        let (ping_icon_col, ping_text_col, ping_label) = ping_badge_style(
+            srv.ping_ms,
+            srv.ping_at,
+            now_unix_secs(),
+            stale_thresh,
+            self.is_en(),
+            true,
+            t,
+        );
+        div()
+            .id(SharedString::from(format!("srv-chip-{}", srv.id)))
+            .w(px(srv_card_w))
+            .p(px(8.0))
+            .rounded(px(8.0))
+            .bg(if is_sel { t.accent_bg } else { t.bg_elev })
+            .border_1()
+            .border_color(if is_sel { t.accent_border } else { t.border })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .id(SharedString::from(format!("srv-sel-{}", srv.id)))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.active_id = sid.clone();
+                        this.reconnect_if_active();
+                        cx.notify();
+                    }))
+                    .child(render_flag_badge(&srv.country, 18.0, t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(srv.name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(t.green_bg)
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.green)
+                            .child(if srv.is_balancer {
+                                let bm = srv
+                                    .balancer_mode
+                                    .as_deref()
+                                    .unwrap_or(&self.state.vpn_prefs.balancer_mode);
+                                format!(
+                                    "{} · {}",
+                                    proto,
+                                    balancer_mode_short_label(bm, self.is_en())
+                                )
+                            } else {
+                                proto.to_string()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("srv-ping-{}", srv.id)))
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_card)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ping_single_node(sid_ping.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/bolt.svg")
+                                    .size(px(9.0))
+                                    .text_color(ping_icon_col),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(ping_text_col)
+                                    .child(ping_label),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_tunnel_tab(
         &self,
         m: LayoutMetrics,
@@ -3865,10 +4114,13 @@ impl TachyonApp {
             "SYSTEM PROXY"
         };
 
-        // Group filtered servers by country
+        // Filter & group balancers and servers for the Tunnel list
         let query = self.server_search.trim().to_lowercase();
+        let tunnel_country_codes = collect_tunnel_country_codes(&self.state.servers);
+        let mut tunnel_balancers: Vec<ServerNode> = Vec::new();
         let mut by_country: BTreeMap<String, Vec<ServerNode>> = BTreeMap::new();
         let mut filtered_total = 0usize;
+
         for srv in &self.state.servers {
             if !query.is_empty() {
                 let ctitle = self.country_title(&srv.country).to_lowercase();
@@ -3876,12 +4128,367 @@ impl TachyonApp {
                     continue;
                 }
             }
-            filtered_total += 1;
-            by_country
-                .entry(srv.country.clone())
-                .or_default()
-                .push(srv.clone());
+            if srv.is_balancer {
+                if self.tunnel_filter_kind == "servers" {
+                    continue;
+                }
+                if self.tunnel_filter_country != "all"
+                    && normalize_country_group(&srv.country) != self.tunnel_filter_country
+                {
+                    continue;
+                }
+                if self.tunnel_filter_proto != "all"
+                    && !matches_proto_filter(&srv.vless, true, &self.tunnel_filter_proto)
+                {
+                    continue;
+                }
+                filtered_total += 1;
+                tunnel_balancers.push(srv.clone());
+            } else {
+                if self.tunnel_filter_kind == "balancers" {
+                    continue;
+                }
+                let norm_cc = normalize_country_group(&srv.country);
+                if self.tunnel_filter_country != "all" && norm_cc != self.tunnel_filter_country {
+                    continue;
+                }
+                if self.tunnel_filter_proto != "all"
+                    && !matches_proto_filter(&srv.vless, false, &self.tunnel_filter_proto)
+                {
+                    continue;
+                }
+                filtered_total += 1;
+                by_country.entry(norm_cc).or_default().push(srv.clone());
+            }
         }
+
+        if matches!(self.tunnel_sort.as_str(), "ping" | "auto_first") {
+            let item_sort = if self.tunnel_sort == "ping" {
+                "ping"
+            } else {
+                "auto_first"
+            };
+            tunnel_balancers.sort_by(|a, b| compare_servers_by_sort(a, b, item_sort));
+            for list in by_country.values_mut() {
+                list.sort_by(|a, b| compare_servers_by_sort(a, b, item_sort));
+            }
+        }
+
+        let mut by_country_vec: Vec<(String, Vec<ServerNode>)> = by_country.into_iter().collect();
+        match self.tunnel_sort.as_str() {
+            "ping" => {
+                by_country_vec.sort_by(|(ca, la), (cb, lb)| {
+                    let min_a = la
+                        .iter()
+                        .filter_map(|s| s.ping_ms.filter(|&m| m > 0))
+                        .min()
+                        .unwrap_or(i64::MAX);
+                    let min_b = lb
+                        .iter()
+                        .filter_map(|s| s.ping_ms.filter(|&m| m > 0))
+                        .min()
+                        .unwrap_or(i64::MAX);
+                    min_a.cmp(&min_b).then_with(|| ca.cmp(cb))
+                });
+            }
+            "auto_first" => {
+                by_country_vec.sort_by(|(ca, _), (cb, _)| {
+                    let aa = ca == "auto";
+                    let ab = cb == "auto";
+                    ab.cmp(&aa).then_with(|| ca.cmp(cb))
+                });
+            }
+            _ => {}
+        }
+        let has_balancers = !tunnel_balancers.is_empty();
+        let has_countries = !by_country_vec.is_empty();
+        let balancers_collapsed = self.tunnel_balancers_collapsed;
+        let servers_collapsed = self.tunnel_servers_collapsed;
+
+        let balancers_section = has_balancers.then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id("tunnel-hdr-balancers")
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(t.bg_elev)
+                        .border_1()
+                        .border_color(t.border)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tunnel_balancers_collapsed = !this.tunnel_balancers_collapsed;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.accent)
+                                        .child(self.tr("Балансировщики", "Balancers")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.accent_bg)
+                                        .text_size(px(10.0))
+                                        .text_color(t.accent)
+                                        .child(tunnel_balancers.len().to_string()),
+                                ),
+                        )
+                        .child(
+                            svg()
+                                .path(if balancers_collapsed {
+                                    "icons/chevron_right.svg"
+                                } else {
+                                    "icons/chevron_down.svg"
+                                })
+                                .size(px(12.0))
+                                .text_color(t.text_dim),
+                        ),
+                )
+                .when(!balancers_collapsed, |el| {
+                    el.child(
+                        div().w_full().flex().flex_wrap().gap(px(6.0)).children(
+                            tunnel_balancers
+                                .iter()
+                                .map(|srv| self.render_tunnel_server_card(srv, srv_card_w, t, cx)),
+                        ),
+                    )
+                })
+                .into_any_element()
+        });
+
+        let servers_count: usize = by_country_vec.iter().map(|(_, list)| list.len()).sum();
+        let servers_section = has_countries.then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .id("tunnel-hdr-servers")
+                        .w_full()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(t.bg_elev)
+                        .border_1()
+                        .border_color(t.border)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tunnel_servers_collapsed = !this.tunnel_servers_collapsed;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.text_soft)
+                                        .child(self.tr("Серверы и локации", "Servers & Locations")),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.bg_card)
+                                        .text_size(px(10.0))
+                                        .text_color(t.text_dim)
+                                        .child(servers_count.to_string()),
+                                ),
+                        )
+                        .child(
+                            svg()
+                                .path(if servers_collapsed {
+                                    "icons/chevron_right.svg"
+                                } else {
+                                    "icons/chevron_down.svg"
+                                })
+                                .size(px(12.0))
+                                .text_color(t.text_dim),
+                        ),
+                )
+                .when(!servers_collapsed, |el| {
+                    el.children(by_country_vec.into_iter().map(|(cc, list)| {
+                        let collapsed = self.collapsed_countries.contains(&cc);
+                        let cc_toggle = cc.clone();
+                        let cc_ping = cc.clone();
+                        let best_ms = list
+                            .iter()
+                            .filter_map(|s| s.ping_ms)
+                            .filter(|&m| m > 0)
+                            .min();
+
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("country-hdr-{cc}")))
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_elev)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.collapsed_countries.remove(&cc_toggle) {
+                                            this.collapsed_countries.insert(cc_toggle.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(render_flag_badge(&cc, 18.0, t))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text)
+                                                    .child(self.country_title(&cc)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.bg_card)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.text_dim)
+                                                    .child(list.len().to_string()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "country-ping-btn-{cc}"
+                                                    )))
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.bg_card)
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.ping_country_nodes(cc_ping.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/bolt.svg")
+                                                            .size(px(9.5))
+                                                            .text_color(if best_ms.is_some() {
+                                                                t.green
+                                                            } else {
+                                                                t.text_dim
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(if best_ms.is_some() {
+                                                                t.green
+                                                            } else {
+                                                                t.text_dim
+                                                            })
+                                                            .child(if let Some(ms) = best_ms {
+                                                                if self.is_en() {
+                                                                    format!("{ms} ms")
+                                                                } else {
+                                                                    format!("{ms} мс")
+                                                                }
+                                                            } else {
+                                                                self.tr("Пинг", "Ping").to_string()
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                svg()
+                                                    .path(if collapsed {
+                                                        "icons/chevron_right.svg"
+                                                    } else {
+                                                        "icons/chevron_down.svg"
+                                                    })
+                                                    .size(px(12.0))
+                                                    .text_color(t.text_dim),
+                                            ),
+                                    ),
+                            )
+                            .when(!collapsed, |cel| {
+                                cel.child(div().w_full().flex().flex_wrap().gap(px(6.0)).children(
+                                    list.into_iter().map(|srv| {
+                                        self.render_tunnel_server_card(&srv, srv_card_w, t, cx)
+                                    }),
+                                ))
+                            })
+                    }))
+                })
+                .into_any_element()
+        });
+
+        let tunnel_proto_label = match self.tunnel_filter_proto.as_str() {
+            "all" => self.tr("Протокол: Все", "Proto: All"),
+            "AWG" => "AWG / WG",
+            "REALITY" => "Reality / VLESS",
+            "XHTTP" => "XHTTP / WS",
+            "HY2" => "HY2 / TUIC",
+            "TEWFAI" => "Tewfai",
+            "VMESS" => "VMess / SS",
+            _ => "Proto",
+        };
+        let tunnel_sort_label = match self.tunnel_sort.as_str() {
+            "ping" => self.tr("Сорт: Пинг", "Sort: Ping"),
+            "balancers_first" => self.tr("Сорт: Балансир.", "Sort: Balancers"),
+            "servers_first" => self.tr("Сорт: Серверы", "Sort: Servers"),
+            "auto_first" => self.tr("Сорт: AUTO", "Sort: AUTO"),
+            _ => self.tr("Сорт: Обычная", "Sort: Default"),
+        };
 
         let hero_card =
                 // Left Hero Orb Card
@@ -4919,7 +5526,7 @@ impl TachyonApp {
                         // Servers & Locations Card
                         div()
                             .when(!stack_tunnel, |el| el.flex_1().min_h(px(200.0)))
-                            .when(stack_tunnel, |el| el.h(px(340.0)).flex_none())
+                            .when(stack_tunnel, |el| el.h(px(380.0)).flex_none())
                             .w_full()
                             .p(px(12.0))
                             .rounded(px(12.0))
@@ -5091,353 +5698,205 @@ impl TachyonApp {
                                     ),
                             )
                             .child(
+                                // Quick filter & sort strip
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(
+                                        [
+                                            ("all", self.tr("Все", "All")),
+                                            ("balancers", self.tr("Балансировщики", "Balancers")),
+                                            ("servers", self.tr("Серверы", "Servers")),
+                                        ]
+                                        .into_iter()
+                                        .map(|(kid, klabel)| {
+                                            let act = self.tunnel_filter_kind == kid
+                                                && (kid != "all"
+                                                    || self.tunnel_filter_country == "all");
+                                            div()
+                                                .id(SharedString::from(format!("tf-kind-{kid}")))
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(if act { t.accent_bg } else { t.bg_elev })
+                                                .border_1()
+                                                .border_color(if act {
+                                                    t.accent_border
+                                                } else {
+                                                    t.border
+                                                })
+                                                .text_size(px(10.0))
+                                                .text_color(if act { t.accent } else { t.text_dim })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.tunnel_filter_kind = kid.to_string();
+                                                    if kid == "all" || kid == "balancers" {
+                                                        this.tunnel_filter_country =
+                                                            "all".to_string();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(klabel)
+                                        }),
+                                    )
+                                    .children(tunnel_country_codes.into_iter().map(|cc| {
+                                        let act = self.tunnel_filter_country == cc;
+                                        let cc_click = cc.clone();
+                                        let cc_code = cc.to_ascii_uppercase();
+                                        div()
+                                            .id(SharedString::from(format!("tf-cc-{cc}")))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if act { t.accent_bg } else { t.bg_elev })
+                                            .border_1()
+                                            .border_color(if act {
+                                                t.accent_border
+                                            } else {
+                                                t.border
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.tunnel_filter_country == cc_click {
+                                                    this.tunnel_filter_country = "all".to_string();
+                                                } else {
+                                                    this.tunnel_filter_country = cc_click.clone();
+                                                    if this.tunnel_filter_kind == "balancers" {
+                                                        this.tunnel_filter_kind = "all".to_string();
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(render_flag_badge(&cc, 14.0, t))
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if act {
+                                                        t.accent
+                                                    } else {
+                                                        t.text_soft
+                                                    })
+                                                    .child(cc_code),
+                                            )
+                                    }))
+                                    .child(
+                                        div()
+                                            .id("tf-cycle-proto")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if self.tunnel_filter_proto != "all" {
+                                                t.accent_bg
+                                            } else {
+                                                t.bg_elev
+                                            })
+                                            .border_1()
+                                            .border_color(if self.tunnel_filter_proto != "all" {
+                                                t.accent_border
+                                            } else {
+                                                t.border
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if self.tunnel_filter_proto != "all" {
+                                                t.accent
+                                            } else {
+                                                t.text_dim
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                const STEPS: [&str; 7] = [
+                                                    "all", "AWG", "REALITY", "XHTTP", "HY2",
+                                                    "TEWFAI", "VMESS",
+                                                ];
+                                                let pos = STEPS
+                                                    .iter()
+                                                    .position(|&s| s == this.tunnel_filter_proto)
+                                                    .unwrap_or(0);
+                                                this.tunnel_filter_proto =
+                                                    STEPS[(pos + 1) % STEPS.len()].to_string();
+                                                cx.notify();
+                                            }))
+                                            .child(tunnel_proto_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tf-cycle-sort")
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(if self.tunnel_sort != "default" {
+                                                t.green_bg
+                                            } else {
+                                                t.bg_elev
+                                            })
+                                            .border_1()
+                                            .border_color(if self.tunnel_sort != "default" {
+                                                t.green_border
+                                            } else {
+                                                t.border
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if self.tunnel_sort != "default" {
+                                                t.green
+                                            } else {
+                                                t.text_dim
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                const STEPS: [&str; 5] = [
+                                                    "default",
+                                                    "ping",
+                                                    "balancers_first",
+                                                    "servers_first",
+                                                    "auto_first",
+                                                ];
+                                                let pos = STEPS
+                                                    .iter()
+                                                    .position(|&s| s == this.tunnel_sort)
+                                                    .unwrap_or(0);
+                                                this.tunnel_sort =
+                                                    STEPS[(pos + 1) % STEPS.len()].to_string();
+                                                cx.notify();
+                                            }))
+                                            .child(tunnel_sort_label),
+                                    ),
+                            )
+                            .child(
                                 div()
                                     .id("tunnel-servers-scroll")
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .w_full()
-                                    .overflow_y_scroll()
-                                    .child(
+                                    .overflow_y_scrollbar()
+                                    .id("tunnel-servers-scrollbar")
+                                    .child({
+                                        let servers_first_order =
+                                            self.tunnel_sort == "servers_first";
+                                        let ordered_sections: Vec<_> = if servers_first_order {
+                                            [servers_section, balancers_section]
+                                                .into_iter()
+                                                .flatten()
+                                                .collect()
+                                        } else {
+                                            [balancers_section, servers_section]
+                                                .into_iter()
+                                                .flatten()
+                                                .collect()
+                                        };
                                         div()
                                             .w_full()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(6.0))
-                                            .children(by_country.into_iter().map(|(cc, list)| {
-                                        let collapsed = self.collapsed_countries.contains(&cc);
-                                        let cc_toggle = cc.clone();
-                                        let cc_ping = cc.clone();
-                                        let best_ms = list
-                                            .iter()
-                                            .filter_map(|s| s.ping_ms)
-                                            .filter(|&m| m > 0)
-                                            .min();
-
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "country-hdr-{cc}"
-                                                    )))
-                                                    .w_full()
-                                                    .min_w(px(0.0))
-                                                    .h(px(30.0))
-                                                    .px(px(10.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(t.bg_elev)
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(6.0))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if !this
-                                                            .collapsed_countries
-                                                            .remove(&cc_toggle)
-                                                        {
-                                                            this.collapsed_countries
-                                                                .insert(cc_toggle.clone());
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(8.0))
-                                                            .child(render_flag_badge(&cc, 18.0, t))
-                                                            .child(
-                                                                div()
-                                                                    .truncate()
-                                                                    .text_size(px(11.5))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(t.text)
-                                                                    .child(self.country_title(&cc)),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .px(px(5.0))
-                                                                    .rounded(px(4.0))
-                                                                    .bg(t.bg_card)
-                                                                    .text_size(px(10.0))
-                                                                    .text_color(t.text_dim)
-                                                                    .child(list.len().to_string()),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .child(
-                                                                div()
-                                                                    .id(SharedString::from(format!(
-                                                                        "country-ping-btn-{cc}"
-                                                                    )))
-                                                                    .px(px(6.0))
-                                                                    .py(px(2.0))
-                                                                    .rounded(px(4.0))
-                                                                    .bg(t.bg_card)
-                                                                    .hover(|s| s.bg(t.bg_hover))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(4.0))
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.ping_country_nodes(
-                                                                                cc_ping.clone(),
-                                                                            );
-                                                                            cx.notify();
-                                                                        },
-                                                                    ))
-                                                                    .child(
-                                                                        svg()
-                                                                            .path("icons/bolt.svg")
-                                                                            .size(px(9.5))
-                                                                            .text_color(
-                                                                                if best_ms.is_some()
-                                                                                {
-                                                                                    t.green
-                                                                                } else {
-                                                                                    t.text_dim
-                                                                                },
-                                                                            ),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_size(px(10.0))
-                                                                            .text_color(
-                                                                                if best_ms.is_some()
-                                                                                {
-                                                                                    t.green
-                                                                                } else {
-                                                                                    t.text_dim
-                                                                                },
-                                                                            )
-                                                                            .child(
-                                                                                if let Some(ms) =
-                                                                                    best_ms
-                                                                                {
-                                                                                    if self.is_en()
-                                                                                    {
-                                                                                        format!(
-                                                                                            "{ms} ms"
-                                                                                        )
-                                                                                    } else {
-                                                                                        format!(
-                                                                                            "{ms} мс"
-                                                                                        )
-                                                                                    }
-                                                                                } else {
-                                                                                    self.tr(
-                                                                                        "Пинг",
-                                                                                        "Ping",
-                                                                                    )
-                                                                                    .to_string()
-                                                                                },
-                                                                            ),
-                                                                    ),
-                                                            )
-                                                            .child(
-                                                                svg()
-                                                                    .path(if collapsed {
-                                                                        "icons/chevron_right.svg"
-                                                                    } else {
-                                                                        "icons/chevron_down.svg"
-                                                                    })
-                                                                    .size(px(12.0))
-                                                                    .text_color(t.text_dim),
-                                                            ),
-                                                    ),
-                                            )
-                                            .when(!collapsed, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w_full()
-                                                        .flex()
-                                                        .flex_wrap()
-                                                        .gap(px(6.0))
-                                                        .children(list.into_iter().map(|srv| {
-                                                            let is_sel =
-                                                                srv.id == self.state.active_id;
-                                                            let sid = srv.id.clone();
-                                                            let sid_ping = srv.id.clone();
-                                                            let proto =
-                                                                detect_protocol_badge(&srv.vless);
-                                                            let stale_thresh =
-                                                                (self.state.auto_ping.interval_s * 2)
-                                                                    .max(300);
-                                                            let (ping_icon_col, ping_text_col, ping_label) =
-                                                                ping_badge_style(
-                                                                    srv.ping_ms,
-                                                                    srv.ping_at,
-                                                                    now_unix_secs(),
-                                                                    stale_thresh,
-                                                                    self.is_en(),
-                                                                    true,
-                                                                    t,
-                                                                );
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "srv-chip-{}",
-                                                                    srv.id
-                                                                )))
-                                                                .w(px(srv_card_w))
-                                                                .p(px(8.0))
-                                                                .rounded(px(8.0))
-                                                                .bg(if is_sel {
-                                                                    t.accent_bg
-                                                                } else {
-                                                                    t.bg_elev
-                                                                })
-                                                                .border_1()
-                                                                .border_color(if is_sel {
-                                                                    t.accent_border
-                                                                } else {
-                                                                    t.border
-                                                                })
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(px(4.0))
-                                                                .child(
-                                                                    div()
-                                                                        .id(SharedString::from(
-                                                                            format!(
-                                                                                "srv-sel-{}",
-                                                                                srv.id
-                                                                            ),
-                                                                        ))
-                                                                        .flex_1()
-                                                                        .min_w(px(0.0))
-                                                                        .cursor_pointer()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .gap(px(7.0))
-                                                                        .on_click(cx.listener(
-                                                                            move |this, _, _, cx| {
-                                                                                this.state
-                                                                                    .active_id =
-                                                                                    sid.clone();
-                                                                                this.reconnect_if_active();
-                                                                                cx.notify();
-                                                                            },
-                                                                        ))
-                                                                        .child(render_flag_badge(
-                                                                            &srv.country,
-                                                                            18.0,
-                                                                            t,
-                                                                        ))
-                                                                        .child(
-                                                                            div()
-                                                                                .flex_1()
-                                                                                .min_w(px(0.0))
-                                                                                .truncate()
-                                                                                .text_size(px(11.0))
-                                                                                .font_weight(
-                                                                                    FontWeight::MEDIUM,
-                                                                                )
-                                                                                .text_color(t.text)
-                                                                                .child(
-                                                                                    srv.name.clone(),
-                                                                                ),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_shrink_0()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .gap(px(4.0))
-                                                                        .child(
-                                                                            div()
-                                                                                .px(px(4.0))
-                                                                                .py(px(1.0))
-                                                                                .rounded(px(4.0))
-                                                                                .bg(t.green_bg)
-                                                                                .text_size(px(9.0))
-                                                                                .font_weight(
-                                                                                    FontWeight::BOLD,
-                                                                                )
-                                                                                .text_color(t.green)
-                                                                                .child(if srv.is_balancer {
-                                                                                    let bm = srv
-                                                                                        .balancer_mode
-                                                                                        .as_deref()
-                                                                                        .unwrap_or(&self.state.vpn_prefs.balancer_mode);
-                                                                                    format!(
-                                                                                        "{} · {}",
-                                                                                        proto,
-                                                                                        balancer_mode_short_label(bm, self.is_en())
-                                                                                    )
-                                                                                } else {
-                                                                                    proto.to_string()
-                                                                                }),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .id(SharedString::from(
-                                                                                    format!(
-                                                                                        "srv-ping-{}",
-                                                                                        srv.id
-                                                                                    ),
-                                                                                ))
-                                                                                .px(px(4.0))
-                                                                                .py(px(1.0))
-                                                                                .rounded(px(4.0))
-                                                                                .bg(t.bg_card)
-                                                                                .cursor_pointer()
-                                                                                .hover(|s| {
-                                                                                    s.bg(t.bg_hover)
-                                                                                })
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .gap(px(3.0))
-                                                                                .on_click(cx.listener(
-                                                                                    move |this, _, _, cx| {
-                                                                                        this.ping_single_node(
-                                                                                            sid_ping.clone(),
-                                                                                        );
-                                                                                        cx.notify();
-                                                                                    },
-                                                                                ))
-                                                                                .child(
-                                                                                    svg()
-                                                                                        .path("icons/bolt.svg")
-                                                                                        .size(px(9.0))
-                                                                                        .text_color(
-                                                                                            ping_icon_col,
-                                                                                        ),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .text_size(
-                                                                                            px(9.5),
-                                                                                        )
-                                                                                        .text_color(
-                                                                                            ping_text_col,
-                                                                                        )
-                                                                                        .child(
-                                                                                            ping_label,
-                                                                                        ),
-                                                                                ),
-                                                                        ),
-                                                                )
-                                                        })),
-                                                )
-                                            })
-                                    })),
-                                    ),
+                                            .gap(px(8.0))
+                                            .children(ordered_sections)
+                                    }),
                             ),
                     );
 
@@ -5445,7 +5904,8 @@ impl TachyonApp {
             div()
                 .id("tunnel-scroll")
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("tunnel-scrollbar")
                 .child(
                     div()
                         .w_full()
@@ -5574,7 +6034,8 @@ impl TachyonApp {
         div()
             .id("desync-scroll")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
+            .id("desync-scrollbar")
             .child(
                 div()
                     .w_full()
@@ -5678,6 +6139,48 @@ impl TachyonApp {
                                         cx.notify();
                                     }))
                                     .child(self.tr("Сбросить кэш", "Reset Cache")),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-desync-reset-all")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .bg(t.bg_elev)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_soft)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.state.desync_prefs = DesyncPrefs::default();
+                                        this.state.vpn_prefs.tls_fragment =
+                                            VpnPrefs::default().tls_fragment;
+                                        let fake_sni = this.state.desync_prefs.fake_sni.clone();
+                                        let udp_range =
+                                            this.state.desync_prefs.udp_out_range.clone();
+                                        let udp_payload =
+                                            this.state.desync_prefs.udp_fake_payload.clone();
+                                        this.fake_sni_input_state.update(cx, |st, cx| {
+                                            st.set_value(fake_sni, window, cx)
+                                        });
+                                        this.udp_out_range_input_state.update(cx, |st, cx| {
+                                            st.set_value(udp_range, window, cx)
+                                        });
+                                        this.udp_fake_payload_input_state.update(cx, |st, cx| {
+                                            st.set_value(udp_payload, window, cx)
+                                        });
+                                        this.state.save();
+                                        this.reconnect_if_active();
+                                        this.show_toast(this.tr(
+                                            "Параметры Desync сброшены по умолчанию",
+                                            "Desync settings reset to defaults",
+                                        ));
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Сбросить всё", "Reset All")),
                             )
                             .child(
                                 div()
@@ -6184,10 +6687,54 @@ impl TachyonApp {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child(self.tr("Параметры TCP и TLS", "TCP & TLS Parameters")),
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.text)
+                                            .child(self.tr(
+                                                "Параметры TCP и TLS",
+                                                "TCP & TLS Parameters",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-desync-reset-tcp")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(t.bg_elev)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_soft)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                reset_desync_tcp_tls(
+                                                    &mut this.state.desync_prefs,
+                                                    &mut this.state.vpn_prefs,
+                                                );
+                                                let fake_sni =
+                                                    this.state.desync_prefs.fake_sni.clone();
+                                                this.fake_sni_input_state.update(cx, |st, cx| {
+                                                    st.set_value(fake_sni, window, cx)
+                                                });
+                                                this.state.save();
+                                                this.reconnect_if_active();
+                                                this.show_toast(this.tr(
+                                                    "Параметры TCP и TLS сброшены",
+                                                    "TCP & TLS settings reset",
+                                                ));
+                                                cx.notify();
+                                            }))
+                                            .child(self.tr("Сбросить", "Reset")),
+                                    ),
                             )
                             .child(self.render_toggle_row(
                                 "toggle-tlsrec-first",
@@ -6349,13 +6896,61 @@ impl TachyonApp {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child(self.tr(
-                                        "UDP, QUIC, Голос и защита Античитов",
-                                        "UDP, QUIC, Voice & Anti-Cheat Protection",
-                                    )),
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.text)
+                                            .child(self.tr(
+                                                "UDP, QUIC, Голос и защита Античитов",
+                                                "UDP, QUIC, Voice & Anti-Cheat Protection",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-desync-reset-udp")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(t.bg_elev)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_soft)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                reset_desync_udp_quic(&mut this.state.desync_prefs);
+                                                let udp_range =
+                                                    this.state.desync_prefs.udp_out_range.clone();
+                                                let udp_payload = this
+                                                    .state
+                                                    .desync_prefs
+                                                    .udp_fake_payload
+                                                    .clone();
+                                                this.udp_out_range_input_state.update(
+                                                    cx,
+                                                    |st, cx| st.set_value(udp_range, window, cx),
+                                                );
+                                                this.udp_fake_payload_input_state.update(
+                                                    cx,
+                                                    |st, cx| st.set_value(udp_payload, window, cx),
+                                                );
+                                                this.state.save();
+                                                this.reconnect_if_active();
+                                                this.show_toast(this.tr(
+                                                    "Параметры UDP, QUIC и античитов сброшены",
+                                                    "UDP, QUIC & anti-cheat settings reset",
+                                                ));
+                                                cx.notify();
+                                            }))
+                                            .child(self.tr("Сбросить", "Reset")),
+                                    ),
                             )
                             .child(self.render_toggle_row(
                                 "toggle-anticheat-bypass",
@@ -7293,7 +7888,8 @@ impl TachyonApp {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
+                    .id("routes-catalog-scrollbar")
                     .child(
                         div()
                             .w_full()
@@ -7753,7 +8349,8 @@ impl TachyonApp {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
+                    .id("custom-rules-scrollbar")
                     .child(div().w_full().flex().flex_col().gap(px(6.0)).children(
                         self.state.custom_rules.iter().map(|rule| {
                             let rid = rule.id.clone();
@@ -8038,7 +8635,8 @@ impl TachyonApp {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
+                    .id("routes-apps-scrollbar")
                     .child(div().w_full().flex().flex_wrap().gap(px(8.0)).children(
                         self.running_apps.iter().map(|app| {
                             let proc_name = app.proc.clone();
@@ -8771,6 +9369,7 @@ impl TachyonApp {
                                 [
                                     ("all", self.tr("Все", "All")),
                                     ("alive", self.tr("Доступные", "Alive")),
+                                    ("AUTO", "AUTO"),
                                     ("AWG", "AWG / WG"),
                                     ("REALITY", "Reality / VLESS"),
                                     ("XHTTP", "XHTTP / WS / gRPC"),
@@ -9028,6 +9627,8 @@ impl TachyonApp {
                                         }
                                         this.balancer_draft_ids
                                             .retain(|id| alive_ids.contains(id.as_str()));
+                                        this.selected_balancer_ids
+                                            .retain(|id| alive_ids.contains(id.as_str()));
                                         this.sanitize_draft_custom_rule_action();
                                         this.show_toast(if this.is_en() {
                                             format!("Removed unreachable nodes: {removed}")
@@ -9037,6 +9638,128 @@ impl TachyonApp {
                                         cx.notify();
                                     }))
                                     .child(self.tr("Очистить недоступные", "Prune Dead")),
+                            )
+                            .child({
+                                let sort_lbl = match self.node_sort.as_str() {
+                                    "ping" => self.tr("Сорт: Пинг", "Sort: Ping"),
+                                    "name" => self.tr("Сорт: Имя", "Sort: Name"),
+                                    "auto_first" => self.tr("Сорт: AUTO", "Sort: AUTO"),
+                                    _ => self.tr("Сорт: Обычная", "Sort: Default"),
+                                };
+                                div()
+                                    .id("btn-nodes-sort")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.node_sort != "default" {
+                                        t.accent_bg
+                                    } else {
+                                        t.bg_card
+                                    })
+                                    .border_1()
+                                    .border_color(if self.node_sort != "default" {
+                                        t.accent_border
+                                    } else {
+                                        t.border
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .text_size(px(10.5))
+                                    .text_color(if self.node_sort != "default" {
+                                        t.accent
+                                    } else {
+                                        t.text_soft
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        const STEPS: [&str; 4] =
+                                            ["default", "ping", "name", "auto_first"];
+                                        let pos = STEPS
+                                            .iter()
+                                            .position(|&s| s == this.node_sort)
+                                            .unwrap_or(0);
+                                        this.node_sort =
+                                            STEPS[(pos + 1) % STEPS.len()].to_string();
+                                        cx.notify();
+                                    }))
+                                    .child(sort_lbl)
+                            })
+                            .child({
+                                let all_marked = self.state.auto_ping.all;
+                                div()
+                                    .id("btn-nodes-autoping-bulk-all")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_card)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_soft)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.state.auto_ping.all {
+                                            this.state.auto_ping.all = false;
+                                            this.state.auto_ping.ids.clear();
+                                            this.show_toast(this.tr(
+                                                "Автопинг снят со всех узлов",
+                                                "Auto-ping unchecked for all nodes",
+                                            ));
+                                        } else {
+                                            this.state.auto_ping.all = true;
+                                            this.state.auto_ping.ids.clear();
+                                            this.show_toast(this.tr(
+                                                "Автопинг включён для всех узлов",
+                                                "Auto-ping enabled for all nodes",
+                                            ));
+                                        }
+                                        this.state.save();
+                                        cx.notify();
+                                    }))
+                                    .child(if all_marked {
+                                        self.tr("Снять автопинг со всех", "Uncheck Auto-Ping")
+                                    } else {
+                                        self.tr("Автопинг для всех", "Auto-Ping All")
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .id("btn-nodes-reset")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_card)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_dim)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.node_filter = "all".to_string();
+                                        this.node_sort = "default".to_string();
+                                        this.hide_ru_by = false;
+                                        this.nodes_balancers_collapsed = false;
+                                        this.nodes_servers_collapsed = false;
+                                        this.balancer_select_mode = false;
+                                        this.balancer_group_select_mode = false;
+                                        this.balancer_draft_ids.clear();
+                                        this.selected_balancer_ids.clear();
+                                        this.state.auto_ping = AutoPingPrefs::default();
+                                        let norm = format_interval_short(
+                                            this.state.auto_ping.interval_s,
+                                            this.is_en(),
+                                        );
+                                        this.auto_ping_interval_input
+                                            .update(cx, |s, cx| s.set_value(norm, window, cx));
+                                        this.state.save();
+                                        this.show_toast(this.tr(
+                                            "Фильтры, сортировка и настройки автопинга узлов сброшены",
+                                            "Node filters, sorting and auto-ping reset to defaults",
+                                        ));
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Сбросить", "Reset")),
                             ),
                     );
 
@@ -9048,51 +9771,36 @@ impl TachyonApp {
                 if self.hide_ru_by && matches!(srv.country.as_str(), "ru" | "by") {
                     return false;
                 }
-                let p = detect_protocol_badge(&srv.vless);
                 match self.node_filter.as_str() {
+                    "all" => true,
                     "alive" => srv.is_balancer || srv.ping_ms.unwrap_or(-1) > 0,
-                    "AWG" => matches!(p, "AWG" | "WG"),
-                    "REALITY" => matches!(p, "REALITY" | "VLESS"),
-                    "XHTTP" => matches!(p, "XHTTP" | "WS" | "GRPC" | "HTTPUP"),
-                    "HY2" => matches!(
-                        p,
-                        "HY2" | "TUIC" | "WDTT" | "QUIC" | "QWDTT" | "CSQTT" | "MASQUE"
-                    ),
-                    "TEWFAI" => {
-                        matches!(p, "TEWFAI" | "MIERU" | "TRUST" | "TRUSTTUNNEL" | "JUICITY")
-                    }
-                    "VMESS" => matches!(
-                        p,
-                        "VMESS"
-                            | "TROJAN"
-                            | "SS"
-                            | "ANYTLS"
-                            | "SHADOWTLS"
-                            | "NAIVE"
-                            | "FPTN"
-                            | "TOR"
-                            | "SSH"
-                            | "SOCKS"
-                            | "SOCKS5"
-                            | "HTTP"
-                    ),
-                    "BALANCER" => srv.is_balancer || p == "BALANCER",
-                    _ => true,
+                    "AUTO" => !srv.is_balancer && is_auto_country(&srv.country),
+                    other => matches_proto_filter(&srv.vless, srv.is_balancer, other),
                 }
             })
             .collect();
 
-        let balancers_vec: Vec<&ServerNode> = filtered_servers
+        let mut balancers_vec: Vec<&ServerNode> = filtered_servers
             .iter()
             .copied()
             .filter(|s| s.is_balancer)
             .collect();
-        let regular_vec: Vec<&ServerNode> = filtered_servers
+        let mut regular_vec: Vec<&ServerNode> = filtered_servers
             .iter()
             .copied()
             .filter(|s| !s.is_balancer)
             .collect();
-        let show_split_headers = !balancers_vec.is_empty() && !regular_vec.is_empty();
+        if self.node_sort != "default" {
+            balancers_vec.sort_by(|a, b| compare_servers_by_sort(a, b, &self.node_sort));
+            regular_vec.sort_by(|a, b| compare_servers_by_sort(a, b, &self.node_sort));
+        }
+        let balancer_visible_ids: Vec<String> =
+            balancers_vec.iter().map(|s| s.id.clone()).collect();
+        let regular_visible_ids: Vec<String> = regular_vec.iter().map(|s| s.id.clone()).collect();
+        let selected_bal_count = self.selected_balancer_ids.len();
+        let selected_srv_count = self.balancer_draft_ids.len();
+        let bal_collapsed = self.nodes_balancers_collapsed;
+        let srv_collapsed = self.nodes_servers_collapsed;
 
         let nodes_inner = div()
             .w_full()
@@ -9100,51 +9808,509 @@ impl TachyonApp {
             .flex_col()
             .gap(px(6.0))
             .when(!balancers_vec.is_empty(), |el| {
-                el.when(show_split_headers, |hel| {
-                    hel.child(
-                        div()
-                            .w_full()
-                            .pt(px(2.0))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.accent)
-                            .child(if self.is_en() {
-                                format!("Balancers ({})", balancers_vec.len())
-                            } else {
-                                format!("Балансировщики ({})", balancers_vec.len())
-                            }),
+                let bal_ids_all = balancer_visible_ids.clone();
+                let bal_ids_ping = self.selected_balancer_ids.clone();
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(t.bg_elev)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("nodes-hdr-balancers")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.nodes_balancers_collapsed =
+                                        !this.nodes_balancers_collapsed;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if bal_collapsed {
+                                            "icons/chevron_right.svg"
+                                        } else {
+                                            "icons/chevron_down.svg"
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(t.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.accent)
+                                        .child(if self.is_en() {
+                                            format!("Balancers ({})", balancers_vec.len())
+                                        } else {
+                                            format!("Балансировщики ({})", balancers_vec.len())
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id("btn-bal-group-select")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(if self.balancer_group_select_mode {
+                                            t.accent_bg
+                                        } else {
+                                            t.bg_card
+                                        })
+                                        .border_1()
+                                        .border_color(if self.balancer_group_select_mode {
+                                            t.accent_border
+                                        } else {
+                                            t.border
+                                        })
+                                        .text_size(px(10.0))
+                                        .text_color(if self.balancer_group_select_mode {
+                                            t.accent
+                                        } else {
+                                            t.text_soft
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.balancer_group_select_mode =
+                                                !this.balancer_group_select_mode;
+                                            if !this.balancer_group_select_mode {
+                                                this.selected_balancer_ids.clear();
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if self.balancer_group_select_mode {
+                                            if self.is_en() {
+                                                format!("Selected ({selected_bal_count})")
+                                            } else {
+                                                format!("Выбрано ({selected_bal_count})")
+                                            }
+                                        } else {
+                                            self.tr("Выбрать", "Select").to_string()
+                                        }),
+                                )
+                                .when(self.balancer_group_select_mode, |ael| {
+                                    let all_selected = !bal_ids_all.is_empty()
+                                        && bal_ids_all
+                                            .iter()
+                                            .all(|id| self.selected_balancer_ids.contains(id));
+                                    ael.child(
+                                        div()
+                                            .id("btn-bal-group-select-all")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(t.bg_card)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_soft)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if all_selected {
+                                                    for id in &bal_ids_all {
+                                                        this.selected_balancer_ids.remove(id);
+                                                    }
+                                                } else {
+                                                    for id in &bal_ids_all {
+                                                        this.selected_balancer_ids
+                                                            .insert(id.clone());
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if all_selected {
+                                                self.tr("Снять все", "Clear All")
+                                            } else {
+                                                self.tr("Выбрать все", "Select All")
+                                            }),
+                                    )
+                                    .when(
+                                        selected_bal_count > 0,
+                                        |bel| {
+                                            bel.child(
+                                                div()
+                                                    .id("btn-bal-group-ping")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(t.bg_card)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.accent)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let mut member_ids = Vec::new();
+                                                        for bal in
+                                                            this.state.servers.iter().filter(|s| {
+                                                                s.is_balancer
+                                                                    && bal_ids_ping.contains(&s.id)
+                                                            })
+                                                        {
+                                                            for mid in resolve_balancer_member_ids(
+                                                                &this.state.servers,
+                                                                bal,
+                                                            ) {
+                                                                if !member_ids.contains(&mid) {
+                                                                    member_ids.push(mid);
+                                                                }
+                                                            }
+                                                        }
+                                                        if member_ids.is_empty() {
+                                                            this.ping_all_nodes();
+                                                        } else {
+                                                            this.ping_nodes_by_ids(&member_ids);
+                                                        }
+                                                        this.show_toast(this.tr(
+                                                        "Запущен пинг выбранных балансировщиков",
+                                                        "Pinging selected balancers",
+                                                    ));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("Пинг", "Ping")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-bal-group-delete")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(t.red_bg)
+                                                    .border_1()
+                                                    .border_color(t.red)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.red)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let to_del =
+                                                            this.selected_balancer_ids.clone();
+                                                        let removed =
+                                                            this.delete_nodes_by_ids(&to_del);
+                                                        this.balancer_group_select_mode = false;
+                                                        this.show_toast(if this.is_en() {
+                                                            format!("Deleted balancers: {removed}")
+                                                        } else {
+                                                            format!(
+                                                                "Удалено балансировщиков: {removed}"
+                                                            )
+                                                        });
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("Удалить", "Delete")),
+                                            )
+                                        },
+                                    )
+                                }),
+                        ),
+                )
+                .when(!bal_collapsed, |bel| {
+                    bel.children(
+                        balancers_vec
+                            .iter()
+                            .map(|srv| self.render_node_row_card(srv, t, cx)),
                     )
                 })
-                .children(
-                    balancers_vec
-                        .iter()
-                        .map(|srv| self.render_node_row_card(srv, t, cx)),
-                )
             })
             .when(!regular_vec.is_empty(), |el| {
-                el.when(show_split_headers, |hel| {
-                    hel.child(
-                        div()
-                            .w_full()
-                            .mt(px(4.0))
-                            .pt(px(6.0))
-                            .border_t_1()
-                            .border_color(t.border)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.text_soft)
-                            .child(if self.is_en() {
-                                format!("Nodes ({})", regular_vec.len())
-                            } else {
-                                format!("Серверы и узлы ({})", regular_vec.len())
-                            }),
+                let srv_ids_all = regular_visible_ids.clone();
+                el.child(
+                    div()
+                        .w_full()
+                        .mt(px(4.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(t.bg_elev)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("nodes-hdr-servers")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.nodes_servers_collapsed = !this.nodes_servers_collapsed;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path(if srv_collapsed {
+                                            "icons/chevron_right.svg"
+                                        } else {
+                                            "icons/chevron_down.svg"
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(t.text_soft),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.text_soft)
+                                        .child(if self.is_en() {
+                                            format!("Servers & Nodes ({})", regular_vec.len())
+                                        } else {
+                                            format!("Серверы и узлы ({})", regular_vec.len())
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id("btn-srv-group-select")
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .bg(if self.balancer_select_mode {
+                                            t.accent_bg
+                                        } else {
+                                            t.bg_card
+                                        })
+                                        .border_1()
+                                        .border_color(if self.balancer_select_mode {
+                                            t.accent_border
+                                        } else {
+                                            t.border
+                                        })
+                                        .text_size(px(10.0))
+                                        .text_color(if self.balancer_select_mode {
+                                            t.accent
+                                        } else {
+                                            t.text_soft
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.balancer_select_mode = !this.balancer_select_mode;
+                                            if !this.balancer_select_mode {
+                                                this.balancer_draft_ids.clear();
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if self.balancer_select_mode {
+                                            if self.is_en() {
+                                                format!("Selected ({selected_srv_count})")
+                                            } else {
+                                                format!("Выбрано ({selected_srv_count})")
+                                            }
+                                        } else {
+                                            self.tr("Выбрать", "Select").to_string()
+                                        }),
+                                )
+                                .when(self.balancer_select_mode, |ael| {
+                                    let all_selected = !srv_ids_all.is_empty()
+                                        && srv_ids_all
+                                            .iter()
+                                            .all(|id| self.balancer_draft_ids.contains(id));
+                                    ael.child(
+                                        div()
+                                            .id("btn-srv-group-select-all")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .bg(t.bg_card)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .text_size(px(10.0))
+                                            .text_color(t.text_soft)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if all_selected {
+                                                    for id in &srv_ids_all {
+                                                        this.balancer_draft_ids.remove(id);
+                                                    }
+                                                } else {
+                                                    for id in &srv_ids_all {
+                                                        this.balancer_draft_ids.insert(id.clone());
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if all_selected {
+                                                self.tr("Снять все", "Clear All")
+                                            } else {
+                                                self.tr("Выбрать все", "Select All")
+                                            }),
+                                    )
+                                    .when(
+                                        selected_srv_count > 0,
+                                        |bel| {
+                                            bel.child(
+                                                div()
+                                                    .id("btn-srv-group-to-balancer")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(t.accent_bg)
+                                                    .border_1()
+                                                    .border_color(t.accent_border)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.accent)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.create_custom_balancer_from_nodes();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        self.tr("В балансировщик", "To Balancer"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-srv-group-ping")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(t.bg_card)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.accent)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let ids: Vec<String> = this
+                                                            .balancer_draft_ids
+                                                            .iter()
+                                                            .cloned()
+                                                            .collect();
+                                                        this.ping_nodes_by_ids(&ids);
+                                                        this.show_toast(this.tr(
+                                                            "Запущен пинг выбранных узлов",
+                                                            "Pinging selected nodes",
+                                                        ));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("Пинг", "Ping")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-srv-group-autoping")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(t.green_bg)
+                                                    .border_1()
+                                                    .border_color(t.green_border)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.green)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let sel: Vec<String> = this
+                                                            .balancer_draft_ids
+                                                            .iter()
+                                                            .cloned()
+                                                            .collect();
+                                                        let all_in_ap = !sel.is_empty()
+                                                            && sel.iter().all(|id| {
+                                                                !this.state.auto_ping.all
+                                                                    && this
+                                                                        .state
+                                                                        .auto_ping
+                                                                        .ids
+                                                                        .contains(id)
+                                                            });
+                                                        this.state.auto_ping.all = false;
+                                                        if all_in_ap {
+                                                            this.state
+                                                                .auto_ping
+                                                                .ids
+                                                                .retain(|id| !sel.contains(id));
+                                                            this.show_toast(this.tr(
+                                                                "Автопинг отключён для выбранных",
+                                                                "Auto-ping disabled for selected",
+                                                            ));
+                                                        } else {
+                                                            for id in sel {
+                                                                if !this
+                                                                    .state
+                                                                    .auto_ping
+                                                                    .ids
+                                                                    .contains(&id)
+                                                                {
+                                                                    this.state
+                                                                        .auto_ping
+                                                                        .ids
+                                                                        .push(id);
+                                                                }
+                                                            }
+                                                            this.show_toast(this.tr(
+                                                                "Автопинг включён для выбранных",
+                                                                "Auto-ping enabled for selected",
+                                                            ));
+                                                        }
+                                                        this.state.save();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("Автопинг", "Auto-Ping")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-srv-group-delete")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(t.red_bg)
+                                                    .border_1()
+                                                    .border_color(t.red)
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.red)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let to_del =
+                                                            this.balancer_draft_ids.clone();
+                                                        let removed =
+                                                            this.delete_nodes_by_ids(&to_del);
+                                                        this.balancer_select_mode = false;
+                                                        this.show_toast(if this.is_en() {
+                                                            format!("Deleted nodes: {removed}")
+                                                        } else {
+                                                            format!("Удалено узлов: {removed}")
+                                                        });
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("Удалить", "Delete")),
+                                            )
+                                        },
+                                    )
+                                }),
+                        ),
+                )
+                .when(!srv_collapsed, |sel| {
+                    sel.children(
+                        regular_vec
+                            .iter()
+                            .map(|srv| self.render_node_row_card(srv, t, cx)),
                     )
                 })
-                .children(
-                    regular_vec
-                        .iter()
-                        .map(|srv| self.render_node_row_card(srv, t, cx)),
-                )
             });
 
         let nodes_list = if scroll_outer {
@@ -9155,7 +10321,8 @@ impl TachyonApp {
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("nodes-full-scrollbar")
                 .child(nodes_inner)
                 .into_any_element()
         };
@@ -9164,7 +10331,8 @@ impl TachyonApp {
             div()
                 .id("nodes-tab-scroll")
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id("nodes-tab-scrollbar")
                 .child(
                     div()
                         .w_full()
@@ -9213,7 +10381,9 @@ impl TachyonApp {
         let sid_edit = srv.id.clone();
         let sid_rename = srv.id.clone();
         let sid_draft = srv.id.clone();
+        let sid_bal_sel = srv.id.clone();
         let in_draft = self.balancer_draft_ids.contains(&srv.id);
+        let in_bal_sel = self.selected_balancer_ids.contains(&srv.id);
         let bal_tag = if srv.is_balancer {
             let bm = srv
                 .balancer_mode
@@ -9279,41 +10449,52 @@ impl TachyonApp {
                         this.reconnect_if_active();
                         cx.notify();
                     }))
-                    .when(self.balancer_select_mode && !srv.is_balancer, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("chk-bal-draft-{}", srv.id)))
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(5.0))
-                                .bg(if in_draft { t.accent_bg } else { t.bg_elev })
-                                .border_1()
-                                .border_color(if in_draft {
-                                    t.accent_border
-                                } else {
-                                    t.border_hi
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.balancer_draft_ids.remove(&sid_draft) {
-                                        this.balancer_draft_ids.insert(sid_draft.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                                .when(in_draft, |cel| {
-                                    cel.child(
-                                        svg()
-                                            .path("icons/check.svg")
-                                            .size(px(11.0))
-                                            .text_color(t.accent),
-                                    )
-                                }),
-                        )
-                    })
+                    .when(
+                        (self.balancer_select_mode && !srv.is_balancer)
+                            || (self.balancer_group_select_mode && srv.is_balancer),
+                        |el| {
+                            let is_bal = srv.is_balancer;
+                            let is_checked = if is_bal { in_bal_sel } else { in_draft };
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("chk-node-sel-{}", srv.id)))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .bg(if is_checked { t.accent_bg } else { t.bg_elev })
+                                    .border_1()
+                                    .border_color(if is_checked {
+                                        t.accent_border
+                                    } else {
+                                        t.border_hi
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if is_bal {
+                                            if !this.selected_balancer_ids.remove(&sid_bal_sel) {
+                                                this.selected_balancer_ids
+                                                    .insert(sid_bal_sel.clone());
+                                            }
+                                        } else if !this.balancer_draft_ids.remove(&sid_draft) {
+                                            this.balancer_draft_ids.insert(sid_draft.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .when(is_checked, |cel| {
+                                        cel.child(
+                                            svg()
+                                                .path("icons/check.svg")
+                                                .size(px(11.0))
+                                                .text_color(t.accent),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
                     .child(render_flag_badge(&srv.country, 22.0, t))
                     .child(
                         div()
@@ -9569,28 +10750,8 @@ impl TachyonApp {
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let was_used = this.state.active_id == sid_del
-                                    || this.state.vpn_prefs.relay_id == sid_del;
-                                this.state.servers.retain(|s| s.id != sid_del);
-                                this.state.auto_ping.ids.retain(|x| x != &sid_del);
-                                this.balancer_draft_ids.remove(&sid_del);
-                                if this.state.vpn_prefs.relay_id == sid_del {
-                                    this.state.vpn_prefs.relay_id.clear();
-                                }
-                                if this.state.active_id == sid_del {
-                                    this.state.active_id = this
-                                        .state
-                                        .servers
-                                        .first()
-                                        .map(|s| s.id.clone())
-                                        .unwrap_or_default();
-                                }
-                                this.sanitize_draft_custom_rule_action();
-                                if was_used {
-                                    this.reconnect_if_active();
-                                } else {
-                                    this.state.save();
-                                }
+                                let ids = HashSet::from([sid_del.clone()]);
+                                this.delete_nodes_by_ids(&ids);
                                 cx.notify();
                             }))
                             .child(
@@ -9613,7 +10774,8 @@ impl TachyonApp {
         div()
             .id("traffic-scroll")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
+            .id("traffic-scrollbar")
             .child(
                 div()
                     .w_full()
@@ -10511,7 +11673,8 @@ impl TachyonApp {
                                 .w_full()
                                 .min_h(px(180.0))
                                 .max_h(px(460.0))
-                                .overflow_y_scroll()
+                                .overflow_y_scrollbar()
+                                .id("flight-list-scrollbar")
                                 .child(
                                     div()
                                         .w_full()
@@ -10634,7 +11797,8 @@ impl TachyonApp {
                             .w_full()
                             .min_h(px(180.0))
                             .max_h(px(460.0))
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
+                            .id("conns-list-scrollbar")
                             .child(
                                 div()
                                     .w_full()
@@ -10835,7 +11999,8 @@ impl TachyonApp {
         div()
             .id("options-scroll")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
+            .id("options-scrollbar")
             .child(
                 div()
                     .w_full()
@@ -11105,6 +12270,161 @@ impl TachyonApp {
                                                 }))
                                                 .child(drl)
                                         }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_elev)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(t.text)
+                                                    .child(self.tr(
+                                                        "DNS для прямых запросов (Direct)",
+                                                        "Direct DNS Resolver",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap(px(4.0))
+                                                    .children(
+                                                        [
+                                                            ("77.88.8.8", "Yandex 77.88.8.8"),
+                                                            ("77.88.8.1", "Safe 77.88.8.1"),
+                                                            ("1.1.1.1", "1.1.1.1"),
+                                                            ("8.8.8.8", "8.8.8.8"),
+                                                            ("9.9.9.9", "9.9.9.9"),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(ip_val, ip_lbl)| {
+                                                            let act =
+                                                                p.dns_bootstrap.trim() == ip_val;
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "opt-direct-dns-{ip_val}"
+                                                                )))
+                                                                .px(px(6.0))
+                                                                .py(px(2.0))
+                                                                .rounded(px(4.0))
+                                                                .cursor_pointer()
+                                                                .bg(if act {
+                                                                    t.accent_bg
+                                                                } else {
+                                                                    t.bg_card
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if act {
+                                                                    t.accent_border
+                                                                } else {
+                                                                    t.border
+                                                                })
+                                                                .text_size(px(10.0))
+                                                                .text_color(if act {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.text_dim
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.state
+                                                                            .vpn_prefs
+                                                                            .dns_bootstrap =
+                                                                            ip_val.to_string();
+                                                                        this.direct_dns_input_state
+                                                                            .update(cx, |s, cx| {
+                                                                                s.set_value(
+                                                                                    ip_val,
+                                                                                    window,
+                                                                                    cx,
+                                                                                )
+                                                                            });
+                                                                        this.state.save();
+                                                                        this.reconnect_if_active();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(ip_lbl)
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("input-direct-dns")
+                                                    .flex_1()
+                                                    .min_w(px(140.0))
+                                                    .h(px(28.0))
+                                                    .child(styled_input(
+                                                        &self.direct_dns_input_state,
+                                                        px(28.0),
+                                                        11.0,
+                                                        t,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-apply-direct-dns")
+                                                    .h(px(28.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.bg_card)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_soft)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let val = this
+                                                            .direct_dns_input_state
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_string();
+                                                        this.state.vpn_prefs.dns_bootstrap =
+                                                            if val.is_empty() {
+                                                                VpnPrefs::default().dns_bootstrap
+                                                            } else {
+                                                                val
+                                                            };
+                                                        this.state.save();
+                                                        this.reconnect_if_active();
+                                                        this.show_toast(this.tr(
+                                                            "Прямой DNS применён",
+                                                            "Direct DNS applied",
+                                                        ));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("Применить", "Apply")),
+                                            ),
                                     ),
                             )
                             .child(
@@ -11569,6 +12889,79 @@ impl TachyonApp {
                                                     }),
                                             ),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-options-reset-defaults")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.bg_elev)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_soft)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let was_autostart = this.state.vpn_prefs.autostart;
+                                        this.state.vpn_prefs = VpnPrefs::default();
+                                        this.state.auto_ping = AutoPingPrefs::default();
+                                        if was_autostart {
+                                            crate::set_autostart(false);
+                                        }
+                                        this.close_to_tray_flag.store(
+                                            this.state.vpn_prefs.close_to_tray,
+                                            Ordering::Relaxed,
+                                        );
+                                        this.log_filter_level =
+                                            this.state.vpn_prefs.log_level.clone();
+                                        let custom_dns = this.state.vpn_prefs.custom_dns.clone();
+                                        let direct_dns =
+                                            this.state.vpn_prefs.dns_bootstrap.clone();
+                                        let ntp_srv = this.state.vpn_prefs.ntp_server.clone();
+                                        let bal_url = this.state.vpn_prefs.balancer_url.clone();
+                                        let bal_inc =
+                                            this.state.vpn_prefs.balancer_include_regex.clone();
+                                        let bal_exc =
+                                            this.state.vpn_prefs.balancer_exclude_regex.clone();
+                                        let bal_words = this
+                                            .state
+                                            .vpn_prefs
+                                            .balancer_excluded_countries
+                                            .join(", ");
+                                        let ap_iv = format_interval_short(
+                                            this.state.auto_ping.interval_s,
+                                            this.is_en(),
+                                        );
+                                        this.custom_dns_input_state.update(cx, |s, cx| {
+                                            s.set_value(custom_dns, window, cx)
+                                        });
+                                        this.direct_dns_input_state.update(cx, |s, cx| {
+                                            s.set_value(direct_dns, window, cx)
+                                        });
+                                        this.ntp_server_input_state.update(cx, |s, cx| {
+                                            s.set_value(ntp_srv, window, cx)
+                                        });
+                                        this.bal_url_input_state
+                                            .update(cx, |s, cx| s.set_value(bal_url, window, cx));
+                                        this.bal_include_input_state
+                                            .update(cx, |s, cx| s.set_value(bal_inc, window, cx));
+                                        this.bal_exclude_input_state
+                                            .update(cx, |s, cx| s.set_value(bal_exc, window, cx));
+                                        this.bal_words_input_state
+                                            .update(cx, |s, cx| s.set_value(bal_words, window, cx));
+                                        this.auto_ping_interval_input
+                                            .update(cx, |s, cx| s.set_value(ap_iv, window, cx));
+                                        this.state.save();
+                                        this.reconnect_if_active();
+                                        this.show_toast(this.tr(
+                                            "Настройки опций сброшены по умолчанию",
+                                            "Options reset to defaults",
+                                        ));
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Сбросить по умолчанию", "Reset Defaults")),
                             ),
                     )
                     .child(self.render_toggle_row(
@@ -11739,6 +13132,25 @@ impl TachyonApp {
                         cx.listener(|this, _, _, cx| {
                             this.state.vpn_prefs.minimize_to_tray =
                                 !this.state.vpn_prefs.minimize_to_tray;
+                            this.state.save();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.render_toggle_row(
+                        "opt-lightning-in-balancer",
+                        self.tr(
+                            "Молния: искать внутри балансировщика",
+                            "Lightning: Pick Within Active Balancer",
+                        ),
+                        self.tr(
+                            "Если активен балансировщик, кнопка быстрого выбора находит лучший узел внутри его пула",
+                            "When a balancer is active, the quick-select lightning button picks the fastest member inside its pool",
+                        ),
+                        p.lightning_in_balancer,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.vpn_prefs.lightning_in_balancer =
+                                !this.state.vpn_prefs.lightning_in_balancer;
                             this.state.save();
                             cx.notify();
                         }),
@@ -13004,7 +14416,8 @@ impl TachyonApp {
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
+                            .id("balancer-modal-scrollbar")
                             .child(div().w_full().flex().flex_col().gap(px(7.0)).children(body)),
                     ),
             )
@@ -13294,7 +14707,8 @@ impl TachyonApp {
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
+                            .id("node-inspector-scrollbar")
                             .child(
                                 div()
                                     .w_full()
@@ -13578,7 +14992,8 @@ impl TachyonApp {
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
+                            .id("edit-bal-scrollbar")
                             .child(
                                 div()
                                     .w_full()
@@ -14320,7 +15735,8 @@ impl TachyonApp {
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
+                            .id("node-picker-scrollbar")
                             .child(
                                 div()
                                     .w_full()
@@ -14652,7 +16068,8 @@ impl TachyonApp {
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .w_full()
-                                    .overflow_y_scroll()
+                                    .overflow_y_scrollbar()
+                                    .id("subs-modal-scrollbar")
                                     .child(div().w_full().flex().flex_col().gap(px(6.0)).children(
                                         self.state.subscriptions.iter().map(|sub| {
                                             let sub_url = sub.url.clone();
@@ -15087,16 +16504,21 @@ impl TachyonApp {
                             )
                             .child(
                                 div()
-                                    .id("log-modal-scroll")
                                     .flex_1()
                                     .min_h(px(0.0))
                                     .w_full()
-                                    .p(px(10.0))
                                     .rounded(px(8.0))
                                     .bg(t.bg)
                                     .border_1()
                                     .border_color(t.border)
-                                    .overflow_y_scroll()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .id("log-modal-scroll")
+                                            .size_full()
+                                            .p(px(10.0))
+                                            .overflow_y_scrollbar()
+                                            .id("log-modal-scrollbar")
                                     .font_family(if cfg!(target_os = "macos") {
                                         "Menlo"
                                     } else if cfg!(target_os = "windows") {
@@ -15140,6 +16562,7 @@ impl TachyonApp {
                                             }))
                                             .into_any_element()
                                     }),
+                                    ),
                             ),
                     )
                     .into_any_element(),
@@ -15332,13 +16755,210 @@ fn this_log_filter_eq(cur: &str, candidate: &str) -> bool {
     cur.trim().eq_ignore_ascii_case(candidate)
 }
 
+pub(crate) fn is_auto_country(cc: &str) -> bool {
+    let lower = cc.trim().to_ascii_lowercase();
+    lower.is_empty() || lower == "auto" || lower == "xx"
+}
+
+pub(crate) fn normalize_country_group(cc: &str) -> String {
+    if is_auto_country(cc) {
+        "auto".to_string()
+    } else {
+        cc.trim().to_ascii_lowercase()
+    }
+}
+
+pub(crate) fn collect_tunnel_country_codes(servers: &[ServerNode]) -> Vec<String> {
+    let mut codes = Vec::new();
+    let mut has_auto = false;
+    for srv in servers {
+        if srv.is_balancer {
+            continue;
+        }
+        let norm = normalize_country_group(&srv.country);
+        if norm == "auto" {
+            has_auto = true;
+        } else if !codes.contains(&norm) {
+            codes.push(norm);
+        }
+    }
+    codes.sort();
+    if has_auto {
+        codes.push("auto".to_string());
+    }
+    codes
+}
+
+pub(crate) fn matches_proto_filter(uri: &str, is_balancer: bool, filter: &str) -> bool {
+    let p = detect_protocol_badge(uri);
+    match filter {
+        "alive" => true,
+        "AUTO" => false,
+        "AWG" => matches!(p, "AWG" | "WG"),
+        "REALITY" => matches!(p, "REALITY" | "VLESS"),
+        "XHTTP" => matches!(p, "XHTTP" | "WS" | "GRPC" | "HTTPUP"),
+        "HY2" => matches!(
+            p,
+            "HY2" | "TUIC" | "WDTT" | "QUIC" | "QWDTT" | "CSQTT" | "MASQUE"
+        ),
+        "TEWFAI" => matches!(p, "TEWFAI" | "MIERU" | "TRUST" | "TRUSTTUNNEL" | "JUICITY"),
+        "VMESS" => matches!(
+            p,
+            "VMESS"
+                | "TROJAN"
+                | "SS"
+                | "ANYTLS"
+                | "SHADOWTLS"
+                | "NAIVE"
+                | "FPTN"
+                | "TOR"
+                | "SSH"
+                | "SOCKS"
+                | "SOCKS5"
+                | "HTTP"
+        ),
+        "BALANCER" => is_balancer || p == "BALANCER",
+        _ => true,
+    }
+}
+
+pub(crate) fn compare_servers_by_sort(
+    a: &ServerNode,
+    b: &ServerNode,
+    sort: &str,
+) -> std::cmp::Ordering {
+    match sort {
+        "ping" => {
+            let pa = a.ping_ms.filter(|&m| m > 0).unwrap_or(i64::MAX);
+            let pb = b.ping_ms.filter(|&m| m > 0).unwrap_or(i64::MAX);
+            pa.cmp(&pb)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }
+        "name" => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id)),
+        "auto_first" => {
+            let aa = is_auto_country(&a.country);
+            let ab = is_auto_country(&b.country);
+            ab.cmp(&aa).then_with(|| {
+                let pa = a.ping_ms.filter(|&m| m > 0).unwrap_or(i64::MAX);
+                let pb = b.ping_ms.filter(|&m| m > 0).unwrap_or(i64::MAX);
+                pa.cmp(&pb)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            })
+        }
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+pub(crate) fn resolve_balancer_member_ids(
+    servers: &[ServerNode],
+    balancer: &ServerNode,
+) -> Vec<String> {
+    let Some(payload) = decode_balancer_uri(&balancer.vless) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for m in &payload.members {
+        let matched = servers
+            .iter()
+            .find(|s| !s.is_balancer && s.vless == m.vless)
+            .or_else(|| servers.iter().find(|s| !s.is_balancer && s.name == m.name));
+        if let Some(srv) = matched
+            && !ids.contains(&srv.id)
+        {
+            ids.push(srv.id.clone());
+        }
+    }
+    ids
+}
+
+pub(crate) fn select_fastest_node_id(
+    servers: &[ServerNode],
+    active_id: &str,
+    prefer_balancer_members: bool,
+) -> (Option<String>, bool, Vec<String>) {
+    if prefer_balancer_members
+        && let Some(active_bal) = servers.iter().find(|s| s.id == active_id && s.is_balancer)
+    {
+        let member_ids = resolve_balancer_member_ids(servers, active_bal);
+        let id_set: HashSet<&str> = member_ids.iter().map(String::as_str).collect();
+        let best = servers
+            .iter()
+            .filter(|s| {
+                !s.is_balancer && id_set.contains(s.id.as_str()) && s.ping_ms.unwrap_or(-1) > 0
+            })
+            .min_by_key(|s| s.ping_ms.unwrap_or(999_999))
+            .map(|s| s.id.clone());
+        return (best, true, member_ids);
+    }
+
+    let best = servers
+        .iter()
+        .filter(|s| !s.is_balancer && s.ping_ms.unwrap_or(-1) > 0)
+        .min_by_key(|s| s.ping_ms.unwrap_or(999_999))
+        .map(|s| s.id.clone());
+    (best, false, Vec::new())
+}
+
+pub(crate) fn reset_desync_tcp_tls(d: &mut DesyncPrefs, vpn_prefs: &mut VpnPrefs) {
+    let def = DesyncPrefs::default();
+    let vpn_def = VpnPrefs::default();
+    d.tlsrec_first = def.tlsrec_first;
+    d.auto_direct = def.auto_direct;
+    d.auto_tune = def.auto_tune;
+    d.seqovl = def.seqovl;
+    d.syndata = def.syndata;
+    d.wsize = def.wsize;
+    d.wscale = def.wscale;
+    d.host_fake = def.host_fake;
+    d.mode = def.mode;
+    d.fooling = def.fooling;
+    d.split_pos = def.split_pos;
+    d.fake_ttl = def.fake_ttl;
+    d.fake_sni = def.fake_sni;
+    d.repeats = def.repeats;
+    d.split_delay_ms = def.split_delay_ms;
+    d.tls_split = def.tls_split;
+    d.oob = def.oob;
+    d.host_mixed_case = def.host_mixed_case;
+    d.domain_padding = def.domain_padding;
+    d.fake_payload = def.fake_payload;
+    vpn_prefs.tls_fragment = vpn_def.tls_fragment;
+}
+
+pub(crate) fn reset_desync_udp_quic(d: &mut DesyncPrefs) {
+    let def = DesyncPrefs::default();
+    d.anticheat_bypass = def.anticheat_bypass;
+    d.lists_override_game_bypass = def.lists_override_game_bypass;
+    d.quic_fake = def.quic_fake;
+    d.udp_fake = def.udp_fake;
+    d.quic_repeats = def.quic_repeats;
+    d.udp_repeats = def.udp_repeats;
+    d.udp_fake_ttl = def.udp_fake_ttl;
+    d.block_quic = def.block_quic;
+    d.discord_udp_fake = def.discord_udp_fake;
+    d.stun_fake = def.stun_fake;
+    d.ipfrag = def.ipfrag;
+    d.udplen = def.udplen;
+    d.udp_keep_socket = def.udp_keep_socket;
+    d.udp_out_range = def.udp_out_range;
+    d.udp_fake_payload = def.udp_fake_payload;
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_card_width, balancer_mode_short_label, connect_stage_label,
-        decode_text_bytes_smart, format_bytes_human, is_valid_time_window, mask_secret,
-        parse_custom_rule_entries, parse_duration_secs, parse_picked_paths_output,
+        adaptive_card_width, balancer_mode_short_label, collect_tunnel_country_codes,
+        compare_servers_by_sort, connect_stage_label, decode_text_bytes_smart, format_bytes_human,
+        is_auto_country, is_valid_time_window, mask_secret, parse_custom_rule_entries,
+        parse_duration_secs, parse_picked_paths_output, reset_desync_tcp_tls,
+        reset_desync_udp_quic, select_fastest_node_id,
     };
+    use crate::state::{DesyncPrefs, ServerNode, VpnPrefs};
+    use crate::vpn::{BalancerMember, BalancerPayload, encode_balancer_uri};
 
     #[test]
     fn test_adaptive_card_width_fits_all_viewports() {
@@ -15477,5 +17097,161 @@ mod tests {
         assert_eq!(decode_text_bytes_smart(&utf8_bom), "[I]");
         let utf16_le = [0xFF, 0xFE, b'[', 0, b'I', 0, b']', 0];
         assert_eq!(decode_text_bytes_smart(&utf16_le), "[I]");
+    }
+
+    fn make_test_node(
+        id: &str,
+        name: &str,
+        vless: &str,
+        country: &str,
+        ping_ms: Option<i64>,
+        is_balancer: bool,
+    ) -> ServerNode {
+        ServerNode {
+            id: id.to_string(),
+            name: name.to_string(),
+            vless: vless.to_string(),
+            country: country.to_string(),
+            sub_id: None,
+            is_balancer,
+            balancer_mode: None,
+            member_count: None,
+            ping_ms,
+            ping_at: None,
+            alive: None,
+        }
+    }
+
+    #[test]
+    fn test_tunnel_sort_countries_and_lightning_in_balancer() {
+        assert!(is_auto_country(""));
+        assert!(is_auto_country("auto"));
+        assert!(is_auto_country("XX"));
+        assert!(!is_auto_country("de"));
+
+        let s_de = make_test_node(
+            "de-1",
+            "DE-Fast",
+            "vless://a@1.1.1.1:443",
+            "de",
+            Some(45),
+            false,
+        );
+        let s_nl = make_test_node(
+            "nl-1",
+            "NL-Slow",
+            "vless://b@2.2.2.2:443",
+            "nl",
+            Some(90),
+            false,
+        );
+        let s_us = make_test_node(
+            "us-1",
+            "US-Top",
+            "vless://c@3.3.3.3:443",
+            "us",
+            Some(12),
+            false,
+        );
+        let s_auto = make_test_node(
+            "au-1",
+            "Unknown",
+            "vless://d@4.4.4.4:443",
+            "auto",
+            Some(80),
+            false,
+        );
+
+        let bal_uri = encode_balancer_uri(&BalancerPayload {
+            name: "EU Pool".to_string(),
+            mode: "stability".to_string(),
+            url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: "3m".to_string(),
+            tolerance: 80,
+            pool: 2,
+            pool_tolerance: 80,
+            sticky_hash: vec![],
+            quota_mib: 0,
+            members: vec![
+                BalancerMember {
+                    name: s_de.name.clone(),
+                    vless: s_de.vless.clone(),
+                    country: s_de.country.clone(),
+                },
+                BalancerMember {
+                    name: s_nl.name.clone(),
+                    vless: s_nl.vless.clone(),
+                    country: s_nl.country.clone(),
+                },
+            ],
+        });
+        let bal = make_test_node("bal-eu", "EU Pool", &bal_uri, "xx", None, true);
+        let all = vec![
+            bal,
+            s_nl.clone(),
+            s_de.clone(),
+            s_us.clone(),
+            s_auto.clone(),
+        ];
+
+        assert_eq!(
+            collect_tunnel_country_codes(&all),
+            vec!["de", "nl", "us", "auto"]
+        );
+
+        let (best_in_bal, from_bal, members) = select_fastest_node_id(&all, "bal-eu", true);
+        assert!(from_bal);
+        assert_eq!(members, vec!["de-1", "nl-1"]);
+        assert_eq!(best_in_bal.as_deref(), Some("de-1"));
+
+        let (best_global, from_bal_off, _) = select_fastest_node_id(&all, "bal-eu", false);
+        assert!(!from_bal_off);
+        assert_eq!(best_global.as_deref(), Some("us-1"));
+
+        let mut sorted_ping = [s_nl, s_us.clone(), s_de.clone()];
+        sorted_ping.sort_by(|a, b| compare_servers_by_sort(a, b, "ping"));
+        assert_eq!(
+            sorted_ping
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["us-1", "de-1", "nl-1"]
+        );
+
+        let mut sorted_auto = [s_us, s_auto, s_de];
+        sorted_auto.sort_by(|a, b| compare_servers_by_sort(a, b, "auto_first"));
+        assert_eq!(sorted_auto[0].id, "au-1");
+    }
+
+    #[test]
+    fn test_desync_section_resets_preserve_other_section() {
+        let mut d = DesyncPrefs {
+            tlsrec_first: false,
+            fake_ttl: 11,
+            fake_sni: "custom.example".to_string(),
+            udp_repeats: 12,
+            block_quic: true,
+            udp_out_range: "1-5".to_string(),
+            ..DesyncPrefs::default()
+        };
+        let mut vpn = VpnPrefs {
+            tls_fragment: false,
+            ..VpnPrefs::default()
+        };
+
+        reset_desync_tcp_tls(&mut d, &mut vpn);
+        let def = DesyncPrefs::default();
+        assert_eq!(d.tlsrec_first, def.tlsrec_first);
+        assert_eq!(d.fake_ttl, def.fake_ttl);
+        assert_eq!(d.fake_sni, def.fake_sni);
+        assert!(vpn.tls_fragment);
+        assert_eq!(d.udp_repeats, 12);
+        assert!(d.block_quic);
+        assert_eq!(d.udp_out_range, "1-5");
+
+        reset_desync_udp_quic(&mut d);
+        assert_eq!(d.udp_repeats, def.udp_repeats);
+        assert_eq!(d.block_quic, def.block_quic);
+        assert_eq!(d.udp_out_range, def.udp_out_range);
     }
 }

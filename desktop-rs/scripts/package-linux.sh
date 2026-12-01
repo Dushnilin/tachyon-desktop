@@ -49,7 +49,7 @@ Icon=tachyon
 Terminal=false
 Categories=Network;Security;VPN;
 MimeType=x-scheme-handler/tachyon;
-StartupWMClass=tachyon
+StartupWMClass=io.tachyon.desktop
 EOF
 
 cat > "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/tachyon.svg" << 'EOF'
