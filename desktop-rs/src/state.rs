@@ -49,6 +49,8 @@ pub struct SubscriptionItem {
     pub count: usize,
     pub updated_at: String,
     pub meta: Option<SubscriptionMeta>,
+    pub auto_update_hours: u32,
+    pub last_updated_unix: u64,
 }
 
 #[allow(dead_code)]
@@ -129,6 +131,10 @@ pub struct VpnPrefs {
     pub strict_route: bool,
     #[serde(default)]
     pub adblock: bool,
+    #[serde(default)]
+    pub adblock_custom_urls: Vec<String>,
+    #[serde(default)]
+    pub adblock_custom_rules: Vec<String>,
     #[serde(default = "default_true")]
     pub tls_fragment: bool,
     #[serde(default)]
@@ -200,6 +206,38 @@ pub struct VpnPrefs {
     /// true — кнопка «Молния» ищет быстрейший узел внутри активного балансировщика, если выбран балансировщик.
     #[serde(default = "default_true")]
     pub lightning_in_balancer: bool,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String, // "auto" | "stable" | "beta"
+    #[serde(default)]
+    pub privacy_mode: bool,
+    #[serde(default)]
+    pub sub_auto_update_hours: u32,
+    #[serde(default)]
+    pub merged_subscription_ids: Vec<String>,
+    #[serde(default)]
+    pub home_wifi_enabled: bool,
+    #[serde(default)]
+    pub trusted_wifi_ssids: Vec<String>,
+    #[serde(default = "default_true")]
+    pub smart_failover_enabled: bool,
+    #[serde(default = "default_true")]
+    pub smart_detect_enabled: bool,
+    #[serde(default)]
+    pub dns_desync_doh_dot: bool,
+    #[serde(default)]
+    pub dns_strip_svcb_hints: bool,
+    #[serde(default)]
+    pub dns_overrides: Vec<String>,
+    #[serde(default)]
+    pub custom_desync_profiles: Vec<crate::desync_gen::NamedDesyncProfile>,
+    #[serde(default)]
+    pub app_strategies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub global_hotkey_enabled: bool,
+}
+
+fn default_update_channel() -> String {
+    "auto".to_string()
 }
 
 fn default_mode() -> String {
@@ -303,6 +341,8 @@ impl Default for VpnPrefs {
             sniff: true,
             strict_route: true,
             adblock: false,
+            adblock_custom_urls: Vec::new(),
+            adblock_custom_rules: Vec::new(),
             tls_fragment: true,
             relay_id: String::new(),
             balancer_mode: default_balancer_mode(),
@@ -333,6 +373,20 @@ impl Default for VpnPrefs {
             ntp_enabled: false,
             ntp_server: default_ntp_server(),
             lightning_in_balancer: true,
+            update_channel: default_update_channel(),
+            privacy_mode: false,
+            sub_auto_update_hours: 0,
+            merged_subscription_ids: Vec::new(),
+            home_wifi_enabled: false,
+            trusted_wifi_ssids: Vec::new(),
+            smart_failover_enabled: true,
+            smart_detect_enabled: true,
+            dns_desync_doh_dot: false,
+            dns_strip_svcb_hints: false,
+            dns_overrides: Vec::new(),
+            custom_desync_profiles: Vec::new(),
+            app_strategies: BTreeMap::new(),
+            global_hotkey_enabled: false,
         }
     }
 }
@@ -1089,7 +1143,7 @@ impl PersistedState {
         changed
     }
 
-    fn finalize_loaded(mut parsed: Self) -> Self {
+    pub(crate) fn finalize_loaded(mut parsed: Self) -> Self {
         for item in ROUTE_CATALOG {
             parsed
                 .list_modes
@@ -1170,6 +1224,11 @@ impl PersistedState {
         }
         if fs::rename(&tmp_path, path).is_err() && fs::copy(&tmp_path, path).is_ok() {
             let _ = fs::remove_file(&tmp_path);
+        }
+        if path.file_name().and_then(|s| s.to_str()) == Some("state.json")
+            && let Some(dir) = path.parent()
+        {
+            let _ = crate::backup::record_revision(dir, self, "save");
         }
     }
 
@@ -1340,7 +1399,7 @@ impl PersistedState {
         }
 
         // Map custom rules in `{ "type": ..., "value": ..., "action": ... }` format
-        let custom_rules: Vec<serde_json::Value> = self
+        let mut custom_rules: Vec<serde_json::Value> = self
             .custom_rules
             .iter()
             .filter(|r| !r.value.trim().is_empty() && r.action != "off")
@@ -1358,6 +1417,27 @@ impl PersistedState {
                 })
             })
             .collect();
+
+        if !self.vpn_prefs.adblock_custom_rules.is_empty() {
+            let raw_rules = self.vpn_prefs.adblock_custom_rules.join("\n");
+            let (block_domains, allow_domains) = parse_adguard_hosts_rules(&raw_rules);
+            for dom in allow_domains {
+                custom_rules.push(serde_json::json!({
+                    "type": "domain",
+                    "value": dom,
+                    "action": "direct",
+                    "timeWindow": "",
+                }));
+            }
+            for dom in block_domains {
+                custom_rules.push(serde_json::json!({
+                    "type": "domain",
+                    "value": dom,
+                    "action": "block",
+                    "timeWindow": "",
+                }));
+            }
+        }
 
         // Collect all referenced `NODE_<id>` outbounds from community lists and custom rules
         let mut extra_nodes: Vec<serde_json::Value> = Vec::new();
@@ -1467,7 +1547,7 @@ impl PersistedState {
             "listsOverrideGameBypass": self.desync_prefs.lists_override_game_bypass,
         });
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "vless": active_vless,
             "detourVless": detour_vless,
             "mode": self.vpn_prefs.mode,
@@ -1505,6 +1585,32 @@ impl PersistedState {
             "extraNodes": extra_nodes,
             "desync": desync_json
         });
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "autoReconnect".to_string(),
+                serde_json::json!(self.vpn_prefs.auto_reconnect),
+            );
+            obj.insert(
+                "dnsDesyncDohDot".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_desync_doh_dot),
+            );
+            obj.insert(
+                "dnsStripSvcbHints".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_strip_svcb_hints),
+            );
+            obj.insert(
+                "dnsOverrides".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_overrides),
+            );
+            obj.insert(
+                "customDesyncProfiles".to_string(),
+                serde_json::json!(self.vpn_prefs.custom_desync_profiles),
+            );
+            obj.insert(
+                "appStrategies".to_string(),
+                serde_json::json!(self.vpn_prefs.app_strategies),
+            );
+        }
 
         payload.to_string()
     }
@@ -2247,6 +2353,8 @@ fn scan_leveldb_bytes(
                             count,
                             updated_at: "Из прошлой версии".to_string(),
                             meta: None,
+                            auto_update_hours: 0,
+                            last_updated_unix: 0,
                         });
                     }
                     if !parsed.is_empty() {
@@ -2423,6 +2531,103 @@ fn extract_balanced_json_object(slice: &[u8]) -> Option<String> {
     None
 }
 
+fn normalize_filter_domain(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("*.") {
+        s = rest.to_string();
+    }
+    if let Some(pos) = s.find(['^', '$', '/']) {
+        s.truncate(pos);
+    }
+    let s = s.trim_matches('.').trim();
+    if s.is_empty()
+        || s == "localhost"
+        || s.contains('*')
+        || s.contains(' ')
+        || s.contains('\t')
+        || !s.contains('.')
+    {
+        return None;
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// Разбирает правила в формате hosts (`0.0.0.0 domain`) и AdGuard (`||domain^`, `@@||allow^`).
+pub fn parse_adguard_hosts_rules(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut block_domains = Vec::new();
+    let mut allow_domains = Vec::new();
+    let mut seen_block = std::collections::HashSet::new();
+    let mut seen_allow = std::collections::HashSet::new();
+
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('!')
+            || line.starts_with('#')
+            || line.starts_with('[')
+        {
+            continue;
+        }
+        if let Some((before_comment, _)) = line.split_once(" #") {
+            line = before_comment.trim();
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@@") {
+            let candidate = rest.strip_prefix("||").unwrap_or(rest);
+            if let Some(dom) = normalize_filter_domain(candidate)
+                && seen_allow.insert(dom.clone())
+            {
+                allow_domains.push(dom);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("||") {
+            if let Some(dom) = normalize_filter_domain(rest)
+                && seen_block.insert(dom.clone())
+            {
+                block_domains.push(dom);
+            }
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 && matches!(parts[0], "0.0.0.0" | "127.0.0.1" | "::" | "::1") {
+            for host in &parts[1..] {
+                if host.starts_with('#') {
+                    break;
+                }
+                if let Some(dom) = normalize_filter_domain(host)
+                    && seen_block.insert(dom.clone())
+                {
+                    block_domains.push(dom);
+                }
+            }
+            continue;
+        }
+        if parts.len() == 1
+            && let Some(dom) = normalize_filter_domain(parts[0])
+            && seen_block.insert(dom.clone())
+        {
+            block_domains.push(dom);
+        }
+    }
+
+    (block_domains, allow_domains)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2499,5 +2704,46 @@ mod tests {
         assert_eq!(detect_country_code("Америка / Нью-Йорк"), "us");
         assert_eq!(detect_country_code("Корейский сервер"), "kr");
         assert_eq!(detect_country_code("Сервер Рим"), "it");
+    }
+
+    #[test]
+    fn parses_adguard_and_hosts_rules() {
+        let raw = "
+            ! AdGuard header
+            # hosts comment
+            0.0.0.0 ads.example.com # tracker
+            127.0.0.1 localhost analytics.example.org
+            ||doubleclick.net^
+            @@||safe.ads.example.com^$important
+            telemetry.vendor.test
+        ";
+        let (block, allow) = parse_adguard_hosts_rules(raw);
+        assert_eq!(
+            block,
+            vec![
+                "ads.example.com",
+                "analytics.example.org",
+                "doubleclick.net",
+                "telemetry.vendor.test"
+            ]
+        );
+        assert_eq!(allow, vec!["safe.ads.example.com"]);
+
+        let mut st = PersistedState::default();
+        st.vpn_prefs.adblock_custom_rules =
+            vec!["||blocked.ad^".to_string(), "@@||allowed.ad^".to_string()];
+        let payload: serde_json::Value =
+            serde_json::from_str(&st.build_connect_payload(None)).unwrap();
+        let rules = payload["customRules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["value"] == "allowed.ad" && r["action"] == "direct")
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r["value"] == "blocked.ad" && r["action"] == "block")
+        );
     }
 }

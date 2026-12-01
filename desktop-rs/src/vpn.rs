@@ -212,11 +212,20 @@ pub fn node_to_share_link(node: &Value) -> Option<String> {
     ) {
         return None;
     }
-    if node
+    let has_server = node
         .get("server")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_endpoint_like = matches!(
+        ty.as_str(),
+        "tailscale" | "openvpn-client" | "wireguard" | "amneziawg" | "awg"
+    ) || node.as_object().is_some_and(|o| {
+        o.contains_key("local_address")
+            || o.contains_key("auth_key")
+            || o.contains_key("private_key")
+            || o.contains_key("peers")
+    });
+    if has_server || is_endpoint_like {
         return Some(encode_inline_node_uri(node));
     }
     None
@@ -785,6 +794,14 @@ pub struct ConnectOptions {
     pub dns_transport: String,
     pub ntp_enabled: bool,
     pub ntp_server: String,
+    pub kill_switch: bool,
+    #[allow(dead_code)]
+    pub auto_reconnect: bool,
+    pub dns_desync_doh_dot: bool,
+    pub dns_strip_svcb_hints: bool,
+    pub dns_overrides: Vec<String>,
+    pub custom_desync_profiles: Vec<crate::desync_gen::NamedDesyncProfile>,
+    pub app_strategies: std::collections::BTreeMap<String, String>,
 }
 
 impl ConnectOptions {
@@ -830,6 +847,13 @@ impl ConnectOptions {
                 dns_transport: "https".to_string(),
                 ntp_enabled: false,
                 ntp_server: "time.cloudflare.com".to_string(),
+                kill_switch: false,
+                auto_reconnect: true,
+                dns_desync_doh_dot: false,
+                dns_strip_svcb_hints: false,
+                dns_overrides: Vec::new(),
+                custom_desync_profiles: Vec::new(),
+                app_strategies: std::collections::BTreeMap::new(),
             });
         }
 
@@ -1312,6 +1336,41 @@ impl ConnectOptions {
             .filter(|s| !s.is_empty())
             .unwrap_or("time.cloudflare.com")
             .to_string();
+        let kill_switch = root
+            .get("killSwitch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let auto_reconnect = root
+            .get("autoReconnect")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let dns_desync_doh_dot = root
+            .get("dnsDesyncDohDot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dns_strip_svcb_hints = root
+            .get("dnsStripSvcbHints")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dns_overrides: Vec<String> = root
+            .get("dnsOverrides")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let custom_desync_profiles: Vec<crate::desync_gen::NamedDesyncProfile> = root
+            .get("customDesyncProfiles")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let app_strategies: std::collections::BTreeMap<String, String> = root
+            .get("appStrategies")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
 
         let allow_without_node = block_only || route == RouteMode::DesyncOnly || desync.enabled;
         if !allow_without_node && vless.is_empty() {
@@ -1353,6 +1412,13 @@ impl ConnectOptions {
             dns_transport,
             ntp_enabled,
             ntp_server,
+            kill_switch,
+            auto_reconnect,
+            dns_desync_doh_dot,
+            dns_strip_svcb_hints,
+            dns_overrides,
+            custom_desync_profiles,
+            app_strategies,
         })
     }
 }
@@ -1542,6 +1608,36 @@ pub struct VpnManager {
     runtime_state: Arc<Mutex<VpnRuntimeSnapshot>>,
     connect_gen: Arc<AtomicU64>,
     send_js: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+fn parse_dns_override_entry(raw: &str) -> Option<(String, IpAddr)> {
+    let clean = raw.trim().split('#').next()?.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = clean.split_once('=') {
+        let dom = left.trim().trim_end_matches('.').to_ascii_lowercase();
+        let ip = right.trim().parse::<IpAddr>().ok()?;
+        if !dom.is_empty() {
+            return Some((dom, ip));
+        }
+    } else {
+        let mut parts = clean.split_whitespace();
+        let a = parts.next()?;
+        let b = parts.next()?;
+        if let Ok(ip) = a.parse::<IpAddr>() {
+            let dom = b.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !dom.is_empty() {
+                return Some((dom, ip));
+            }
+        } else if let Ok(ip) = b.parse::<IpAddr>() {
+            let dom = a.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !dom.is_empty() {
+                return Some((dom, ip));
+            }
+        }
+    }
+    None
 }
 
 impl VpnManager {
@@ -2737,6 +2833,9 @@ impl VpnManager {
 
         let dns_detour = if main_parsed.is_some() {
             "GLOBAL"
+        } else if opts.dns_desync_doh_dot && matches!(opts.dns_transport.as_str(), "https" | "tls")
+        {
+            "DESYNC"
         } else {
             "direct"
         };
@@ -2758,6 +2857,23 @@ impl VpnManager {
         }
 
         let mut dns_rules = Vec::new();
+        for entry in &opts.dns_overrides {
+            if let Some((dom, ip)) = parse_dns_override_entry(entry) {
+                let rec_ty = if ip.is_ipv6() { "AAAA" } else { "A" };
+                dns_rules.push(json!({
+                    "domain": [dom],
+                    "action": "predefined",
+                    "answer": [format!("{dom}. 60 IN {rec_ty} {ip}")]
+                }));
+            }
+        }
+        if opts.dns_strip_svcb_hints {
+            dns_rules.push(json!({
+                "query_type": ["SVCB", "HTTPS"],
+                "action": "predefined",
+                "rcode": "NOERROR"
+            }));
+        }
         if opts.bypass_lan {
             dns_rules.push(json!({
                 "domain_suffix": [".lan", ".local", ".home.arpa", ".internal"],
@@ -2866,6 +2982,8 @@ impl VpnManager {
         let need_desync = opts.desync.enabled
             || opts.route == RouteMode::DesyncOnly
             || main_parsed.is_none()
+            || opts.dns_desync_doh_dot
+            || !opts.app_strategies.is_empty()
             || opts
                 .community_lists
                 .iter()
@@ -2939,6 +3057,26 @@ impl VpnManager {
 
         if need_desync {
             outbounds.push(Self::build_desync_outbound("DESYNC", &opts.desync));
+        }
+        let mut custom_prof_tags: HashSet<String> = HashSet::new();
+        for prof in &opts.custom_desync_profiles {
+            let tag = format!("DESYNC_PROF_{}", prof.id.trim());
+            if prof.id.trim().is_empty() || !custom_prof_tags.insert(tag.clone()) {
+                continue;
+            }
+            let mut d_opts = opts.desync.clone();
+            d_opts.preset = "custom".to_string();
+            d_opts.mode = prof.mode.clone();
+            d_opts.fooling = prof.fooling.clone();
+            d_opts.split_pos = prof.split_pos.clone();
+            d_opts.fake_ttl = prof.fake_ttl.clamp(1, 128);
+            if !prof.fake_sni.trim().is_empty() {
+                d_opts.fake_sni = prof.fake_sni.trim().to_string();
+            }
+            d_opts.repeats = prof.repeats.clamp(1, 100);
+            d_opts.udp_fake = prof.udp_fake;
+            d_opts.tlsrec_first = prof.tlsrec_first;
+            outbounds.push(Self::build_desync_outbound(&tag, &d_opts));
         }
         outbounds.push(json!({
             "type": "direct",
@@ -3667,6 +3805,33 @@ impl VpnManager {
             }
         }
 
+        for (proc_name, target) in &opts.app_strategies {
+            let pname = proc_name.trim();
+            let tgt = target.trim();
+            if pname.is_empty() || tgt.is_empty() {
+                continue;
+            }
+            let low = tgt.to_ascii_lowercase();
+            if low == "block" || low == "reject" {
+                rules_list.push(json!({ "process_name": [pname], "action": "reject" }));
+            } else if low == "direct" {
+                rules_list.push(json!({ "process_name": [pname], "outbound": "direct" }));
+            } else if low == "vpn" || low == "proxy" {
+                rules_list.push(json!({ "process_name": [pname], "outbound": vpn_target_tag }));
+            } else if low == "desync" || low == "auto" {
+                rules_list.push(json!({ "process_name": [pname], "outbound": "DESYNC" }));
+            } else if let Some(pid) = tgt.strip_prefix("profile:") {
+                let ptag = format!("DESYNC_PROF_{}", pid.trim());
+                if opts
+                    .custom_desync_profiles
+                    .iter()
+                    .any(|p| p.id.trim() == pid.trim())
+                {
+                    rules_list.push(json!({ "process_name": [pname], "outbound": ptag }));
+                }
+            }
+        }
+
         if opts.community_lists.is_empty() {
             return;
         }
@@ -4041,7 +4206,7 @@ impl VpnManager {
                 worker_pid: started_worker_pid,
                 macos_helper: started_macos_helper,
                 linux_helper: started_linux_helper,
-                running_config: cfg_val,
+                running_config: cfg_val.clone(),
                 proxy_mode: opts.proxy_mode,
                 block_only: opts.block_only,
                 has_node,
@@ -4062,7 +4227,7 @@ impl VpnManager {
                 worker_pid: started_worker_pid,
                 macos_helper: started_macos_helper,
                 linux_helper: started_linux_helper,
-                running_config: cfg_val,
+                running_config: cfg_val.clone(),
                 proxy_mode: opts.proxy_mode,
                 block_only: opts.block_only,
                 has_node,
@@ -4076,6 +4241,13 @@ impl VpnManager {
             set_system_proxy(false);
         }
         flush_os_dns();
+
+        if opts.kill_switch {
+            let allowed = collect_kill_switch_allowed_ips(&cfg_val, &opts.dns_bootstrap);
+            apply_kill_switch_with_allowed(true, &allowed);
+        } else {
+            apply_kill_switch(false);
+        }
 
         if opts.block_only {
             self.emit_vpn(json!({ "state": "blocking" }));
@@ -4230,6 +4402,7 @@ impl VpnManager {
         });
 
         tokio::spawn(async move {
+            let mut stall_strikes: u8 = 0;
             loop {
                 if *rx_delay.borrow() {
                     break;
@@ -4249,8 +4422,18 @@ impl VpnManager {
                     break;
                 }
                 if let Some(p) = ping_opt {
+                    stall_strikes = 0;
                     let msg = json!({ "state": "connected", "ping": p });
                     (send_js_delay)(format!("vpn:{msg}"));
+                } else if has_node {
+                    stall_strikes = stall_strikes.saturating_add(1);
+                    if stall_strikes >= 2 {
+                        stall_strikes = 0;
+                        (send_js_delay)(format!(
+                            "vpn:{}",
+                            json!({ "state": "connected", "watchdogStalled": true })
+                        ));
+                    }
                 }
                 tokio::select! {
                     _ = rx_delay.changed() => break,
@@ -5156,6 +5339,92 @@ impl VpnManager {
         self.clash_json("DELETE", "/tachyon/flight", None).await
     }
 
+    /// Агрегирует аномалии маршрута для Smart Detect 2.0 (`/tachyon/anomalies` с fallback на `/tachyon/flight`).
+    pub async fn fetch_anomalies(&self) -> Result<String, String> {
+        if let Ok(raw) = self.clash_json("GET", "/tachyon/anomalies", None).await {
+            return Ok(raw);
+        }
+        let flight_raw = self.get_flight_recorder().await?;
+        let val: Value = serde_json::from_str(&flight_raw).unwrap_or_else(|_| json!([]));
+        let entries = val
+            .get("entries")
+            .or_else(|| val.get("flights"))
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut counts: std::collections::BTreeMap<String, (u32, String)> =
+            std::collections::BTreeMap::new();
+        for item in entries {
+            let err = item
+                .get("error")
+                .or_else(|| item.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let ok = item
+                .get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(err.is_empty());
+            if ok && err.is_empty() {
+                continue;
+            }
+            let host = item
+                .get("host")
+                .or_else(|| item.get("destination"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if host.is_empty() || crate::privacy::is_public_test_target(&host) {
+                continue;
+            }
+            let entry = counts.entry(host).or_insert((0, err.to_string()));
+            entry.0 = entry.0.saturating_add(1);
+            if entry.1.is_empty() && !err.is_empty() {
+                entry.1 = err.to_string();
+            }
+        }
+        let anomalies: Vec<Value> = counts
+            .into_iter()
+            .map(|(host, (hits, reason))| json!({ "host": host, "hits": hits, "reason": reason }))
+            .collect();
+        Ok(json!({ "anomalies": anomalies }).to_string())
+    }
+
+    /// Двухфазный бенчмарк DNS-серверов с итоговой рекомендацией.
+    pub async fn run_two_phase_dns_bench(&self) -> String {
+        let rep = crate::network_utils::run_two_phase_dns_benchmark().await;
+        serde_json::to_string(&rep).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Автоматическое определение оптимального MTU канала (MtuAutoScan).
+    pub async fn run_mtu_auto_scan(&self, host: &str) -> String {
+        let rep = crate::network_utils::scan_optimal_mtu(host).await;
+        serde_json::to_string(&rep).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Параллельный перебор рецептов сегментации (32 КиБ / 192 КиБ) по домену.
+    pub async fn run_desync_strategy_generator(
+        &self,
+        domain: &str,
+        d: &DesyncOptions,
+        verify_192k: bool,
+        max_recipes: usize,
+    ) -> Result<String, String> {
+        let (host, addr) = Self::resolve_probe_target(domain).await?;
+        let base_cfg = Self::build_desync_config_for_probe(d);
+        let rep = crate::desync_gen::run_strategy_generator(
+            addr,
+            &host,
+            base_cfg,
+            verify_192k,
+            max_recipes,
+        )
+        .await;
+        serde_json::to_string(&rep).map_err(|e| e.to_string())
+    }
+
     /// Строит `DesyncConfig` из текущих UI-настроек для активных проб.
     pub fn build_desync_config_for_probe(
         d: &DesyncOptions,
@@ -5674,7 +5943,12 @@ impl VpnManager {
         self.emit("diag:done");
     }
 
+    #[allow(dead_code)]
     pub async fn check_github_update(&self, silent: bool) {
+        self.check_github_update_channel(silent, "auto").await;
+    }
+
+    pub async fn check_github_update_channel(&self, silent: bool, channel: &str) {
         let current = env!("CARGO_PKG_VERSION")
             .trim_start_matches('v')
             .to_string();
@@ -5688,7 +5962,7 @@ impl VpnManager {
             None
         };
 
-        match fetch_latest_github_release(pport).await {
+        match fetch_latest_github_release(pport, channel).await {
             Ok(rel) => {
                 let has_update = is_newer_semver(&rel.version, &current);
                 let payload = json!({
@@ -5698,6 +5972,8 @@ impl VpnManager {
                     "size": rel.asset_size,
                     "asset": rel.asset_name,
                     "url": rel.html_url,
+                    "prerelease": rel.prerelease,
+                    "channel": channel,
                     "hasUpdate": has_update,
                     "silent": silent
                 });
@@ -5715,7 +5991,12 @@ impl VpnManager {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn install_github_update(&self) {
+        self.install_github_update_channel("auto").await;
+    }
+
+    pub async fn install_github_update_channel(&self, channel: &str) {
         let current = env!("CARGO_PKG_VERSION")
             .trim_start_matches('v')
             .to_string();
@@ -5730,7 +6011,7 @@ impl VpnManager {
         };
 
         self.emit("core-update:progress:10");
-        let rel = match fetch_latest_github_release(pport).await {
+        let rel = match fetch_latest_github_release(pport, channel).await {
             Ok(r) => r,
             Err(e) => {
                 self.emit(format!("core-update:error:{e}"));
@@ -5910,6 +6191,7 @@ struct GithubReleaseInfo {
     asset_size: u64,
     download_url: String,
     sha256_url: Option<String>,
+    prerelease: bool,
 }
 
 fn verify_asset_sha256(bytes: &[u8], asset_name: &str, sums_text: &str) -> Result<(), String> {
@@ -5956,26 +6238,85 @@ fn verify_asset_sha256(bytes: &[u8], asset_name: &str, sums_text: &str) -> Resul
     ))
 }
 
-fn is_newer_semver(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u32, u32, u32) {
-        let clean = s
-            .trim()
-            .trim_start_matches('v')
-            .split('-')
-            .next()
-            .unwrap_or("0.0.0");
-        let mut it = clean.split('.').filter_map(|p| p.parse::<u32>().ok());
-        (
-            it.next().unwrap_or(0),
-            it.next().unwrap_or(0),
-            it.next().unwrap_or(0),
-        )
+fn parse_semver_with_pre(raw: &str) -> ((u32, u32, u32), Option<(u8, u32)>) {
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .split('+')
+        .next()
+        .unwrap_or("0.0.0");
+    let (core_part, pre_opt) = match clean.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (clean, None),
     };
-    parse(candidate) > parse(current)
+    let mut it = core_part.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let base = (
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+        it.next().unwrap_or(0),
+    );
+    let pre = pre_opt.map(|p| {
+        let low = p.trim().to_ascii_lowercase();
+        let rank = if low.starts_with("rc") {
+            3u8
+        } else if low.starts_with("beta") {
+            2u8
+        } else if low.starts_with("alpha") {
+            1u8
+        } else {
+            0u8
+        };
+        let num = low
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<u32>().ok())
+            .next()
+            .unwrap_or(0);
+        (rank, num)
+    });
+    (base, pre)
 }
 
-async fn fetch_latest_github_release(proxy_port: Option<u16>) -> Result<GithubReleaseInfo, String> {
-    let endpoints = ["https://api.github.com/repos/Dushnilin/tachyon-desktop/releases/latest"];
+fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    let (c_base, c_pre) = parse_semver_with_pre(candidate);
+    let (cur_base, cur_pre) = parse_semver_with_pre(current);
+    if c_base != cur_base {
+        return c_base > cur_base;
+    }
+    match (c_pre, cur_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (None, None) => false,
+        (Some(a), Some(b)) => a > b,
+    }
+}
+
+fn effective_update_channel(channel: &str) -> &'static str {
+    match channel.trim().to_ascii_lowercase().as_str() {
+        "stable" => "stable",
+        "beta" | "rc" | "prerelease" => "beta",
+        _ => {
+            let cur = env!("CARGO_PKG_VERSION").to_ascii_lowercase();
+            if cur.contains("-beta") || cur.contains("-rc") || cur.contains("-alpha") {
+                "beta"
+            } else {
+                "stable"
+            }
+        }
+    }
+}
+
+async fn fetch_latest_github_release(
+    proxy_port: Option<u16>,
+    channel: &str,
+) -> Result<GithubReleaseInfo, String> {
+    let eff = effective_update_channel(channel);
+    let api_url = if eff == "beta" {
+        "https://api.github.com/repos/Dushnilin/tachyon-desktop/releases?per_page=15"
+    } else {
+        "https://api.github.com/repos/Dushnilin/tachyon-desktop/releases/latest"
+    };
+    let endpoints = [api_url];
 
     let mut headers = vec![
         ("Accept", "application/vnd.github+json"),
@@ -6029,10 +6370,39 @@ async fn fetch_latest_github_release(proxy_port: Option<u16>) -> Result<GithubRe
             continue;
         }
 
-        let Ok(doc) = serde_json::from_slice::<Value>(&r.body) else {
+        let Ok(raw_doc) = serde_json::from_slice::<Value>(&r.body) else {
             last_err = "Некорректный JSON от GitHub API".to_string();
             continue;
         };
+
+        let doc_opt: Option<Value> = if let Some(arr) = raw_doc.as_array() {
+            arr.iter()
+                .find(|item| {
+                    let draft = item.get("draft").and_then(Value::as_bool).unwrap_or(false);
+                    let pre = item
+                        .get("prerelease")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let tag_ok = item
+                        .get("tag_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.trim().is_empty());
+                    !draft && tag_ok && (eff == "beta" || !pre)
+                })
+                .cloned()
+        } else {
+            Some(raw_doc)
+        };
+
+        let Some(doc) = doc_opt else {
+            last_err = "Подходящих релизов не найдено".to_string();
+            continue;
+        };
+
+        let prerelease = doc
+            .get("prerelease")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let tag = doc
             .get("tag_name")
@@ -6085,6 +6455,7 @@ async fn fetch_latest_github_release(proxy_port: Option<u16>) -> Result<GithubRe
             asset_size: best_size,
             download_url: best_url,
             sha256_url,
+            prerelease,
         });
     }
 
@@ -10106,31 +10477,207 @@ pub fn flush_os_dns() {
     }
 }
 
-pub fn apply_kill_switch(_enable: bool) {
+fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_host = |s: &str| {
+        let trimmed = s.trim();
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            let s_ip = ip.to_string();
+            if !out.contains(&s_ip) {
+                out.push(s_ip);
+            }
+        }
+    };
+    push_host(dns_bootstrap);
+    if let Some(obs) = cfg.get("outbounds").and_then(Value::as_array) {
+        for ob in obs {
+            if let Some(srv) = ob.get("server").and_then(Value::as_str) {
+                push_host(srv);
+            }
+        }
+    }
+    if let Some(eps) = cfg.get("endpoints").and_then(Value::as_array) {
+        for ep in eps {
+            if let Some(peers) = ep.get("peers").and_then(Value::as_array) {
+                for p in peers {
+                    if let Some(addr) = p.get("address").and_then(Value::as_str) {
+                        push_host(addr);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_kill_switch_with_allowed(enable: bool, allowed_ips: &[String]) {
     #[cfg(target_os = "linux")]
     {
-        if !_enable {
-            let _ = Command::new("nft")
-                .args(["delete", "table", "inet", "tachyon_ks"])
-                .status();
+        let _ = Command::new("nft")
+            .args(["delete", "table", "inet", "tachyon_ks"])
+            .status();
+        if enable {
+            let mut script = String::from(
+                "table inet tachyon_ks {\n\
+                 chain output {\n\
+                   type filter hook output priority 0; policy drop;\n\
+                   oifname \"lo\" accept\n\
+                   oifname \"tachyon*\" accept\n\
+                   ct state established,related accept\n\
+                   ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } accept\n\
+                   udp dport { 67, 68 } accept\n",
+            );
+            for ip in allowed_ips {
+                if ip.contains(':') {
+                    script.push_str(&format!("  ip6 daddr {ip} accept\n"));
+                } else {
+                    script.push_str(&format!("  ip daddr {ip} accept\n"));
+                }
+            }
+            script.push_str("}\n}\n");
+            if let Ok(mut child) = Command::new("nft")
+                .arg("-f")
+                .arg("-")
+                .stdin(Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(script.as_bytes());
+                }
+                let _ = child.wait();
+            }
         }
     }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        if !_enable {
+        for name in [
+            "Tachyon_KS_Block",
+            "Tachyon_KS_Allow_Loopback",
+            "Tachyon_KS_Allow_LAN",
+            "Tachyon_KS_Allow_DHCP",
+            "Tachyon_KS_Allow_Nodes",
+        ] {
+            let rule_arg = format!("name={name}");
+            let _ = Command::new("netsh")
+                .args(["advfirewall", "firewall", "delete", "rule", &rule_arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        if enable {
             let _ = Command::new("netsh")
                 .args([
                     "advfirewall",
                     "firewall",
-                    "delete",
+                    "add",
+                    "rule",
+                    "name=Tachyon_KS_Allow_Loopback",
+                    "dir=out",
+                    "action=allow",
+                    "remoteip=127.0.0.0/8,::1",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    "name=Tachyon_KS_Allow_LAN",
+                    "dir=out",
+                    "action=allow",
+                    "remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    "name=Tachyon_KS_Allow_DHCP",
+                    "dir=out",
+                    "action=allow",
+                    "protocol=UDP",
+                    "remoteport=67,68",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            if !allowed_ips.is_empty() {
+                let joined = allowed_ips.join(",");
+                let remote_arg = format!("remoteip={joined}");
+                let _ = Command::new("netsh")
+                    .args([
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        "name=Tachyon_KS_Allow_Nodes",
+                        "dir=out",
+                        "action=allow",
+                        &remote_arg,
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            let _ = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
                     "rule",
                     "name=Tachyon_KS_Block",
+                    "dir=out",
+                    "action=block",
+                    "remoteip=0.0.0.0/0",
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if !enable {
+            let _ = Command::new("/sbin/pfctl")
+                .args(["-a", "tachyon_ks", "-F", "all"])
+                .status();
+        } else {
+            let mut rules = String::from(
+                "pass out quick on lo0 all\n\
+                 pass out quick on utun0 all\n\
+                 pass out quick on utun1 all\n\
+                 pass out quick on utun2 all\n\
+                 pass out quick proto udp from any port {67, 68} to any port {67, 68}\n\
+                 pass out quick to { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }\n",
+            );
+            for ip in allowed_ips {
+                rules.push_str(&format!("pass out quick to {ip}\n"));
+            }
+            rules.push_str("block drop out all\n");
+            if let Ok(mut child) = Command::new("/sbin/pfctl")
+                .args(["-a", "tachyon_ks", "-f", "-"])
+                .stdin(Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(rules.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (enable, allowed_ips);
+    }
+}
+
+pub fn apply_kill_switch(enable: bool) {
+    apply_kill_switch_with_allowed(enable, &[]);
 }
 
 fn detect_country_code(name: &str) -> String {
@@ -12212,6 +12759,35 @@ Endpoint = 198.51.100.1:51820\n";
         let (cfg, _) = mgr
             .build_config(&opts)
             .expect("build_config with doh direct dns");
+        let cfg_str = serde_json::to_string(&cfg).expect("serialize config");
+        core_config::check_str(&cfg_str).expect("core_config::check_str should pass");
+    }
+
+    #[test]
+    fn semver_prerelease_precedence_works() {
+        assert!(is_newer_semver("0.5.0-beta.2", "0.5.0-beta.1"));
+        assert!(is_newer_semver("0.5.0-rc.1", "0.5.0-beta.9"));
+        assert!(is_newer_semver("0.5.0", "0.5.0-rc.3"));
+        assert!(!is_newer_semver("0.5.0-rc.1", "0.5.0"));
+        assert!(!is_newer_semver("0.4.9", "0.4.9"));
+    }
+
+    #[test]
+    fn dns_overrides_and_svcb_strip_pass_core_config_check() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        let payload = json!({
+            "vless": "",
+            "blockOnly": true,
+            "route": "desync",
+            "dnsDesyncDohDot": true,
+            "dnsStripSvcbHints": true,
+            "dnsOverrides": ["my.internal=192.168.1.50", "10.0.0.5 corp.lan"]
+        })
+        .to_string();
+        let opts = ConnectOptions::parse(&payload).expect("parse dns overrides opts");
+        let (cfg, _) = mgr
+            .build_config(&opts)
+            .expect("build_config with dns overrides and svcb strip");
         let cfg_str = serde_json::to_string(&cfg).expect("serialize config");
         core_config::check_str(&cfg_str).expect("core_config::check_str should pass");
     }

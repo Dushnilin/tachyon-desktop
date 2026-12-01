@@ -63,6 +63,8 @@ pub enum ModalKind {
     EditBalancer,
     NodePicker,
     RenameNode,
+    CommandPalette,
+    QrExport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +87,7 @@ pub struct ExitNodeInfo {
     pub error: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct DiagProbeItem {
     #[allow(dead_code)]
     pub id: String,
@@ -204,6 +206,30 @@ pub struct TachyonApp {
     pub auto_ping_interval_input: Entity<InputState>,
     pub edit_bal_name_input: Entity<InputState>,
     pub rename_node_input: Entity<InputState>,
+    pub command_palette_input_state: Entity<InputState>,
+    pub dns_override_input_state: Entity<InputState>,
+    pub desync_prof_name_input_state: Entity<InputState>,
+    pub app_strat_proc_input_state: Entity<InputState>,
+    pub command_palette_query: String,
+    pub qr_modal_title: String,
+    pub qr_modal_payload: String,
+    pub qr_modal_image: Option<Arc<gpui::Image>>,
+    pub two_phase_dns_busy: bool,
+    pub two_phase_dns_report: Option<crate::network_utils::TwoPhaseDnsBenchReport>,
+    pub mtu_scan_busy: bool,
+    pub mtu_scan_report: Option<crate::network_utils::MtuScanResult>,
+    pub desync_gen_busy: bool,
+    pub desync_gen_report: Option<crate::desync_gen::StrategyGeneratorReport>,
+    pub smart_detect_busy: bool,
+    pub smart_detect_anomalies: Vec<Value>,
+    pub config_revisions: Vec<crate::backup::ConfigRevisionMeta>,
+    pub discovered_router: Option<crate::network_utils::DiscoveredTachyonRouter>,
+    pub router_discovery_busy: bool,
+    pub adblock_rules_input_state: Entity<InputState>,
+    pub current_wifi_ssid: Option<String>,
+    pub paused_by_home_wifi: bool,
+    pub last_wifi_check: Instant,
+    pub last_sub_auto_check: Instant,
     pub pasted_multiline_uri: Option<String>,
     _input_subscriptions: Vec<Subscription>,
 
@@ -486,8 +512,35 @@ impl TachyonApp {
                 "Название узла"
             })
         });
+        let command_palette_input_state = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "Type a command..."
+            } else {
+                "Введите команду..."
+            })
+        });
+        let dns_override_input_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("my.local=192.168.1.50"));
+        let desync_prof_name_input_state = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "Profile name"
+            } else {
+                "Название профиля"
+            })
+        });
+        let app_strat_proc_input_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("discord.exe / chrome.exe"));
+        let adblock_rules_initial = state.vpn_prefs.adblock_custom_rules.join("\n");
+        let adblock_rules_input_state = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("||ads.example.com^, 0.0.0.0 tracker.test, @@||safe.example.com^");
+            if !adblock_rules_initial.is_empty() {
+                st.set_value(adblock_rules_initial, window, cx);
+            }
+            st
+        });
 
-        let subs = vec![
+        let mut subs = vec![
             cx.subscribe_in(&server_search_input, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.server_search = state.read(cx).value().to_string();
@@ -816,6 +869,17 @@ impl TachyonApp {
             false
         });
 
+        subs.push(cx.subscribe_in(
+            &command_palette_input_state,
+            window,
+            |this, st, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.command_palette_query = st.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+
         let mut app = Self {
             state,
             tab: Tab::Tunnel,
@@ -846,6 +910,30 @@ impl TachyonApp {
             auto_ping_interval_input,
             edit_bal_name_input,
             rename_node_input,
+            command_palette_input_state: command_palette_input_state.clone(),
+            dns_override_input_state,
+            desync_prof_name_input_state,
+            app_strat_proc_input_state,
+            command_palette_query: String::new(),
+            qr_modal_title: String::new(),
+            qr_modal_payload: String::new(),
+            qr_modal_image: None,
+            two_phase_dns_busy: false,
+            two_phase_dns_report: None,
+            mtu_scan_busy: false,
+            mtu_scan_report: None,
+            desync_gen_busy: false,
+            desync_gen_report: None,
+            smart_detect_busy: false,
+            smart_detect_anomalies: Vec::new(),
+            config_revisions: crate::backup::list_revisions(&crate::vpn::app_data_dir()),
+            discovered_router: None,
+            router_discovery_busy: false,
+            adblock_rules_input_state,
+            current_wifi_ssid: None,
+            paused_by_home_wifi: false,
+            last_wifi_check: Instant::now() - Duration::from_secs(10),
+            last_sub_auto_check: Instant::now(),
             pasted_multiline_uri: None,
             _input_subscriptions: subs,
             vpn_status: snap.status,
@@ -949,9 +1037,10 @@ impl TachyonApp {
                 app.toggle_connection();
             }
             let v_upd = app.vpn.clone();
+            let upd_ch = app.state.vpn_prefs.update_channel.clone();
             app.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                v_upd.check_github_update(true).await;
+                v_upd.check_github_update_channel(true, &upd_ch).await;
             });
         } else if app.vpn_status == "connected" {
             app.refresh_exit_info();
@@ -1056,10 +1145,32 @@ impl TachyonApp {
             }
         }
 
+        self.poll_background_timers();
+
         for msg in drained {
             needs_notify = true;
+            if self.handle_extra_backend_event(&msg) {
+                continue;
+            }
             if let Some(vpn_str) = msg.strip_prefix("vpn:") {
                 if let Ok(doc) = serde_json::from_str::<Value>(vpn_str) {
+                    if doc
+                        .get("watchdogStalled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        && self.state.vpn_prefs.smart_failover_enabled
+                        && self.vpn_status == "connected"
+                    {
+                        self.show_toast(self.tr(
+                            "Watchdog: переподключение при застое канала...",
+                            "Watchdog: reconnecting stalled tunnel...",
+                        ));
+                        let payload = self.state.build_connect_payload(None);
+                        let v_w = self.vpn.clone();
+                        self.rt.spawn(async move {
+                            v_w.connect(payload).await;
+                        });
+                    }
                     if let Some(st) = doc.get("state").and_then(Value::as_str) {
                         let prev = self.vpn_status.clone();
                         match st {
@@ -1871,6 +1982,42 @@ impl TachyonApp {
                 }
             } else if let Some(err_msg) = msg.strip_prefix("conf:import-err:") {
                 self.show_error_toast(err_msg.to_string());
+            } else if let Some(qr_payload) = msg.strip_prefix("qr:decoded:") {
+                let is_ticket = qr_payload.trim().starts_with("tachyon://ticket");
+                self.add_single_server_uri(qr_payload, None);
+                if !is_ticket {
+                    self.show_toast(self.tr(
+                        "QR-код распознан, импорт параметров...",
+                        "QR code decoded, importing...",
+                    ));
+                }
+            } else if let Some(router_raw) = msg.strip_prefix("router:discovered:") {
+                self.router_discovery_busy = false;
+                if let Ok(found) = serde_json::from_str::<
+                    Option<crate::network_utils::DiscoveredTachyonRouter>,
+                >(router_raw)
+                {
+                    self.discovered_router = found.clone();
+                    if let Some(r) = found {
+                        let msg = if self.is_en() {
+                            format!(
+                                "Found Tachyon router {} at http://{}:{}",
+                                r.model, r.lan_ip, r.panel_port
+                            )
+                        } else {
+                            format!(
+                                "Найден роутер Tachyon {}: http://{}:{}",
+                                r.model, r.lan_ip, r.panel_port
+                            )
+                        };
+                        self.show_toast(msg);
+                    } else {
+                        self.show_toast(self.tr(
+                            "Роутер Tachyon в локальной сети (порт 1680) не обнаружен",
+                            "No Tachyon router found on LAN (port 1680)",
+                        ));
+                    }
+                }
             } else if let Some(apps_raw) = msg.strip_prefix("apps:scanned:") {
                 self.apps_scanning = false;
                 let (with_toast, json_part) = if let Some(rest) = apps_raw.strip_prefix("toast:") {
@@ -2531,6 +2678,55 @@ impl TachyonApp {
         if trimmed.is_empty() {
             return;
         }
+        if trimmed.starts_with("tachyon://ticket/") || trimmed.starts_with("tachyon://ticket?") {
+            match crate::backup::decode_transfer_ticket(trimmed) {
+                Ok(ticket) => {
+                    let v = self.vpn.clone();
+                    let new_subs: Vec<(String, String)> = ticket
+                        .subscriptions
+                        .iter()
+                        .filter(|s| {
+                            let u = s.url.trim();
+                            !u.is_empty()
+                                && !self.state.subscriptions.iter().any(|ex| ex.url.trim() == u)
+                        })
+                        .map(|s| (s.url.trim().to_string(), s.name.trim().to_string()))
+                        .collect();
+                    match crate::backup::import_transfer_ticket(&mut self.state, trimmed) {
+                        Ok(stats) => {
+                            self.state.save();
+                            if !new_subs.is_empty() {
+                                self.rt.spawn(async move {
+                                    for (url, handle) in new_subs {
+                                        let payload = if !handle.is_empty() {
+                                            json!({ "url": url, "handle": handle }).to_string()
+                                        } else {
+                                            url
+                                        };
+                                        v.import_subscription(payload).await;
+                                    }
+                                });
+                            }
+                            let msg = if self.is_en() {
+                                format!(
+                                    "Ticket imported: +{} subs, +{} nodes, +{} rules",
+                                    stats.added_subscriptions, stats.added_nodes, stats.added_rules
+                                )
+                            } else {
+                                format!(
+                                    "Билет импортирован: +{} подписок, +{} узлов, +{} правил",
+                                    stats.added_subscriptions, stats.added_nodes, stats.added_rules
+                                )
+                            };
+                            self.show_toast(msg);
+                        }
+                        Err(e) => self.show_error_toast(format!("{e}")),
+                    }
+                }
+                Err(e) => self.show_error_toast(format!("{e}")),
+            }
+            return;
+        }
         let v = self.vpn.clone();
         let sub_payload = if let Some(h) = custom_name.filter(|s| !s.trim().is_empty()) {
             json!({ "url": trimmed, "handle": h }).to_string()
@@ -2580,6 +2776,58 @@ impl TachyonApp {
                     format!("Ошибка чтения .conf: {}", errs.join("; "))
                 };
                 g.push(format!("conf:import-err:{msg}"));
+            }
+        });
+    }
+
+    pub fn import_qr_png_dialog(&mut self) {
+        let eq = self.event_queue.clone();
+        let is_en = self.is_en();
+        std::thread::spawn(move || {
+            let Some(path) = pick_qr_png_native() else {
+                return;
+            };
+            let result = fs::read(&path)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .and_then(|bytes| crate::qr::decode_qr_png(&bytes));
+            if let Ok(mut g) = eq.lock() {
+                match result {
+                    Ok(payload) if !payload.trim().is_empty() => {
+                        g.push(format!("qr:decoded:{}", payload.trim()));
+                    }
+                    Ok(_) => g.push(format!(
+                        "conf:import-err:{}",
+                        if is_en {
+                            "Empty QR payload"
+                        } else {
+                            "Пустой QR-код"
+                        }
+                    )),
+                    Err(e) => g.push(format!(
+                        "conf:import-err:{}",
+                        if is_en {
+                            format!("QR decode failed: {e}")
+                        } else {
+                            format!("Ошибка распознавания QR: {e}")
+                        }
+                    )),
+                }
+            }
+        });
+    }
+
+    pub fn trigger_router_discovery(&mut self) {
+        if self.router_discovery_busy {
+            return;
+        }
+        self.router_discovery_busy = true;
+        let eq = self.event_queue.clone();
+        self.rt.spawn(async move {
+            let found = crate::network_utils::discover_tachyon_router().await;
+            if let Ok(json_str) = serde_json::to_string(&found)
+                && let Ok(mut g) = eq.lock()
+            {
+                g.push(format!("router:discovered:{json_str}"));
             }
         });
     }
@@ -2738,6 +2986,7 @@ impl TachyonApp {
                 existing.handle = handle.clone();
                 existing.count = imported_count;
                 existing.meta = meta;
+                existing.last_updated_unix = now_unix_secs();
             } else {
                 self.state.subscriptions.push(SubscriptionItem {
                     id: sid,
@@ -2746,6 +2995,8 @@ impl TachyonApp {
                     updated_at: self.tr("только что", "just now").to_string(),
                     count: imported_count,
                     meta,
+                    auto_update_hours: 0,
+                    last_updated_unix: now_unix_secs(),
                 });
             }
         }
@@ -2967,7 +3218,7 @@ fn strip_url_to_host(raw: &str) -> String {
         .to_lowercase()
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -3172,7 +3423,12 @@ pub fn parse_custom_rule_entries(selected_type: &str, raw: &str) -> Vec<(String,
     out
 }
 
-fn styled_input(state: &Entity<InputState>, height: gpui::Pixels, font_px: f32, t: Theme) -> Input {
+pub(crate) fn styled_input(
+    state: &Entity<InputState>,
+    height: gpui::Pixels,
+    font_px: f32,
+    t: Theme,
+) -> Input {
     let input = Input::new(state)
         .small()
         .cleanable(true)
@@ -3540,6 +3796,60 @@ impl TachyonApp {
                                 cx.notify();
                             }))
                             .child(if self.is_en() { "EN" } else { "RU" }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-privacy-toggle")
+                            .px(px(6.0))
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .bg(if self.state.vpn_prefs.privacy_mode {
+                                t.accent_bg
+                            } else {
+                                gpui::rgba(0x00000000)
+                            })
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if self.state.vpn_prefs.privacy_mode {
+                                t.accent
+                            } else {
+                                t.text_dim
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.vpn_prefs.privacy_mode =
+                                    !this.state.vpn_prefs.privacy_mode;
+                                this.state.save();
+                                cx.notify();
+                            }))
+                            .child(if self.state.vpn_prefs.privacy_mode {
+                                "PV*"
+                            } else {
+                                "PV"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-cmd-palette")
+                            .px(px(6.0))
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(t.bg_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(t.text_dim)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.modal = ModalKind::CommandPalette;
+                                cx.notify();
+                            }))
+                            .child("⌘K"),
                     )
                     .child(
                         div()
@@ -4009,7 +4319,11 @@ impl TachyonApp {
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text)
-                            .child(srv.name.clone()),
+                            .child(if self.state.vpn_prefs.privacy_mode {
+                                crate::privacy::mask_token(&srv.name)
+                            } else {
+                                srv.name.clone()
+                            }),
                     ),
             )
             .child(
@@ -5165,7 +5479,11 @@ impl TachyonApp {
                                             .child(if self.exit_info.loading {
                                                 self.tr("Проверка...", "Checking...").to_string()
                                             } else if self.exit_info.ok {
-                                                self.exit_info.ip.clone()
+                                                if self.state.vpn_prefs.privacy_mode {
+                                                    crate::privacy::mask_ip(&self.exit_info.ip)
+                                                } else {
+                                                    self.exit_info.ip.clone()
+                                                }
                                             } else {
                                                 self.tr("Нет ответа", "No response").to_string()
                                             }),
@@ -5175,11 +5493,22 @@ impl TachyonApp {
                                             .text_size(px(11.0))
                                             .text_color(t.text_dim)
                                             .child(if self.exit_info.ok {
+                                                let (c, ct, isp) =
+                                                    if self.state.vpn_prefs.privacy_mode {
+                                                        crate::privacy::mask_geo_label(
+                                                            &self.exit_info.country,
+                                                            &self.exit_info.city,
+                                                            &self.exit_info.isp,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            self.exit_info.country.clone(),
+                                                            self.exit_info.city.clone(),
+                                                            self.exit_info.isp.clone(),
+                                                        )
+                                                    };
                                                 format!(
-                                                    "{} {} · {} ({} {})",
-                                                    self.exit_info.country,
-                                                    self.exit_info.city,
-                                                    self.exit_info.isp,
+                                                    "{c} {ct} · {isp} ({} {})",
                                                     self.exit_info.latency_ms,
                                                     self.tr("мс", "ms")
                                                 )
@@ -5934,7 +6263,7 @@ impl TachyonApp {
     }
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {
@@ -7591,7 +7920,8 @@ impl TachyonApp {
                                     }),
                             ),
                     ),
-            ),
+            )
+            .child(self.render_desync_generator_and_profiles(t, cx)),
         )
     }
 
@@ -8845,6 +9175,118 @@ impl TachyonApp {
                                                         "Вставить из буфера",
                                                         "Paste Clipboard",
                                                     )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-import-qr-png")
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.bg_elev)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_qr_png_dialog();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/qr.svg")
+                                                    .size(px(12.0))
+                                                    .text_color(t.accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_soft)
+                                                    .child(self.tr("QR PNG", "QR PNG")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-export-ticket-qr")
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.bg_elev)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                match crate::backup::export_transfer_ticket(&this.state) {
+                                                    Ok(uri) => {
+                                                        let title = this
+                                                            .tr(
+                                                                "Билет переноса (QR / tachyon://ticket)",
+                                                                "Transfer Ticket (QR / tachyon://ticket)",
+                                                            )
+                                                            .to_string();
+                                                        this.open_qr_modal(title, uri, cx);
+                                                    }
+                                                    Err(e) => {
+                                                        this.show_error_toast(format!("{e}"));
+                                                    }
+                                                }
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/qr.svg")
+                                                    .size(px(12.0))
+                                                    .text_color(t.text_soft),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_soft)
+                                                    .child(self.tr(
+                                                        "Экспорт билета",
+                                                        "Export Ticket",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-discover-router")
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.bg_elev)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.bg_hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_router_discovery();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_soft)
+                                                    .child(if self.router_discovery_busy {
+                                                        self.tr("Поиск...", "Scanning...").to_string()
+                                                    } else if let Some(ref r) = self.discovered_router {
+                                                        format!("{}: {}", r.model, r.lan_ip)
+                                                    } else {
+                                                        self.tr(
+                                                            "Найти роутер",
+                                                            "Find Router",
+                                                        )
+                                                        .to_string()
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -10509,7 +10951,11 @@ impl TachyonApp {
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text)
-                                    .child(srv.name.clone()),
+                                    .child(if self.state.vpn_prefs.privacy_mode {
+                                        crate::privacy::mask_token(&srv.name)
+                                    } else {
+                                        srv.name.clone()
+                                    }),
                             )
                             .child(
                                 div()
@@ -10686,6 +11132,34 @@ impl TachyonApp {
                                     .text_color(t.text_soft),
                             ),
                     )
+                    .child({
+                        let qr_title = if self.state.vpn_prefs.privacy_mode {
+                            crate::privacy::mask_token(&srv.name)
+                        } else {
+                            srv.name.clone()
+                        };
+                        let qr_uri = srv.vless.clone();
+                        div()
+                            .id(SharedString::from(format!("btn-node-qr-{}", srv.id)))
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_elev)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_qr_modal(qr_title.clone(), qr_uri.clone(), cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/qr.svg")
+                                    .size(px(12.0))
+                                    .text_color(t.text_soft),
+                            )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("btn-node-info-{}", srv.id)))
@@ -11761,7 +12235,14 @@ impl TachyonApp {
                                                             div()
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(t.text)
-                                                                .child(truncate_str(host, 40)),
+                                                                .child(truncate_str(
+                                                                    &if self.state.vpn_prefs.privacy_mode {
+                                                                        crate::privacy::mask_host(host)
+                                                                    } else {
+                                                                        host.to_string()
+                                                                    },
+                                                                    40,
+                                                                )),
                                                         )
                                                         .child(
                                                             div()
@@ -11863,14 +12344,25 @@ impl TachyonApp {
                                                         div()
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(t.text)
-                                                            .child(truncate_str(&c.host, 42)),
+                                                            .child(truncate_str(
+                                                                &if self.state.vpn_prefs.privacy_mode {
+                                                                    crate::privacy::mask_host(&c.host)
+                                                                } else {
+                                                                    c.host.clone()
+                                                                },
+                                                                42,
+                                                            )),
                                                     )
                                                     .when(show_ip_sub, |el| {
                                                         el.child(
                                                             div()
                                                                 .text_size(px(10.0))
                                                                 .text_color(t.text_dim)
-                                                                .child(c.ip_port.clone()),
+                                                                .child(if self.state.vpn_prefs.privacy_mode {
+                                                                    crate::privacy::mask_ip(&c.ip_port)
+                                                                } else {
+                                                                    c.ip_port.clone()
+                                                                }),
                                                         )
                                                     })
                                                     .child(
@@ -11984,7 +12476,8 @@ impl TachyonApp {
                         )
                         )
                     }),
-            ),
+            )
+            .child(self.render_traffic_smart_detect(t, cx)),
         )
     }
 
@@ -13096,6 +13589,76 @@ impl TachyonApp {
                             cx.notify();
                         }),
                     ))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(t.bg_elev)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(self.tr(
+                                        "Пользовательские правила AdGuard / Hosts (||domain^, @@||allow^, 0.0.0.0 host)",
+                                        "Custom AdGuard / Hosts rules (||domain^, @@||allow^, 0.0.0.0 host)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(30.0))
+                                            .child(styled_input(&self.adblock_rules_input_state, px(30.0), 11.5, t)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-apply-custom-adblock")
+                                            .h(px(30.0))
+                                            .px(px(12.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.bg_hover)
+                                            .border_1()
+                                            .border_color(t.accent)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let raw = this.adblock_rules_input_state.read(cx).value().to_string();
+                                                let rules: Vec<String> = raw
+                                                    .split([',', '\n', '\r', ';'])
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                this.state.vpn_prefs.adblock_custom_rules = rules;
+                                                this.state.save();
+                                                this.reconnect_if_active();
+                                                this.show_toast(this.tr(
+                                                    "Пользовательские правила фильтрации сохранены",
+                                                    "Custom filtering rules saved",
+                                                ));
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent)
+                                                    .child(self.tr("Применить", "Apply")),
+                                            ),
+                                    ),
+                            ),
+                    )
                     .child(self.render_toggle_row(
                         "opt-close-to-tray",
                         self.tr(
@@ -13269,6 +13832,7 @@ impl TachyonApp {
                             ),
                     )
                     .children(self.render_macos_helper_row(t, cx))
+                    .child(self.render_options_ecosystem_panels(t, cx))
                     .child(
                         div()
                             .w_full()
@@ -13299,8 +13863,9 @@ impl TachyonApp {
                                             .text_color(t.text_soft)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let v = this.vpn.clone();
+                                                let ch = this.state.vpn_prefs.update_channel.clone();
                                                 this.rt.spawn(async move {
-                                                    v.check_github_update(false).await;
+                                                    v.check_github_update_channel(false, &ch).await;
                                                 });
                                                 this.show_toast(this.tr(
                                                     "Проверка обновлений на GitHub...",
@@ -13355,8 +13920,9 @@ impl TachyonApp {
                                             this.update_banner.downloading = true;
                                             this.update_banner.progress_pct = 0;
                                             let v = this.vpn.clone();
+                                            let ch = this.state.vpn_prefs.update_channel.clone();
                                             this.rt.spawn(async move {
-                                                v.install_github_update().await;
+                                                v.install_github_update_channel(&ch).await;
                                             });
                                             cx.notify();
                                         }))
@@ -13503,7 +14069,7 @@ impl TachyonApp {
         None
     }
 
-    fn render_toggle_row<F>(
+    pub(crate) fn render_toggle_row<F>(
         &self,
         id: &'static str,
         title: &'static str,
@@ -14471,7 +15037,14 @@ impl TachyonApp {
             copy_uri = srv.vless.clone();
             node_id_for_ping = srv.id.clone();
             is_active_connected = srv.id == self.state.active_id && self.vpn_status == "connected";
-            rows.push((self.tr("Название", "Name").to_string(), srv.name.clone()));
+            rows.push((
+                self.tr("Название", "Name").to_string(),
+                if self.state.vpn_prefs.privacy_mode {
+                    crate::privacy::mask_token(&srv.name)
+                } else {
+                    srv.name.clone()
+                },
+            ));
             rows.push((
                 self.tr("Страна", "Country").to_string(),
                 self.country_title(&srv.country).to_string(),
@@ -14527,9 +15100,20 @@ impl TachyonApp {
                     ));
                     for mem in bal.members {
                         let ep = extract_host_port_from_uri(&mem.vless)
-                            .map(|(h, p)| format!("{h}:{p}"))
+                            .map(|(h, p)| {
+                                if self.state.vpn_prefs.privacy_mode {
+                                    format!("{}:{p}", crate::privacy::mask_host(&h))
+                                } else {
+                                    format!("{h}:{p}")
+                                }
+                            })
                             .unwrap_or_else(|| detect_protocol_badge(&mem.vless).to_string());
-                        bal_members.push((mem.name, ep));
+                        let mname = if self.state.vpn_prefs.privacy_mode {
+                            crate::privacy::mask_token(&mem.name)
+                        } else {
+                            mem.name
+                        };
+                        bal_members.push((mname, ep));
                     }
                 }
             } else {
@@ -14539,18 +15123,28 @@ impl TachyonApp {
                         rows.push(("Core type".to_string(), ty.to_string()));
                         if let Some(host) = doc.get("server").and_then(Value::as_str) {
                             let port = doc.get("server_port").and_then(Value::as_u64).unwrap_or(0);
+                            let disp = if self.state.vpn_prefs.privacy_mode {
+                                crate::privacy::mask_host(host)
+                            } else {
+                                host.to_string()
+                            };
                             rows.push((
                                 self.tr("Адрес : Порт", "Server : Port").to_string(),
-                                format!("{host}:{port}"),
+                                format!("{disp}:{port}"),
                             ));
                         } else if let Some(peers) = doc.get("peers").and_then(Value::as_array)
                             && let Some(first) = peers.first()
                             && let Some(addr) = first.get("address").and_then(Value::as_str)
                         {
                             let port = first.get("port").and_then(Value::as_u64).unwrap_or(0);
+                            let disp = if self.state.vpn_prefs.privacy_mode {
+                                crate::privacy::mask_host(addr)
+                            } else {
+                                addr.to_string()
+                            };
                             rows.push((
                                 self.tr("Конечная точка", "Endpoint").to_string(),
-                                format!("{addr}:{port}"),
+                                format!("{disp}:{port}"),
                             ));
                         }
                         if let Some(net) = doc.get("network").and_then(Value::as_str) {
@@ -15372,7 +15966,11 @@ impl TachyonApp {
                                                                 .truncate()
                                                                 .text_size(px(11.0))
                                                                 .text_color(t.text)
-                                                                .child(srv.name.clone()),
+                                                                .child(if self.state.vpn_prefs.privacy_mode {
+                                                                    crate::privacy::mask_token(&srv.name)
+                                                                } else {
+                                                                    srv.name.clone()
+                                                                }),
                                                         ),
                                                 )
                                                 .child(
@@ -15798,7 +16396,11 @@ impl TachyonApp {
                                                             .text_size(px(11.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(t.text)
-                                                            .child(srv.name.clone()),
+                                                            .child(if self.state.vpn_prefs.privacy_mode {
+                                                                crate::privacy::mask_token(&srv.name)
+                                                            } else {
+                                                                srv.name.clone()
+                                                            }),
                                                     ),
                                             )
                                             .child(
@@ -16064,6 +16666,126 @@ impl TachyonApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_dim)
+                                                    .child(self.tr("Автообновление:", "Auto-update:")),
+                                            )
+                                            .children([0u32, 6, 12, 24, 72].into_iter().map(|h| {
+                                                let act = self.state.vpn_prefs.sub_auto_update_hours == h;
+                                                div()
+                                                    .id(SharedString::from(format!("sub-auto-h-{h}")))
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(if act { t.accent_bg } else { t.bg_elev })
+                                                    .text_size(px(10.0))
+                                                    .text_color(if act { t.accent } else { t.text_dim })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.state.vpn_prefs.sub_auto_update_hours = h;
+                                                        this.state.save();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if h == 0 {
+                                                        self.tr("Выкл", "Off").to_string()
+                                                    } else {
+                                                        format!("{h}h")
+                                                    })
+                                            })),
+                                    )
+                                    .when(self.state.vpn_prefs.merged_subscription_ids.len() >= 2, |el| {
+                                        el.child(
+                                            div()
+                                                .id("btn-create-merged-sub-bal")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.accent_bg)
+                                                .border_1()
+                                                .border_color(t.accent_border)
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .text_color(t.accent)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let ids = this.state.vpn_prefs.merged_subscription_ids.clone();
+                                                    let members: Vec<BalancerMember> = this
+                                                        .state
+                                                        .servers
+                                                        .iter()
+                                                        .filter(|s| {
+                                                            !s.is_balancer
+                                                                && s.sub_id
+                                                                    .as_ref()
+                                                                    .is_some_and(|sid| ids.contains(sid))
+                                                        })
+                                                        .map(|s| BalancerMember {
+                                                            name: s.name.clone(),
+                                                            vless: s.vless.clone(),
+                                                            country: s.country.clone(),
+                                                        })
+                                                        .collect();
+                                                    if members.len() >= 2 {
+                                                        let payload = BalancerPayload {
+                                                            name: "Объединённые подписки".to_string(),
+                                                            mode: this.state.vpn_prefs.balancer_mode.clone(),
+                                                            interval: this.state.vpn_prefs.balancer_interval.clone(),
+                                                            tolerance: this.state.vpn_prefs.balancer_tolerance,
+                                                            pool: this.state.vpn_prefs.balancer_pool as u32,
+                                                            pool_tolerance: this.state.vpn_prefs.balancer_tolerance,
+                                                            quota_mib: this.state.vpn_prefs.balancer_quota_mib,
+                                                            url: this.state.vpn_prefs.balancer_url.clone(),
+                                                            sticky_hash: this.state.vpn_prefs.balancer_sticky_hash.clone(),
+                                                            members,
+                                                        };
+                                                        let uri = encode_balancer_uri(&payload);
+                                                        let cnt = payload.members.len();
+                                                        let id = gen_unique_id("bal");
+                                                        this.state.servers.insert(
+                                                            0,
+                                                            ServerNode {
+                                                                id: id.clone(),
+                                                                name: payload.name,
+                                                                country: "auto".to_string(),
+                                                                vless: uri,
+                                                                sub_id: None,
+                                                                is_balancer: true,
+                                                                balancer_mode: Some(payload.mode),
+                                                                member_count: Some(cnt),
+                                                                ping_ms: None,
+                                                                ping_at: None,
+                                                                alive: None,
+                                                            },
+                                                        );
+                                                        this.state.active_id = id;
+                                                        this.reconnect_if_active();
+                                                        this.modal = ModalKind::None;
+                                                        this.show_toast(this.tr(
+                                                            "Создан объединённый балансировщик",
+                                                            "Merged balancer created",
+                                                        ));
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(self.tr("Собрать объединённый узел", "Create Merged Group")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
                                     .id("subs-modal-scroll")
                                     .flex_1()
                                     .min_h(px(0.0))
@@ -16143,7 +16865,11 @@ impl TachyonApp {
                                                                 .text_size(px(12.0))
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .text_color(t.text)
-                                                                .child(sub.handle.clone()),
+                                                                .child(if self.state.vpn_prefs.privacy_mode {
+                                                                    crate::privacy::mask_token(&sub.handle)
+                                                                } else {
+                                                                    sub.handle.clone()
+                                                                }),
                                                         )
                                                         .child(
                                                             div()
@@ -16155,7 +16881,11 @@ impl TachyonApp {
                                                                     "{}: {} · {}",
                                                                     self.tr("Узлов", "Nodes"),
                                                                     sub.count,
-                                                                    truncate_str(&sub.url, 44)
+                                                                    if self.state.vpn_prefs.privacy_mode {
+                                                                        crate::privacy::mask_url(&sub.url)
+                                                                    } else {
+                                                                        truncate_str(&sub.url, 44)
+                                                                    }
                                                                 )),
                                                         )
                                                         .when_some(meta_line, |el, ml| {
@@ -16169,11 +16899,91 @@ impl TachyonApp {
                                                             )
                                                         }),
                                                 )
-                                                .child(
+                                                .child({
+                                                    let sid_merge = sid.clone();
+                                                    let is_merged = self
+                                                        .state
+                                                        .vpn_prefs
+                                                        .merged_subscription_ids
+                                                        .contains(&sid_merge);
+                                                    let qr_sub_title = if self.state.vpn_prefs.privacy_mode {
+                                                        crate::privacy::mask_token(&sub_handle)
+                                                    } else {
+                                                        sub_handle.clone()
+                                                    };
+                                                    let qr_sub_url = sub_url.clone();
                                                     div()
                                                         .flex_shrink_0()
                                                         .flex()
                                                         .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "merge-sub-{sid_merge}"
+                                                                )))
+                                                                .px(px(7.0))
+                                                                .py(px(4.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(if is_merged {
+                                                                    t.accent_bg
+                                                                } else {
+                                                                    t.bg_card
+                                                                })
+                                                                .cursor_pointer()
+                                                                .text_size(px(10.0))
+                                                                .text_color(if is_merged {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.text_dim
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        let list = &mut this
+                                                                            .state
+                                                                            .vpn_prefs
+                                                                            .merged_subscription_ids;
+                                                                        if let Some(pos) = list
+                                                                            .iter()
+                                                                            .position(|x| x == &sid_merge)
+                                                                        {
+                                                                            list.remove(pos);
+                                                                        } else {
+                                                                            list.push(sid_merge.clone());
+                                                                        }
+                                                                        this.state.save();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(self.tr("Слить", "Merge")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "qr-sub-{sid}"
+                                                                )))
+                                                                .px(px(6.0))
+                                                                .py(px(4.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(t.bg_card)
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.open_qr_modal(
+                                                                            qr_sub_title.clone(),
+                                                                            qr_sub_url.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    svg()
+                                                                        .path("icons/qr.svg")
+                                                                        .size(px(12.0))
+                                                                        .text_color(t.text_soft),
+                                                                ),
+                                                        )
                                                         .child(
                                                             div()
                                                                 .id(SharedString::from(format!(
@@ -16301,8 +17111,8 @@ impl TachyonApp {
                                                                 .child(
                                                                     self.tr("Удалить", "Delete"),
                                                                 ),
-                                                        ),
-                                                )
+                                                        )
+                                                })
                                         }),
                                     )),
                             ),
@@ -16466,10 +17276,17 @@ impl TachyonApp {
                                                     .text_size(px(11.0))
                                                     .text_color(t.accent)
                                                     .on_click(cx.listener(|this, _, _, cx| {
+                                                        let text = if this.state.vpn_prefs.privacy_mode {
+                                                            this.log_tail
+                                                                .lines()
+                                                                .map(crate::privacy::redact_log_line)
+                                                                .collect::<Vec<_>>()
+                                                                .join("\n")
+                                                        } else {
+                                                            this.log_tail.clone()
+                                                        };
                                                         cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                this.log_tail.clone(),
-                                                            ),
+                                                            ClipboardItem::new_string(text),
                                                         );
                                                         this.show_toast(
                                                             this.tr("Лог скопирован", "Log copied"),
@@ -16555,10 +17372,16 @@ impl TachyonApp {
                                                 } else {
                                                     t.text_soft
                                                 };
+                                                let rendered_line =
+                                                    if self.state.vpn_prefs.privacy_mode {
+                                                        crate::privacy::redact_log_line(line)
+                                                    } else {
+                                                        line.to_string()
+                                                    };
                                                 div()
                                                     .w_full()
                                                     .text_color(col)
-                                                    .child(line.to_string())
+                                                    .child(rendered_line)
                                             }))
                                             .into_any_element()
                                     }),
@@ -16567,6 +17390,8 @@ impl TachyonApp {
                     )
                     .into_any_element(),
             ),
+            ModalKind::CommandPalette => Some(self.render_command_palette_modal(t, cx)),
+            ModalKind::QrExport => Some(self.render_qr_export_modal(t, cx)),
         }
     }
 }
@@ -16599,12 +17424,32 @@ impl Render for TachyonApp {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.modal != ModalKind::None {
+                let key_low = ev.keystroke.key.to_ascii_lowercase();
+                if key_low == "escape" && this.modal != ModalKind::None {
                     this.modal = ModalKind::None;
+                    cx.notify();
+                } else if key_low == "p" && ev.keystroke.modifiers.alt {
+                    this.state.vpn_prefs.privacy_mode = !this.state.vpn_prefs.privacy_mode;
+                    this.state.save();
+                    this.show_toast(if this.state.vpn_prefs.privacy_mode {
+                        this.tr("Режим приватности включён", "Privacy mode enabled")
+                    } else {
+                        this.tr("Режим приватности выключен", "Privacy mode disabled")
+                    });
+                    cx.notify();
+                } else if key_low == "k"
+                    && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+                {
+                    this.modal = if this.modal == ModalKind::CommandPalette {
+                        ModalKind::None
+                    } else {
+                        ModalKind::CommandPalette
+                    };
                     cx.notify();
                 }
             }))
             .child(self.render_titlebar(m, t, cx))
+            .children(self.render_update_top_banner(t, cx))
             .child(self.render_navbar(m, t, cx))
             .child(
                 div()
@@ -16749,6 +17594,43 @@ return outText"#;
         }
     }
     Vec::new()
+}
+
+fn pick_qr_png_native() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'QR Images (*.png)|*.png|All files (*.*)|*.*'; $d.Multiselect = $false; $d.RestoreDirectory = $true; if ($d.ShowDialog() -eq 'OK') { [Console]::WriteLine('B64:' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($d.FileName))) }"#;
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-Sta", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_picked_paths_output(&text).into_iter().next();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("zenity")
+            .args(["--file-selection", "--file-filter=*.png"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_picked_paths_output(&text).into_iter().next();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script =
+            r#"POSIX path of (choose file of type {"public.png"} with prompt "Select QR PNG")"#;
+        if let Ok(out) = Command::new("osascript").args(["-e", script]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return parse_picked_paths_output(&text).into_iter().next();
+        }
+    }
+    None
 }
 
 fn this_log_filter_eq(cur: &str, candidate: &str) -> bool {

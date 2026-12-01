@@ -34,6 +34,17 @@ mod imp {
     const WM_APP_TRAY: u32 = WM_APP + 1;
     const WM_APP_UPDATE_TIP: u32 = WM_APP + 2;
     const WM_APP_SHOW_MAIN: u32 = WM_APP + 3;
+    const WM_APP_SET_HOTKEY: u32 = WM_APP + 4;
+    const WM_HOTKEY: u32 = 0x0312;
+    const HOTKEY_TOGGLE_ID: i32 = 1;
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+
+    unsafe extern "system" {
+        fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> BOOL;
+        fn UnregisterHotKey(hWnd: HWND, id: i32) -> BOOL;
+    }
 
     const TRAY_ICON_ID: u32 = 1;
     const IDM_SHOW: usize = 1001;
@@ -47,6 +58,7 @@ mod imp {
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
     static CONNECTED: AtomicBool = AtomicBool::new(false);
     static LANG_EN: AtomicBool = AtomicBool::new(false);
+    static HOTKEY_ENABLED: AtomicBool = AtomicBool::new(false);
     static TRAY_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
     static STARTED: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -197,6 +209,26 @@ mod imp {
                 show_from_tray();
                 0
             }
+            WM_APP_SET_HOTKEY => {
+                unsafe {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+                    if wparam != 0 {
+                        let _ = RegisterHotKey(
+                            hwnd,
+                            HOTKEY_TOGGLE_ID,
+                            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                            b'T' as u32,
+                        );
+                    }
+                }
+                0
+            }
+            WM_HOTKEY => {
+                if wparam as i32 == HOTKEY_TOGGLE_ID {
+                    push_event("tray:toggle-vpn");
+                }
+                0
+            }
             WM_COMMAND => {
                 let cmd = wparam & 0xFFFF;
                 match cmd {
@@ -228,6 +260,7 @@ mod imp {
             }
             WM_DESTROY => {
                 unsafe {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
                     remove_tray_icon(hwnd);
                     PostQuitMessage(0);
                 }
@@ -290,6 +323,14 @@ mod imp {
                     return;
                 }
                 add_or_update_tray_icon(hwnd, true);
+                if HOTKEY_ENABLED.load(Ordering::SeqCst) {
+                    let _ = RegisterHotKey(
+                        hwnd,
+                        HOTKEY_TOGGLE_ID,
+                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                        b'T' as u32,
+                    );
+                }
 
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -478,6 +519,16 @@ mod imp {
 
     pub fn is_supported() -> bool {
         true
+    }
+
+    pub fn set_global_hotkey(enabled: bool) {
+        HOTKEY_ENABLED.store(enabled, Ordering::SeqCst);
+        let hwnd = TRAY_HWND.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_SET_HOTKEY, if enabled { 1 } else { 0 }, 0);
+            }
+        }
     }
 }
 
@@ -846,6 +897,14 @@ mod imp {
     pub fn show_from_tray() {}
     pub fn update_status(_connected: bool, _is_en: bool) {}
     pub fn shutdown() {}
+    pub fn set_global_hotkey(_enabled: bool) {}
+}
+
+pub fn set_global_hotkey(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    imp::set_global_hotkey(enabled);
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
 }
 
 pub fn acquire_single_instance_or_focus_existing() -> bool {

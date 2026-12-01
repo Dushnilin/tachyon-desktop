@@ -731,17 +731,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "brotli"
-version = "9.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627b7cfb0578f0eafce087a90fcd40add1231900b69e4d4de2d456260a4f5d81"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
-]
-
-[[package]]
 name = "brotli-decompressor"
 version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1080,7 +1069,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "base64 0.22.1",
- "brotli",
+ "brotli-decompressor",
  "flate2",
  "hmac",
  "regex",
@@ -1121,10 +1110,6 @@ dependencies = [
  "subtle",
  "x25519-dalek",
 ]
-
-[[package]]
-name = "core-experimental"
-version = "0.6.9"
 
 [[package]]
 name = "core-foundation"
@@ -1231,7 +1216,6 @@ dependencies = [
  "cipher",
  "core-config",
  "core-crypto",
- "core-experimental",
  "core-tls",
  "ctr",
  "flate2",
@@ -1266,7 +1250,6 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-rustls",
- "tracing",
  "x25519-dalek",
 ]
 
@@ -1287,7 +1270,7 @@ name = "core-tls"
 version = "0.6.9"
 dependencies = [
  "aes-gcm",
- "brotli",
+ "brotli-decompressor",
  "bytes",
  "core-crypto",
  "flate2",
@@ -7014,7 +6997,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-desktop"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

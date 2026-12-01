@@ -2,12 +2,19 @@
 
 extern crate gpui_kit as gpui;
 
+mod backup;
+mod desync_gen;
 mod http;
 mod icons;
+mod ipc;
+mod network_utils;
+mod privacy;
+mod qr;
 mod state;
 mod theme;
 mod tray;
 mod ui;
+mod ui_extras;
 mod vpn;
 
 use std::fs;
@@ -311,6 +318,9 @@ fn main() {
         );
         return;
     }
+    if let Some(code) = try_handle_cli_command(&args) {
+        std::process::exit(code);
+    }
 
     if let Some(uri) = find_incoming_uri_arg(&args) {
         write_pending_uri(&uri);
@@ -342,12 +352,26 @@ fn main() {
 
     let event_queue: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     crate::tray::init(event_queue.clone());
+    let initial_hotkey = crate::state::PersistedState::load()
+        .vpn_prefs
+        .global_hotkey_enabled;
+    crate::tray::set_global_hotkey(initial_hotkey);
     let eq_cb = event_queue.clone();
     let vpn = Arc::new(VpnManager::new(Arc::new(move |msg: String| {
         if let Ok(mut guard) = eq_cb.lock() {
             guard.push(msg);
         }
     })));
+    {
+        let vpn_ipc = vpn.clone();
+        rt.spawn(async move {
+            let _ = crate::ipc::start_control_server(app_data_dir(), move |action, _payload| {
+                let vpn_req = vpn_ipc.clone();
+                async move { handle_control_ipc_action(&vpn_req, &action).await }
+            })
+            .await;
+        });
+    }
 
     let vpn_exit = vpn.clone();
     let rt_exit = rt.clone();
@@ -462,8 +486,170 @@ fn main() {
     });
 
     rt_exit.block_on(vpn_exit.disconnect());
+    crate::ipc::cleanup_control_file_if_owned(&app_data_dir());
     crate::vpn::shutdown_linux_helper();
     crate::tray::shutdown();
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_for_cli() {
+    unsafe extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn try_handle_cli_command(args: &[String]) -> Option<i32> {
+    let mut cmd_name: Option<&str> = None;
+    let mut json_mode = false;
+    for arg in args.iter().skip(1) {
+        if arg == "--json" {
+            json_mode = true;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "status" | "toggle" | "flows" | "doctor" | "reload"
+        ) && cmd_name.is_none()
+        {
+            cmd_name = Some(arg.as_str());
+        }
+    }
+    let action = cmd_name?;
+    #[cfg(target_os = "windows")]
+    attach_parent_console_for_cli();
+
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        eprintln!("Не удалось инициализировать runtime для CLI");
+        return Some(1);
+    };
+    let res = rt.block_on(crate::ipc::send_control_command(
+        &app_data_dir(),
+        action,
+        serde_json::Value::Null,
+    ));
+    match res {
+        Ok(resp) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_string())
+                );
+            } else if resp.ok {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp.data).unwrap_or_else(|_| "ok".to_string())
+                );
+            } else {
+                eprintln!("Ошибка: {}", resp.error);
+                return Some(1);
+            }
+            Some(if resp.ok { 0 } else { 1 })
+        }
+        Err(e) => {
+            if json_mode {
+                println!("{}", serde_json::json!({ "ok": false, "error": e }));
+            } else {
+                eprintln!("{e}");
+            }
+            Some(1)
+        }
+    }
+}
+
+async fn handle_control_ipc_action(vpn: &VpnManager, action: &str) -> crate::ipc::ControlResponse {
+    match action {
+        "status" => {
+            let snap = vpn.runtime_snapshot();
+            crate::ipc::ControlResponse {
+                ok: true,
+                data: serde_json::json!({
+                    "status": snap.status,
+                    "mode": snap.mode,
+                    "last_error": snap.last_error,
+                    "version": env!("CARGO_PKG_VERSION"),
+                }),
+                error: String::new(),
+            }
+        }
+        "toggle" => {
+            let snap = vpn.runtime_snapshot();
+            if snap.status == "connected" || snap.status == "connecting" {
+                vpn.disconnect().await;
+                crate::ipc::ControlResponse {
+                    ok: true,
+                    data: serde_json::json!({ "action": "disconnected" }),
+                    error: String::new(),
+                }
+            } else {
+                let payload = crate::state::PersistedState::load().build_connect_payload(None);
+                vpn.connect(payload).await;
+                crate::ipc::ControlResponse {
+                    ok: true,
+                    data: serde_json::json!({ "action": "connect_started" }),
+                    error: String::new(),
+                }
+            }
+        }
+        "reload" => {
+            let payload = crate::state::PersistedState::load().build_connect_payload(None);
+            vpn.connect(payload).await;
+            crate::ipc::ControlResponse {
+                ok: true,
+                data: serde_json::json!({ "action": "reloaded" }),
+                error: String::new(),
+            }
+        }
+        "flows" => {
+            let raw = vpn.get_connections_json().await;
+            let data =
+                serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({ "raw": raw }));
+            crate::ipc::ControlResponse {
+                ok: true,
+                data,
+                error: String::new(),
+            }
+        }
+        "doctor" => {
+            let snap = vpn.runtime_snapshot();
+            let mem = vpn
+                .memory_stats()
+                .await
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let leak = vpn
+                .leak_audit()
+                .await
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let anom = vpn
+                .fetch_anomalies()
+                .await
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            crate::ipc::ControlResponse {
+                ok: true,
+                data: serde_json::json!({
+                    "status": snap.status,
+                    "mode": snap.mode,
+                    "last_error": snap.last_error,
+                    "ssid": crate::network_utils::detect_current_wifi_ssid(),
+                    "memory": mem,
+                    "leak_audit": leak,
+                    "anomalies": anom,
+                }),
+                error: String::new(),
+            }
+        }
+        other => crate::ipc::ControlResponse {
+            ok: false,
+            data: serde_json::Value::Null,
+            error: format!("Неизвестная IPC-команда: {other}"),
+        },
+    }
 }
 
 #[cfg(target_os = "macos")]
