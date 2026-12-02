@@ -7188,6 +7188,29 @@ pub fn filter_log_lines(lines: &[&str], max_lines: usize, min_level: &str) -> St
     kept[start..].join("\n")
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn extract_windows_tun_warn_detail(recent_warns: &[String]) -> Option<String> {
+    const MARKERS: &[&str] = &[
+        "wintun",
+        "swdevice",
+        "setupcopy",
+        "failed to open tun",
+        "continuing in passive mode",
+        "tun-in",
+        "wintun.sys",
+    ];
+    for line in recent_warns.iter().rev().take(32) {
+        let lower = line.to_ascii_lowercase();
+        if MARKERS.iter().any(|m| lower.contains(m)) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn detect_passive_tun_error(root: &Value) -> Option<String> {
     let has_tun = root
         .get("inbounds")
@@ -7202,6 +7225,12 @@ pub fn detect_passive_tun_error(root: &Value) -> Option<String> {
 
     #[cfg(target_os = "windows")]
     if core_runtime::inbound::tun::active_win_outbound_if_index().is_none() {
+        let recent_warns = core_runtime::logging::recent(core_runtime::logging::Level::Warn);
+        if let Some(detail) = extract_windows_tun_warn_detail(&recent_warns) {
+            return Some(format!(
+                "Не удалось открыть виртуальный адаптер Wintun ({detail})"
+            ));
+        }
         return Some(
             "Не удалось открыть виртуальный адаптер Wintun (ошибка драйвера или прав)".to_string(),
         );
@@ -8413,6 +8442,254 @@ pub fn emergency_cleanup_on_panic() {
     flush_os_dns();
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_win_worker_params(cfg_path: &str, parent_pid: &str) -> String {
+    let mut escaped = cfg_path.replace('"', "\\\"");
+    if escaped.ends_with('\\') {
+        escaped.push('\\');
+    }
+    format!("--run-core \"{escaped}\" --parent-pid {parent_pid}")
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn format_powershell_runas_command(
+    exe_path: &str,
+    work_dir: Option<&str>,
+    cfg_path: &str,
+    parent_pid: &str,
+) -> String {
+    let esc_ps = |s: &str| s.replace('\'', "''");
+    let params = format_win_worker_params(cfg_path, parent_pid);
+    let wd_arg = work_dir
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(" -WorkingDirectory '{}'", esc_ps(d)))
+        .unwrap_or_default();
+    format!(
+        "$p = Start-Process -FilePath '{}' -ArgumentList '{}'{wd_arg} -Verb RunAs -WindowStyle Hidden -PassThru; if ($p) {{ Write-Output $p.Id }} else {{ exit 1 }}",
+        esc_ps(exe_path),
+        esc_ps(&params),
+    )
+}
+
+#[cfg(target_os = "windows")]
+async fn run_powershell_runas_fallback(
+    exe: &Path,
+    cfg_str: &str,
+    parent_pid: &str,
+    primary_win_err: u32,
+) -> Result<Option<u32>, String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    let work_dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    let ps_cmd = format_powershell_runas_command(
+        &exe.to_string_lossy(),
+        work_dir.as_deref(),
+        cfg_str,
+        parent_pid,
+    );
+
+    let mut launcher = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &ps_cmd,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "Ошибка повышения прав (ShellExecuteExW: код {primary_win_err}; PowerShell: {e})"
+            )
+        })?;
+
+    let uac_deadline = Instant::now() + Duration::from_secs(45);
+    let mut status_opt = None;
+    while Instant::now() < uac_deadline {
+        match launcher.try_wait() {
+            Ok(Some(st)) => {
+                status_opt = Some(st);
+                break;
+            }
+            Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(e) => return Err(format!("Ошибка ожидания UAC через PowerShell: {e}")),
+        }
+    }
+
+    let Some(status) = status_opt else {
+        let _ = launcher.kill();
+        let _ = launcher.wait();
+        return Err("Превышено время ожидания подтверждения прав администратора".to_string());
+    };
+
+    if !status.success() {
+        let mut err_str = String::new();
+        if let Some(mut err_pipe) = launcher.stderr.take() {
+            let _ = err_pipe.read_to_string(&mut err_str);
+        }
+        let err_trim = err_str.trim();
+        let err_low = err_trim.to_ascii_lowercase();
+        if err_low.contains("cancel") || err_low.contains("отмен") || err_low.contains("1223")
+        {
+            return Err("Запрос прав администратора отклонён".to_string());
+        }
+        let ps_detail = if err_trim.is_empty() {
+            format!("exit {status}")
+        } else {
+            err_trim.chars().take(240).collect()
+        };
+        return Err(format!(
+            "Ошибка запуска с правами администратора (ShellExecuteExW: код {primary_win_err}; PowerShell: {ps_detail})"
+        ));
+    }
+
+    let mut out_str = String::new();
+    if let Some(mut out_pipe) = launcher.stdout.take() {
+        let _ = out_pipe.read_to_string(&mut out_str);
+    }
+    let ps_pid = out_str
+        .lines()
+        .find_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|&p| p != 0);
+    Ok(ps_pid.or_else(read_core_pid_file))
+}
+
+#[cfg(target_os = "windows")]
+async fn launch_windows_elevated_worker(
+    exe: &Path,
+    cfg_str: &str,
+    parent_pid: &str,
+) -> Result<Option<u32>, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND};
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    use windows_sys::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    #[cfg_attr(target_arch = "x86", repr(C, packed(1)))]
+    #[cfg_attr(not(target_arch = "x86"), repr(C))]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: HWND,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: HINSTANCE,
+        lp_id_list: *mut std::ffi::c_void,
+        lp_class: *const u16,
+        hkey_class: *mut std::ffi::c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: HANDLE,
+        h_process: HANDLE,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const _: () = assert!(std::mem::size_of::<ShellExecuteInfoW>() == 112);
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *const std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    let exe_c = exe.to_path_buf();
+    let cfg_c = cfg_str.to_string();
+    let ppid_c = parent_pid.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    std::thread::Builder::new()
+        .name("win-uac-elevate".to_string())
+        .spawn(move || {
+            let co_hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            // S_OK (0) и S_FALSE (1) требуют парного CoUninitialize().
+            let _com_guard = ComGuard(co_hr == 0 || co_hr == 1);
+
+            let to_wide =
+                |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+            let verb_w = to_wide("runas");
+            let file_w = to_wide(&exe_c.to_string_lossy());
+            let params_str = format_win_worker_params(&cfg_c, &ppid_c);
+            let params_w = to_wide(&params_str);
+            let dir_w = exe_c
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .map(|s| to_wide(&s));
+
+            let mut sei: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
+            sei.cb_size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
+            sei.f_mask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+            sei.lp_verb = verb_w.as_ptr();
+            sei.lp_file = file_w.as_ptr();
+            sei.lp_parameters = params_w.as_ptr();
+            sei.lp_directory = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+            sei.n_show = SW_HIDE;
+
+            let ok = unsafe { ShellExecuteExW(&mut sei) };
+            let res = if ok == 0 {
+                Err(unsafe { GetLastError() })
+            } else {
+                let spawned_pid = if !sei.h_process.is_null() {
+                    let p = unsafe { GetProcessId(sei.h_process) };
+                    unsafe {
+                        let _ = CloseHandle(sei.h_process);
+                    }
+                    (p != 0).then_some(p)
+                } else {
+                    None
+                };
+                Ok(spawned_pid)
+            };
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("UAC thread error: {e}"))?;
+
+    match rx.await {
+        Ok(Ok(pid_opt)) => Ok(pid_opt.or_else(read_core_pid_file)),
+        Ok(Err(ERROR_CANCELLED)) => Err("Запрос прав администратора отклонён".to_string()),
+        Ok(Err(win_err)) => run_powershell_runas_fallback(exe, cfg_str, parent_pid, win_err).await,
+        Err(e) => Err(format!("UAC channel error: {e}")),
+    }
+}
+
 async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedWorker, String> {
     #[cfg(target_os = "macos")]
     {
@@ -8499,81 +8776,18 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
 
         #[cfg(target_os = "windows")]
         let (mut child_opt, mut worker_pid): (Option<Child>, Option<u32>) = {
-            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND};
-            use windows_sys::Win32::System::Threading::GetProcessId;
-            use windows_sys::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
-            use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
-            #[cfg_attr(target_arch = "x86", repr(C, packed(1)))]
-            #[cfg_attr(not(target_arch = "x86"), repr(C))]
-            struct ShellExecuteInfoW {
-                cb_size: u32,
-                f_mask: u32,
-                hwnd: HWND,
-                lp_verb: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show: i32,
-                h_inst_app: HINSTANCE,
-                lp_id_list: *mut std::ffi::c_void,
-                lp_class: *const u16,
-                hkey_class: *mut std::ffi::c_void,
-                dw_hot_key: u32,
-                h_icon_or_monitor: HANDLE,
-                h_process: HANDLE,
-            }
-
-            #[link(name = "shell32")]
-            unsafe extern "system" {
-                fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
-            }
-
-            let exe_c = exe.clone();
-            let cfg_c = cfg_str.clone();
-            let ppid_c = parent_pid.clone();
-
-            let pid = tokio::task::spawn_blocking(move || -> Result<Option<u32>, String> {
-                let to_wide =
-                    |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-                let verb_w = to_wide("runas");
-                let file_w = to_wide(&exe_c.to_string_lossy());
-                let params_str = format!("--run-core \"{cfg_c}\" --parent-pid {ppid_c}");
-                let params_w = to_wide(&params_str);
-
-                let mut sei: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
-                sei.cb_size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
-                sei.f_mask = SEE_MASK_NOCLOSEPROCESS;
-                sei.lp_verb = verb_w.as_ptr();
-                sei.lp_file = file_w.as_ptr();
-                sei.lp_parameters = params_w.as_ptr();
-                sei.n_show = SW_HIDE;
-
-                let ok = unsafe { ShellExecuteExW(&mut sei) };
-                if ok == 0 {
-                    return Err("Запрос прав администратора отклонён".to_string());
-                }
-                let spawned_pid = if !sei.h_process.is_null() {
-                    let p = unsafe { GetProcessId(sei.h_process) };
-                    unsafe {
-                        let _ = CloseHandle(sei.h_process);
-                    }
-                    (p != 0).then_some(p)
-                } else {
-                    None
-                };
-                Ok(spawned_pid.or_else(read_core_pid_file))
-            })
-            .await
-            .map_err(|e| format!("UAC task error: {e}"))??;
+            let pid = launch_windows_elevated_worker(&exe, &cfg_str, &parent_pid).await?;
             (None, pid)
         };
 
-        // Wait up to 15 seconds for Clash API to come up
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // Ожидаем до 35 секунд запуска Clash API (установка драйвера и настройка маршрутов могут занять >15 с).
+        let deadline = Instant::now() + Duration::from_secs(35);
+        let launched_at = Instant::now();
+        let mut pid_from_core_file = read_core_pid_file().is_some();
         while Instant::now() < deadline {
-            if worker_pid.is_none() {
-                worker_pid = read_core_pid_file();
+            if let Some(file_pid) = read_core_pid_file() {
+                worker_pid = Some(file_pid);
+                pid_from_core_file = true;
             }
             if let Some(err_msg) = read_core_err_file() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -8588,7 +8802,17 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
                 }
             } else if let Some(pid) = worker_pid
                 && !is_pid_alive(pid)
+                && (pid_from_core_file || launched_at.elapsed() >= Duration::from_secs(3))
             {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(file_pid) = read_core_pid_file()
+                    && file_pid != pid
+                    && is_pid_alive(file_pid)
+                {
+                    worker_pid = Some(file_pid);
+                    pid_from_core_file = true;
+                    continue;
+                }
                 let err_msg = read_core_err_file()
                     .unwrap_or_else(|| format!("Привилегированный процесс {pid} завершился"));
                 let _ = fs::remove_file(core_pid_path());
@@ -12791,5 +13015,57 @@ Endpoint = 198.51.100.1:51820\n";
             .expect("build_config with dns overrides and svcb strip");
         let cfg_str = serde_json::to_string(&cfg).expect("serialize config");
         core_config::check_str(&cfg_str).expect("core_config::check_str should pass");
+    }
+
+    #[test]
+    fn windows_elevated_worker_command_formatting_handles_spaces_and_quotes() {
+        let params = format_win_worker_params(
+            r"C:\Users\Иван O'Connor\AppData\Local\Tachyon\config.json",
+            "4242",
+        );
+        assert_eq!(
+            params,
+            r#"--run-core "C:\Users\Иван O'Connor\AppData\Local\Tachyon\config.json" --parent-pid 4242"#
+        );
+
+        let trailing_slash = format_win_worker_params(r"C:\Temp dir\", "7");
+        assert_eq!(
+            trailing_slash,
+            r#"--run-core "C:\Temp dir\\" --parent-pid 7"#
+        );
+
+        let ps = format_powershell_runas_command(
+            r"C:\Program Files\O'Tachyon\tachyon.exe",
+            Some(r"C:\Program Files\O'Tachyon"),
+            r"C:\Users\O'Connor\config.json",
+            "1001",
+        );
+        assert!(ps.contains("-FilePath 'C:\\Program Files\\O''Tachyon\\tachyon.exe'"));
+        assert!(ps.contains("-WorkingDirectory 'C:\\Program Files\\O''Tachyon'"));
+        assert!(ps.contains(
+            r#"-ArgumentList '--run-core "C:\Users\O''Connor\config.json" --parent-pid 1001'"#
+        ));
+        assert!(ps.contains("-Verb RunAs -WindowStyle Hidden -PassThru"));
+    }
+
+    #[test]
+    fn extract_windows_tun_warn_detail_returns_latest_wintun_error() {
+        let unrelated = vec![
+            "WARN dns lookup slow".to_string(),
+            "WARN socks timeout".to_string(),
+        ];
+        assert_eq!(extract_windows_tun_warn_detail(&unrelated), None);
+
+        let logs = vec![
+            "WARN SwDeviceCreate failed: 0x80070005".to_string(),
+            "WARN unrelated dns warning".to_string(),
+            "WARN inbound tun-in failed to open tun: SetupCopyOEMInfW failed; continuing in passive mode".to_string(),
+        ];
+        assert_eq!(
+            extract_windows_tun_warn_detail(&logs).as_deref(),
+            Some(
+                "WARN inbound tun-in failed to open tun: SetupCopyOEMInfW failed; continuing in passive mode"
+            )
+        );
     }
 }
