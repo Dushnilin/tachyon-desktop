@@ -22,13 +22,13 @@ mod imp {
         AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows, FindWindowW, GW_OWNER,
         GetCursorPos, GetMessageW, GetWindow, GetWindowTextW, IDI_APPLICATION, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
-        SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-        WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
-        WS_OVERLAPPED,
+        IsWindowVisible, IsZoomed, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+        MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+        TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+        WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+        WNDCLASSW, WS_OVERLAPPED,
     };
 
     const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -50,6 +50,7 @@ mod imp {
     const IDM_SHOW: usize = 1001;
     const IDM_TOGGLE_VPN: usize = 1002;
     const IDM_EXIT: usize = 1003;
+    const IDM_TOGGLE_AUTOSTART: usize = 1004;
 
     static EVENT_QUEUE: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
     static INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
@@ -59,6 +60,7 @@ mod imp {
     static CONNECTED: AtomicBool = AtomicBool::new(false);
     static LANG_EN: AtomicBool = AtomicBool::new(false);
     static HOTKEY_ENABLED: AtomicBool = AtomicBool::new(false);
+    static AUTOSTART: AtomicBool = AtomicBool::new(false);
     static TRAY_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
     static STARTED: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -152,6 +154,11 @@ mod imp {
             (false, true) => "Отключить",
             (false, false) => "Подключить",
         });
+        let autostart_label = to_wide(if en {
+            "Launch at OS Startup"
+        } else {
+            "Автозапуск с системой"
+        });
         let exit_label = to_wide(if en { "Exit" } else { "Выход" });
 
         unsafe {
@@ -159,6 +166,19 @@ mod imp {
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(hmenu, MF_STRING, IDM_SHOW, show_label.as_ptr());
             AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE_VPN, toggle_label.as_ptr());
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+            let autostart_flags = MF_STRING
+                | if AUTOSTART.load(Ordering::Relaxed) {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                };
+            AppendMenuW(
+                hmenu,
+                autostart_flags,
+                IDM_TOGGLE_AUTOSTART,
+                autostart_label.as_ptr(),
+            );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(hmenu, MF_STRING, IDM_EXIT, exit_label.as_ptr());
 
@@ -234,6 +254,7 @@ mod imp {
                 match cmd {
                     IDM_SHOW => show_from_tray(),
                     IDM_TOGGLE_VPN => push_event("tray:toggle-vpn"),
+                    IDM_TOGGLE_AUTOSTART => push_event("tray:toggle-autostart"),
                     IDM_EXIT => push_event("tray:exit"),
                     _ => {}
                 }
@@ -530,6 +551,10 @@ mod imp {
             }
         }
     }
+
+    pub fn set_autostart_state(enabled: bool) {
+        AUTOSTART.store(enabled, Ordering::Relaxed);
+    }
 }
 
 /// Готовит ARGB32 (big-endian bytes per pixel для `org.kde.StatusNotifierItem` `IconPixmap`)
@@ -589,6 +614,7 @@ mod imp {
     static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
     static CONNECTED: AtomicBool = AtomicBool::new(false);
     static LANG_EN: AtomicBool = AtomicBool::new(false);
+    static AUTOSTART: AtomicBool = AtomicBool::new(false);
     static IPC_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
     fn ipc_socket_path() -> PathBuf {
@@ -620,6 +646,7 @@ mod imp {
     struct LinuxTray {
         connected: bool,
         is_en: bool,
+        autostart: bool,
         event_queue: Arc<Mutex<Vec<String>>>,
     }
 
@@ -666,6 +693,11 @@ mod imp {
                 (false, true) => "Connect",
                 (false, false) => "Подключить",
             };
+            let autostart_lbl = if self.is_en {
+                "Launch at OS Startup"
+            } else {
+                "Автозапуск с системой"
+            };
             let exit_lbl = if self.is_en { "Quit" } else { "Выход" };
             vec![
                 StandardItem {
@@ -680,6 +712,16 @@ mod imp {
                     label: toggle_lbl.to_string(),
                     activate: Box::new(|this: &mut Self| {
                         push_event(&this.event_queue, "tray:toggle-vpn");
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                CheckmarkItem {
+                    label: autostart_lbl.to_string(),
+                    checked: self.autostart,
+                    activate: Box::new(|this: &mut Self| {
+                        push_event(&this.event_queue, "tray:toggle-autostart");
                     }),
                     ..Default::default()
                 }
@@ -773,14 +815,17 @@ mod imp {
                     let tray = LinuxTray {
                         connected: CONNECTED.load(Ordering::Acquire),
                         is_en: LANG_EN.load(Ordering::Acquire),
+                        autostart: AUTOSTART.load(Ordering::Acquire),
                         event_queue: eq_tray.clone(),
                     };
                     if let Ok(handle) = tray.assume_sni_available(true).spawn() {
                         let conn = CONNECTED.load(Ordering::Acquire);
                         let is_en = LANG_EN.load(Ordering::Acquire);
+                        let autostart = AUTOSTART.load(Ordering::Acquire);
                         let _ = handle.update(|st| {
                             st.connected = conn;
                             st.is_en = is_en;
+                            st.autostart = autostart;
                         });
                         if let Ok(mut guard) = TRAY_HANDLE.lock() {
                             *guard = Some(handle);
@@ -828,6 +873,18 @@ mod imp {
             let _ = handle.update(|st| {
                 st.connected = connected;
                 st.is_en = is_en;
+            });
+        }
+    }
+
+    pub fn set_autostart_state(enabled: bool) {
+        AUTOSTART.store(enabled, Ordering::Release);
+        if let Ok(guard) = TRAY_HANDLE.lock()
+            && let Some(handle) = guard.as_ref()
+            && !handle.is_closed()
+        {
+            let _ = handle.update(|st| {
+                st.autostart = enabled;
             });
         }
     }
@@ -898,6 +955,11 @@ mod imp {
     pub fn update_status(_connected: bool, _is_en: bool) {}
     pub fn shutdown() {}
     pub fn set_global_hotkey(_enabled: bool) {}
+    pub fn set_autostart_state(_enabled: bool) {}
+}
+
+pub fn set_autostart_state(enabled: bool) {
+    imp::set_autostart_state(enabled);
 }
 
 pub fn set_global_hotkey(enabled: bool) {

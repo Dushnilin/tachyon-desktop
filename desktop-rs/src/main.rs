@@ -356,6 +356,7 @@ fn main() {
         .vpn_prefs
         .global_hotkey_enabled;
     crate::tray::set_global_hotkey(initial_hotkey);
+    crate::tray::set_autostart_state(is_autostart_enabled());
     let eq_cb = event_queue.clone();
     let vpn = Arc::new(VpnManager::new(Arc::new(move |msg: String| {
         if let Ok(mut guard) = eq_cb.lock() {
@@ -774,4 +775,46 @@ pub fn set_autostart(enable: bool) {
         return;
     };
     set_autostart_for_exe(&exe, enable);
+}
+
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("HOME").ok().is_some_and(|home| {
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("autostart")
+                .join("tachyon.desktop")
+                .exists()
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME").ok().is_some_and(|home| {
+            std::path::PathBuf::from(home)
+                .join("Library")
+                .join("LaunchAgents")
+                .join("io.tachyon.desktop.plist")
+                .exists()
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Tachyon",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
 }

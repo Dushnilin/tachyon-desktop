@@ -353,7 +353,9 @@ impl TachyonApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let state = PersistedState::load();
+        let mut state = PersistedState::load();
+        state.vpn_prefs.autostart = crate::is_autostart_enabled();
+        crate::tray::set_autostart_state(state.vpn_prefs.autostart);
         crate::theme::sync_kit_theme(state.light_theme, cx);
         let is_en = state.language.eq_ignore_ascii_case("en");
         let custom_dns_init = state.vpn_prefs.custom_dns.clone();
@@ -1350,6 +1352,15 @@ impl TachyonApp {
                 self.handle_subscription_result(sub_str);
             } else if msg == "tray:toggle-vpn" {
                 self.toggle_connection();
+            } else if msg == "tray:toggle-autostart" {
+                let next = !self.state.vpn_prefs.autostart;
+                self.state.vpn_prefs.autostart = next;
+                self.state.save();
+                crate::tray::set_autostart_state(next);
+                std::thread::spawn(move || {
+                    crate::set_autostart(next);
+                });
+                cx.notify();
             } else if msg == "tray:show" {
                 if let Some(pending) = crate::take_pending_uri() {
                     self.add_single_server_uri(&pending, None);
@@ -13403,6 +13414,7 @@ impl TachyonApp {
                                         if was_autostart {
                                             crate::set_autostart(false);
                                         }
+                                        crate::tray::set_autostart_state(false);
                                         this.close_to_tray_flag.store(
                                             this.state.vpn_prefs.close_to_tray,
                                             Ordering::Relaxed,
@@ -13527,6 +13539,7 @@ impl TachyonApp {
                             let next = !this.state.vpn_prefs.autostart;
                             this.state.vpn_prefs.autostart = next;
                             this.state.save();
+                            crate::tray::set_autostart_state(next);
                             std::thread::spawn(move || {
                                 crate::set_autostart(next);
                             });

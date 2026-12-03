@@ -15,10 +15,14 @@
 
       <Dialog Id="TachyonInstallDirDlg" Width="370" Height="270" Title="!(loc.InstallDirDlgWindowTitle)">
         <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
-          <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
-          <Publish Event="DoAction" Value="WixUIValidatePath_X64" Order="2" />
-          <Publish Event="SpawnDialog" Value="InvalidDirDlg" Condition="WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" Order="3" />
-          <Publish Event="NewDialog" Value="VerifyReadyDlg" Condition="WIXUI_INSTALLDIR_VALID=&quot;1&quot;" Order="4" />
+          <Publish Property="INSTALLFOLDER" Value="[INSTALLFOLDER]Tachyon\"
+                   Condition="INSTALLFOLDER ~&gt;&gt; &quot;\&quot; AND NOT (INSTALLFOLDER ~&gt;&gt; &quot;\Tachyon\&quot;)" Order="1" />
+          <Publish Property="INSTALLFOLDER" Value="[INSTALLFOLDER]\Tachyon\"
+                   Condition="NOT (INSTALLFOLDER ~&gt;&gt; &quot;\&quot;) AND NOT (INSTALLFOLDER ~&gt;&gt; &quot;\Tachyon&quot;)" Order="2" />
+          <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="3" />
+          <Publish Event="DoAction" Value="WixUIValidatePath_X64" Order="4" />
+          <Publish Event="SpawnDialog" Value="InvalidDirDlg" Condition="WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" Order="5" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Condition="WIXUI_INSTALLDIR_VALID=&quot;1&quot;" Order="6" />
         </Control>
         <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
           <Publish Event="NewDialog" Value="WelcomeDlg" Order="1" />
@@ -41,6 +45,11 @@
         <Control Id="ChangeFolder" Type="PushButton" X="20" Y="106" Width="56" Height="17" Text="!(loc.InstallDirDlgChange)">
           <Publish Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" />
           <Publish Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+          <Publish Property="INSTALLFOLDER" Value="[INSTALLFOLDER]Tachyon\"
+                   Condition="INSTALLFOLDER ~&gt;&gt; &quot;\&quot; AND NOT (INSTALLFOLDER ~&gt;&gt; &quot;\Tachyon\&quot;)" Order="3" />
+          <Publish Property="INSTALLFOLDER" Value="[INSTALLFOLDER]\Tachyon\"
+                   Condition="NOT (INSTALLFOLDER ~&gt;&gt; &quot;\&quot;) AND NOT (INSTALLFOLDER ~&gt;&gt; &quot;\Tachyon&quot;)" Order="4" />
+          <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="5" />
         </Control>
 
         <Control Id="DesktopShortcutCheck" Type="CheckBox" X="20" Y="142" Width="320" Height="18"
