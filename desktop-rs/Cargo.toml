@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 core-config = { path = "../../tachyon-core/crates/core-config", default-features = false, features = ["full"] }
-core-runtime = { path = "../../tachyon-core/crates/core-runtime", default-features = false, features = ["full"] }
+core-runtime = { path = "../../tachyon-core/crates/core-runtime", default-features = false, features = ["client"] }
 anyhow = "1"
 base64 = "0.22"
 flate2 = "1"
