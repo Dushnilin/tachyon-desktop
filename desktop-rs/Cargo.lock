@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "0.7.0-rc.6"
+version = "0.7.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "core-crypto"
-version = "0.7.0-rc.6"
+version = "0.7.0"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "core-runtime"
-version = "0.7.0-rc.6"
+version = "0.7.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "core-tls"
-version = "0.7.0-rc.6"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "brotli-decompressor",
@@ -6997,7 +6997,7 @@ dependencies = [
 
 [[package]]
 name = "tachyon-desktop"
-version = "0.4.12"
+version = "0.4.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
