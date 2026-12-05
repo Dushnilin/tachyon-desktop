@@ -1012,6 +1012,52 @@ pub const ROUTE_CATALOG: &[RouteCatalogItem] = &[
     },
 ];
 
+/// Маппинг сводных пакетов каталога маршрутов на их дочерние списки.
+pub const ROUTE_BUNDLES: &[(&str, &[&str])] = &[
+    (
+        "ai_all",
+        &[
+            "openai",
+            "claude",
+            "gemini",
+            "grok",
+            "perplexity",
+            "copilot",
+            "cursor",
+            "midjourney",
+            "huggingface",
+        ],
+    ),
+    ("ads_all", &["adguard", "win_telemetry"]),
+];
+
+/// Возвращает список дочерних идентификаторов для сводного пакета каталога маршрутов.
+pub fn bundle_children(bundle_id: &str) -> &'static [&'static str] {
+    ROUTE_BUNDLES
+        .iter()
+        .find(|(id, _)| *id == bundle_id)
+        .map(|(_, children)| *children)
+        .unwrap_or(&[])
+}
+
+/// Если для `id` сейчас активен (не `"off"` и не пуст) покрывающий его сводный пакет,
+/// возвращает `Some((bundle_id, bundle_mode))`.
+pub fn active_covering_bundle<'a>(
+    list_modes: &'a BTreeMap<String, String>,
+    id: &str,
+) -> Option<(&'static str, &'a str)> {
+    for &(bundle_id, _) in ROUTE_BUNDLES {
+        if bundle_children(bundle_id).contains(&id)
+            && let Some(mode) = list_modes.get(bundle_id).map(|m| m.trim())
+            && !mode.is_empty()
+            && !mode.eq_ignore_ascii_case("off")
+        {
+            return Some((bundle_id, mode));
+        }
+    }
+    None
+}
+
 /// Настройки автоматического пинга узлов.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AutoPingPrefs {
@@ -1327,6 +1373,12 @@ impl PersistedState {
             if act.is_empty() || act == "off" {
                 continue;
             }
+            // Пока активен сводный пакет (например `ai_all` или `ads_all`), он полностью
+            // управляет своими дочерними списками; их собственные режимы в `list_modes`
+            // сохраняются и снова вступают в силу сразу после отключения сводного пакета.
+            if active_covering_bundle(&self.list_modes, id).is_some() {
+                continue;
+            }
             // Явное действие пользователя (direct / block / desync / NODE_*) важнее мульти-URL;
             // действие `vpn` заменяется на выделенный пул сервиса.
             let svc_override = multi_services.iter().find(|svc| {
@@ -1356,6 +1408,9 @@ impl PersistedState {
             let Some(list_id) = multi_svc_list(svc.as_str()) else {
                 continue;
             };
+            if active_covering_bundle(&self.list_modes, list_id).is_some() {
+                continue;
+            }
             let explicit_off_or_other = self
                 .list_modes
                 .get(list_id)
@@ -1387,6 +1442,9 @@ impl PersistedState {
 
         if self.vpn_prefs.adblock {
             for id in ["ads_all", "adguard", "win_telemetry"] {
+                if active_covering_bundle(&self.list_modes, id).is_some() {
+                    continue;
+                }
                 let explicit_mode = self.list_modes.get(id).map(|m| m.trim());
                 if explicit_mode.is_none() && !seen_lists.contains(id) {
                     seen_lists.insert(id.to_string());
@@ -2744,6 +2802,96 @@ mod tests {
             rules
                 .iter()
                 .any(|r| r["value"] == "blocked.ad" && r["action"] == "block")
+        );
+    }
+
+    #[test]
+    fn bundle_children_and_active_covering_bundle_work() {
+        let ai_children = bundle_children("ai_all");
+        assert_eq!(
+            ai_children,
+            &[
+                "openai",
+                "claude",
+                "gemini",
+                "grok",
+                "perplexity",
+                "copilot",
+                "cursor",
+                "midjourney",
+                "huggingface",
+            ]
+        );
+        assert_eq!(bundle_children("ads_all"), &["adguard", "win_telemetry"]);
+        assert!(bundle_children("openai").is_empty());
+        assert!(bundle_children("youtube").is_empty());
+
+        let mut modes = BTreeMap::new();
+        modes.insert("openai".to_string(), "vpn".to_string());
+        modes.insert("ai_all".to_string(), "off".to_string());
+        modes.insert("adguard".to_string(), "block".to_string());
+        modes.insert("ads_all".to_string(), "off".to_string());
+
+        assert_eq!(active_covering_bundle(&modes, "openai"), None);
+        assert_eq!(active_covering_bundle(&modes, "adguard"), None);
+
+        modes.insert("ai_all".to_string(), "vpn".to_string());
+        assert_eq!(
+            active_covering_bundle(&modes, "openai"),
+            Some(("ai_all", "vpn"))
+        );
+        assert_eq!(
+            active_covering_bundle(&modes, "huggingface"),
+            Some(("ai_all", "vpn"))
+        );
+        assert_eq!(active_covering_bundle(&modes, "ai_all"), None);
+        assert_eq!(active_covering_bundle(&modes, "youtube"), None);
+
+        modes.insert("ads_all".to_string(), "block".to_string());
+        assert_eq!(
+            active_covering_bundle(&modes, "adguard"),
+            Some(("ads_all", "block"))
+        );
+        assert_eq!(
+            active_covering_bundle(&modes, "win_telemetry"),
+            Some(("ads_all", "block"))
+        );
+        assert_eq!(active_covering_bundle(&modes, "ads_all"), None);
+
+        modes.insert("ads_all".to_string(), "off".to_string());
+        assert_eq!(active_covering_bundle(&modes, "adguard"), None);
+    }
+
+    #[test]
+    fn disabling_ai_all_bundle_preserves_and_restores_individual_openai_rule() {
+        let mut st = PersistedState::default();
+        st.list_modes
+            .insert("openai".to_string(), "vpn".to_string());
+        st.list_modes
+            .insert("ai_all".to_string(), "vpn".to_string());
+
+        let payload_with_bundle: serde_json::Value =
+            serde_json::from_str(&st.build_connect_payload(None)).unwrap();
+        let lists_with_bundle = payload_with_bundle["communityLists"].as_array().unwrap();
+        assert!(
+            lists_with_bundle
+                .iter()
+                .any(|x| x["name"] == "ai_all" && x["action"] == "vpn")
+        );
+        assert!(!lists_with_bundle.iter().any(|x| x["name"] == "openai"));
+        assert_eq!(st.list_modes.get("openai").map(String::as_str), Some("vpn"));
+
+        // Отключаем сводный пакет: индивидуальный `openai=vpn` должен сразу вернуться в payload.
+        st.list_modes
+            .insert("ai_all".to_string(), "off".to_string());
+        let payload_after_off: serde_json::Value =
+            serde_json::from_str(&st.build_connect_payload(None)).unwrap();
+        let lists_after_off = payload_after_off["communityLists"].as_array().unwrap();
+        assert!(!lists_after_off.iter().any(|x| x["name"] == "ai_all"));
+        assert!(
+            lists_after_off
+                .iter()
+                .any(|x| x["name"] == "openai" && x["action"] == "vpn")
         );
     }
 }

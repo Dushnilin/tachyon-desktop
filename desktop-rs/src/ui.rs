@@ -24,8 +24,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use crate::icons::flag_image;
 use crate::state::{
     AutoPingPrefs, CustomRule, DesyncPrefs, PersistedState, ROUTE_CATALOG, ServerNode,
-    SubscriptionItem, SubscriptionMeta, VpnPrefs, country_title_for_lang, detect_country_code,
-    detect_protocol_badge, extract_host_port_from_uri,
+    SubscriptionItem, SubscriptionMeta, VpnPrefs, active_covering_bundle, country_title_for_lang,
+    detect_country_code, detect_protocol_badge, extract_host_port_from_uri,
 };
 use crate::theme::Theme;
 use crate::vpn::{
@@ -8244,6 +8244,21 @@ impl TachyonApp {
                                     .get(entry.id)
                                     .map(String::as_str)
                                     .unwrap_or("off");
+                                let covering_bundle =
+                                    active_covering_bundle(&self.state.list_modes, entry.id);
+                                let managed_by_bundle = covering_bundle.is_some();
+                                let managed_notice = covering_bundle.map(|(bundle_id, _)| {
+                                    let bundle_name = ROUTE_CATALOG
+                                        .iter()
+                                        .find(|item| item.id == bundle_id)
+                                        .map(|item| route_catalog_text(item, is_en).0)
+                                        .unwrap_or(bundle_id);
+                                    if is_en {
+                                        format!("Managed by {bundle_name}")
+                                    } else {
+                                        format!("Управляется через {bundle_name}")
+                                    }
+                                });
                                 let eid = entry.id;
                                 let (ename, egroup, edesc) = route_catalog_text(entry, is_en);
 
@@ -8264,6 +8279,7 @@ impl TachyonApp {
                                             _ => t.border,
                                         }
                                     })
+                                    .when(managed_by_bundle, |el| el.opacity(0.5))
                                     .flex()
                                     .flex_col()
                                     .gap(px(8.0))
@@ -8299,6 +8315,22 @@ impl TachyonApp {
                                             .text_color(t.text_dim)
                                             .child(edesc),
                                     )
+                                    .when_some(managed_notice, |el, notice| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(6.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(t.bg_elev)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_dim)
+                                                .child(notice),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .w_full()
@@ -8328,7 +8360,6 @@ impl TachyonApp {
                                                         .px(px(4.0))
                                                         .h(px(22.0))
                                                         .rounded(px(4.0))
-                                                        .cursor_pointer()
                                                         .bg(if active {
                                                             match mcode {
                                                                 "vpn" => t.accent_bg,
@@ -8360,16 +8391,22 @@ impl TachyonApp {
                                                         } else {
                                                             t.text_dim
                                                         })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.state.list_modes.insert(
-                                                                    eid.to_string(),
-                                                                    mcode.to_string(),
-                                                                );
-                                                                this.reconnect_if_active();
-                                                                cx.notify();
-                                                            },
-                                                        ))
+                                                        .when(!managed_by_bundle, |el| {
+                                                            el.cursor_pointer().on_click(
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.state
+                                                                            .list_modes
+                                                                            .insert(
+                                                                                eid.to_string(),
+                                                                                mcode.to_string(),
+                                                                            );
+                                                                        this.reconnect_if_active();
+                                                                        cx.notify();
+                                                                    },
+                                                                ),
+                                                            )
+                                                        })
                                                         .child(mlabel)
                                                 }),
                                             )
@@ -8388,7 +8425,6 @@ impl TachyonApp {
                                                     .px(px(4.0))
                                                     .h(px(22.0))
                                                     .rounded(px(4.0))
-                                                    .cursor_pointer()
                                                     .bg(if node_active {
                                                         t.accent_bg
                                                     } else {
@@ -8408,13 +8444,19 @@ impl TachyonApp {
                                                     } else {
                                                         t.text_dim
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.node_picker_target = Some(
-                                                            NodePickerTarget::CatalogList(eid.to_string()),
-                                                        );
-                                                        this.modal = ModalKind::NodePicker;
-                                                        cx.notify();
-                                                    }))
+                                                    .when(!managed_by_bundle, |el| {
+                                                        el.cursor_pointer().on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.node_picker_target = Some(
+                                                                    NodePickerTarget::CatalogList(
+                                                                        eid.to_string(),
+                                                                    ),
+                                                                );
+                                                                this.modal = ModalKind::NodePicker;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    })
                                                     .child(btn_txt)
                                             }),
                                     )

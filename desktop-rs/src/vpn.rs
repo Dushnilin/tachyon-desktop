@@ -1771,12 +1771,14 @@ impl VpnManager {
         let _ = fs::write(path, EMPTY_TRS_STUB);
     }
 
-    async fn download_single_ruleset_with_proxy(
-        &self,
+    async fn download_ruleset_to_dir(
+        data_dir: &Path,
         canonical_name: &str,
         proxy_port: Option<u16>,
     ) -> bool {
-        let path = self.ruleset_file_path(canonical_name);
+        let dir = data_dir.join("rulesets");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join(format!("community-{canonical_name}.trs"));
         let urls = [
             format!("{TACHYON_LISTS_TRS_BASE}/{canonical_name}.trs"),
             format!("{TACHYON_LISTS_TRS_MIRROR}/{canonical_name}.trs"),
@@ -1808,8 +1810,18 @@ impl VpnManager {
                 }
             }
         }
-        self.ensure_trs_stub(canonical_name);
+        if !Self::is_valid_trs_file(&path, false) {
+            let _ = fs::write(path, EMPTY_TRS_STUB);
+        }
         false
+    }
+
+    async fn download_single_ruleset_with_proxy(
+        &self,
+        canonical_name: &str,
+        proxy_port: Option<u16>,
+    ) -> bool {
+        Self::download_ruleset_to_dir(&self.data_dir, canonical_name, proxy_port).await
     }
 
     async fn download_single_ruleset(&self, canonical_name: &str) -> bool {
@@ -1822,7 +1834,7 @@ impl VpnManager {
             .await
     }
 
-    pub async fn ensure_community_rulesets(&self, opts: &ConnectOptions, force_refresh: bool) {
+    fn needed_community_rulesets(opts: &ConnectOptions) -> Vec<String> {
         let mut needed = HashSet::new();
         for item in &opts.community_lists {
             if opts.route == RouteMode::Selective
@@ -1835,6 +1847,23 @@ impl VpnManager {
                 needed.insert(can);
             }
         }
+        let mut list: Vec<String> = needed.into_iter().collect();
+        list.sort();
+        list
+    }
+
+    fn missing_or_stub_rulesets(&self, opts: &ConnectOptions) -> Vec<String> {
+        Self::needed_community_rulesets(opts)
+            .into_iter()
+            .filter(|can| {
+                let path = self.ruleset_file_path(can);
+                !Self::is_valid_trs_file(&path, true)
+            })
+            .collect()
+    }
+
+    pub async fn ensure_community_rulesets(&self, opts: &ConnectOptions, force_refresh: bool) {
+        let needed = Self::needed_community_rulesets(opts);
         if needed.is_empty() {
             return;
         }
@@ -1871,44 +1900,99 @@ impl VpnManager {
             let this_data = self.data_dir.clone();
             set.spawn(async move {
                 let _permit = permit_fut.acquire().await.ok();
-                let dir = this_data.join("rulesets");
-                let _ = fs::create_dir_all(&dir);
-                let path = dir.join(format!("community-{can}.trs"));
-                let urls = [
-                    format!("{TACHYON_LISTS_TRS_BASE}/{can}.trs"),
-                    format!("{TACHYON_LISTS_TRS_MIRROR}/{can}.trs"),
-                ];
-                for url in &urls {
-                    let res = match fetch_url(url, "GET", &[], None, proxy, Duration::from_secs(8))
-                        .await
-                    {
-                        Ok(r) => Ok(r),
-                        Err(_) if proxy.is_some() => {
-                            fetch_url(url, "GET", &[], None, None, Duration::from_secs(8)).await
-                        }
-                        Err(e) => Err(e),
-                    };
-                    if let Ok(resp) = res
-                        && resp.status == 200
-                        && resp.body.len() > 96
-                        && &resp.body[0..4] == b"TSRS"
-                    {
-                        let tmp = path.with_extension("trs.tmp");
-                        if fs::write(&tmp, &resp.body).is_ok() {
-                            if fs::rename(&tmp, &path).is_err() {
-                                let _ = fs::copy(&tmp, &path);
-                                let _ = fs::remove_file(&tmp);
-                            }
-                            return;
-                        }
-                    }
-                }
-                if !VpnManager::is_valid_trs_file(&path, false) {
-                    let _ = fs::write(path, EMPTY_TRS_STUB);
-                }
+                let _ = VpnManager::download_ruleset_to_dir(&this_data, &can, proxy).await;
             });
         }
         while set.join_next().await.is_some() {}
+    }
+
+    fn spawn_stub_ruleset_backfill(&self, opts: &ConnectOptions, expected_gen: u64) {
+        if opts.block_only {
+            return;
+        }
+        let missing = self.missing_or_stub_rulesets(opts);
+        if missing.is_empty() {
+            return;
+        }
+
+        let data_dir = self.data_dir.clone();
+        let secret = self.secret.clone();
+        let engine = self.engine.clone();
+        let lifecycle_lock = self.lifecycle_lock.clone();
+        let connect_gen = self.connect_gen.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            if connect_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut set = tokio::task::JoinSet::new();
+            for can in missing {
+                let permit_fut = sem.clone();
+                let dir = data_dir.clone();
+                set.spawn(async move {
+                    let _permit = permit_fut.acquire().await.ok();
+                    VpnManager::download_ruleset_to_dir(&dir, &can, Some(PROXY_PORT)).await
+                });
+            }
+
+            let mut downloaded = 0usize;
+            while let Some(res) = set.join_next().await {
+                if matches!(res, Ok(true)) {
+                    downloaded += 1;
+                }
+            }
+            if downloaded == 0 || connect_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+
+            let _life = lifecycle_lock.lock().await;
+            if connect_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            let cfg_path = data_dir.join("config.json");
+            let mut guard = engine.lock().await;
+            let Some(eng) = guard.as_mut() else {
+                return;
+            };
+            if eng.block_only {
+                return;
+            }
+
+            let cfg_val = eng.running_config.clone();
+            let mut reloaded = false;
+            if let Some(bx) = eng.in_proc.as_mut() {
+                if bx.reload_in_place(&cfg_val).await.is_ok() {
+                    reloaded = true;
+                }
+            } else if eng.linux_helper {
+                #[cfg(target_os = "linux")]
+                {
+                    let cfg_c = cfg_path.clone();
+                    reloaded =
+                        tokio::task::spawn_blocking(move || linux_helper::reload_tunnel(&cfg_c))
+                            .await
+                            .unwrap_or(false);
+                }
+            } else if eng.worker.is_some() || eng.worker_pid.is_some() || eng.macos_helper {
+                let body = json!({ "path": cfg_path.to_string_lossy() }).to_string();
+                if let Ok((status, _)) =
+                    clash_api_request(API_PORT, &secret, "PUT", "/configs?force=true", Some(&body))
+                        .await
+                {
+                    reloaded = (200..300).contains(&status);
+                }
+            }
+
+            if reloaded {
+                let _ = clash_api_request(API_PORT, &secret, "DELETE", "/connections", None).await;
+                let _ =
+                    clash_api_request(API_PORT, &secret, "POST", "/tachyon/dns/flush", None).await;
+                flush_os_dns();
+            }
+        });
     }
 
     pub async fn refresh_rulesets(&self, names_csv: Option<String>) {
@@ -1947,6 +2031,9 @@ impl VpnManager {
                 "ru_blocked",
                 "telegram",
                 "ai_all",
+                "openai",
+                "claude",
+                "gemini",
                 "ads_hagezi_pro",
             ] {
                 target.insert(def.to_string());
@@ -4030,6 +4117,9 @@ impl VpnManager {
                         self.start_stats_loop(has_node);
                     }
                     self.emit_vpn(json!({ "state": "switched" }));
+                    drop(guard);
+                    drop(_life);
+                    self.spawn_stub_ruleset_backfill(&opts, my_gen);
                     return;
                 }
             }
@@ -4259,6 +4349,7 @@ impl VpnManager {
                 "proxyAddr": format!("127.0.0.1:{PROXY_PORT}"),
                 "device": default_tun_device()
             }));
+            self.spawn_stub_ruleset_backfill(&opts, my_gen);
         }
     }
 
@@ -7864,6 +7955,18 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
 }
 
 #[cfg(any(target_os = "linux", test))]
+const LINUX_INSTALLED_BIN: &str = "/usr/bin/tachyon-desktop";
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_helper_exe(current_exe: &Path, installed_bin_exists: bool) -> PathBuf {
+    if installed_bin_exists && current_exe.starts_with("/usr/bin") {
+        PathBuf::from(LINUX_INSTALLED_BIN)
+    } else {
+        current_exe.to_path_buf()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, PartialEq, Eq)]
 struct LinuxHelperArgs {
     socket_path: PathBuf,
@@ -7985,7 +8088,11 @@ mod linux_helper {
         }
         let _ = fs::remove_file(&sock);
 
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = super::resolve_linux_helper_exe(
+            &current_exe,
+            Path::new(super::LINUX_INSTALLED_BIN).is_file(),
+        );
         let owner_uid = unsafe { libc::geteuid() }.to_string();
         let parent_pid = std::process::id().to_string();
         let mut child = Command::new("pkexec")
@@ -13066,6 +13173,158 @@ Endpoint = 198.51.100.1:51820\n";
             Some(
                 "WARN inbound tun-in failed to open tun: SetupCopyOEMInfW failed; continuing in passive mode"
             )
+        );
+    }
+
+    #[test]
+    fn disabling_ai_all_bundle_keeps_openai_ruleset_in_selective_and_all_modes() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        for route_mode in ["selective", "all"] {
+            let mut st = crate::state::PersistedState::default();
+            st.servers.push(crate::state::ServerNode {
+                id: "srv-ai".to_string(),
+                name: "NL-AI".to_string(),
+                vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.30:443?security=tls&sni=ai.example.com#NL".to_string(),
+                country: "nl".to_string(),
+                sub_id: None,
+                is_balancer: false,
+                balancer_mode: None,
+                member_count: None,
+                ping_ms: None,
+                ping_at: None,
+                alive: None,
+            });
+            st.active_id = "srv-ai".to_string();
+            st.vpn_prefs.route = route_mode.to_string();
+            st.list_modes
+                .insert("openai".to_string(), "vpn".to_string());
+            st.list_modes
+                .insert("ai_all".to_string(), "vpn".to_string());
+            // Отключаем сводный пакет `ai_all`, оставляя `openai = "vpn"`.
+            st.list_modes
+                .insert("ai_all".to_string(), "off".to_string());
+
+            let opts = ConnectOptions::parse(&st.build_connect_payload(None))
+                .expect("parse connect options");
+            assert!(
+                opts.community_lists
+                    .iter()
+                    .any(|c| c.name == "openai" && c.action == "vpn"),
+                "route={route_mode}: openai must be present in community_lists"
+            );
+            assert!(
+                !opts.community_lists.iter().any(|c| c.name == "ai_all"),
+                "route={route_mode}: ai_all must be omitted when off"
+            );
+
+            let (cfg, has_node) = mgr.build_config(&opts).expect("build_config");
+            assert!(has_node);
+            core_config::check_str(&cfg.to_string()).expect("core_config::check_str");
+
+            let rule_sets = cfg["route"]["rule_set"].as_array().unwrap();
+            assert!(
+                rule_sets.iter().any(|rs| rs["tag"] == "rs-openai"),
+                "route={route_mode}: rs-openai must be registered in route.rule_set"
+            );
+            assert!(
+                !rule_sets.iter().any(|rs| rs["tag"] == "rs-ai_all"),
+                "route={route_mode}: rs-ai_all must not be registered when off"
+            );
+
+            let rules = cfg["route"]["rules"].as_array().unwrap();
+            assert!(
+                rules.iter().any(|r| {
+                    r["outbound"] == "GLOBAL"
+                        && r["rule_set"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|v| v == "rs-openai"))
+                }),
+                "route={route_mode}: rs-openai must route through GLOBAL/PROXY"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_stub_rulesets_detects_empty_trs_stub_and_missing_files() {
+        let mut mgr = VpnManager::new(Arc::new(|_| {}));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tachyon-trs-stub-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        mgr.data_dir = tmp_dir.clone();
+
+        // 1) `openai` — пустой 96-байтовый stub
+        mgr.ensure_trs_stub("openai");
+        let stub_path = mgr.ruleset_file_path("openai");
+        assert!(VpnManager::is_valid_trs_file(&stub_path, false));
+        assert!(!VpnManager::is_valid_trs_file(&stub_path, true));
+
+        // 2) `claude` — валидный непустой `.trs` (> 96 байт, с заголовком TSRS)
+        let mut populated = EMPTY_TRS_STUB.to_vec();
+        populated.extend_from_slice(&[1u8; 32]);
+        fs::write(mgr.ruleset_file_path("claude"), &populated).unwrap();
+        assert!(VpnManager::is_valid_trs_file(
+            &mgr.ruleset_file_path("claude"),
+            true
+        ));
+
+        // 3) `gemini` — файла вообще нет
+        let mut st = crate::state::PersistedState::default();
+        st.servers.push(crate::state::ServerNode {
+            id: "srv-stub".to_string(),
+            name: "NL-Stub".to_string(),
+            vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.31:443?security=tls&sni=stub.example.com#NL".to_string(),
+            country: "nl".to_string(),
+            sub_id: None,
+            is_balancer: false,
+            balancer_mode: None,
+            member_count: None,
+            ping_ms: None,
+            ping_at: None,
+            alive: None,
+        });
+        st.active_id = "srv-stub".to_string();
+        st.vpn_prefs.route = "selective".to_string();
+        st.list_modes.clear();
+        st.list_modes
+            .insert("openai".to_string(), "vpn".to_string());
+        st.list_modes
+            .insert("claude".to_string(), "vpn".to_string());
+        st.list_modes
+            .insert("gemini".to_string(), "vpn".to_string());
+        st.list_modes
+            .insert("ru_domains".to_string(), "direct".to_string());
+        let opts = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
+        assert_eq!(opts.route, RouteMode::Selective);
+
+        let missing = mgr.missing_or_stub_rulesets(&opts);
+        assert_eq!(missing, vec!["gemini".to_string(), "openai".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resolve_linux_helper_exe_prefers_usr_bin_tachyon_desktop_with_fallback() {
+        assert_eq!(
+            resolve_linux_helper_exe(Path::new("/usr/bin/tachyon-desktop"), true),
+            PathBuf::from("/usr/bin/tachyon-desktop")
+        );
+        assert_eq!(
+            resolve_linux_helper_exe(Path::new("/usr/bin/tachyon"), true),
+            PathBuf::from("/usr/bin/tachyon-desktop")
+        );
+        assert_eq!(
+            resolve_linux_helper_exe(Path::new("/opt/tachyon/tachyon"), true),
+            PathBuf::from("/opt/tachyon/tachyon")
+        );
+        assert_eq!(
+            resolve_linux_helper_exe(Path::new("/usr/bin/tachyon"), false),
+            PathBuf::from("/usr/bin/tachyon")
         );
     }
 }

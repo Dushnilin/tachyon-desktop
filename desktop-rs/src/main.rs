@@ -688,15 +688,18 @@ pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
                 .join(".config")
                 .join("autostart");
             let _ = fs::create_dir_all(&autostart_dir);
-            let desktop_file = autostart_dir.join("tachyon.desktop");
+            let desktop_file = autostart_dir.join("tachyon-desktop.desktop");
+            let legacy_desktop_file = autostart_dir.join("tachyon.desktop");
             if enable {
                 let exec_field = escape_desktop_exec(&exe.to_string_lossy());
                 let content = format!(
-                    "[Desktop Entry]\nType=Application\nName=Tachyon\nExec={exec_field}\nIcon=tachyon\nTerminal=false\nCategories=Network;VPN;\n"
+                    "[Desktop Entry]\nType=Application\nName=Tachyon\nExec={exec_field}\nIcon=tachyon-desktop\nTerminal=false\nCategories=Network;VPN;\n"
                 );
                 let _ = fs::write(desktop_file, content);
+                let _ = fs::remove_file(legacy_desktop_file);
             } else {
                 let _ = fs::remove_file(desktop_file);
+                let _ = fs::remove_file(legacy_desktop_file);
             }
         }
     }
@@ -781,11 +784,10 @@ pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::env::var("HOME").ok().is_some_and(|home| {
-            std::path::PathBuf::from(home)
+            let dir = std::path::PathBuf::from(home)
                 .join(".config")
-                .join("autostart")
-                .join("tachyon.desktop")
-                .exists()
+                .join("autostart");
+            dir.join("tachyon-desktop.desktop").exists() || dir.join("tachyon.desktop").exists()
         })
     }
     #[cfg(target_os = "macos")]

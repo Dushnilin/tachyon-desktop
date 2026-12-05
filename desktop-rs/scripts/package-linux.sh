@@ -35,24 +35,24 @@ mkdir -p "${STAGE_DEB}/usr/share/polkit-1/actions"
 
 cp "${BIN_PATH}" "${DIST_DIR}/tachyon-desktop-linux-${DEB_ARCH}"
 chmod 0755 "${DIST_DIR}/tachyon-desktop-linux-${DEB_ARCH}"
-cp "${BIN_PATH}" "${STAGE_DEB}/usr/bin/tachyon"
-chmod 0755 "${STAGE_DEB}/usr/bin/tachyon"
+cp "${BIN_PATH}" "${STAGE_DEB}/usr/bin/tachyon-desktop"
+chmod 0755 "${STAGE_DEB}/usr/bin/tachyon-desktop"
 
-cat > "${STAGE_DEB}/usr/share/applications/tachyon.desktop" << 'EOF'
+cat > "${STAGE_DEB}/usr/share/applications/tachyon-desktop.desktop" << 'EOF'
 [Desktop Entry]
 Type=Application
 Name=Tachyon
 GenericName=Routing & Tunneling Client
 Comment=Нативный клиент маршрутизации и туннелирования Tachyon (Desync)
-Exec=/usr/bin/tachyon %u
-Icon=tachyon
+Exec=/usr/bin/tachyon-desktop %u
+Icon=tachyon-desktop
 Terminal=false
 Categories=Network;Security;VPN;
 MimeType=x-scheme-handler/tachyon;
 StartupWMClass=io.tachyon.desktop
 EOF
 
-cat > "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/tachyon.svg" << 'EOF'
+cat > "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/tachyon-desktop.svg" << 'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <rect width="256" height="256" rx="56" fill="#0B0B0D"/>
   <rect x="4" y="4" width="248" height="248" rx="52" fill="none" stroke="#26262B" stroke-width="4"/>
@@ -78,7 +78,7 @@ cat > "${STAGE_DEB}/usr/share/polkit-1/actions/io.tachyon.desktop.policy" << 'EO
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/tachyon</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/tachyon-desktop</annotate>
   </action>
 </policyconfig>
 EOF
@@ -87,14 +87,14 @@ INSTALLED_SIZE="$(du -sk "${STAGE_DEB}/usr" | awk '{print $1}')"
 BASE_DEPS="libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0, libvulkan1 | mesa-vulkan-drivers, libcap2-bin, policykit-1"
 DEB_DEPS="${BASE_DEPS}"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
-  SHLIB_OUT="$(dpkg-shlibdeps -O "${STAGE_DEB}/usr/bin/tachyon" 2>/dev/null | sed -n 's/^shlibs:Depends=//p' || true)"
+  SHLIB_OUT="$(dpkg-shlibdeps -O "${STAGE_DEB}/usr/bin/tachyon-desktop" 2>/dev/null | sed -n 's/^shlibs:Depends=//p' || true)"
   if [[ -n "${SHLIB_OUT}" ]]; then
     DEB_DEPS="${SHLIB_OUT}, libcap2-bin, policykit-1"
   fi
 fi
 
 cat > "${STAGE_DEB}/DEBIAN/control" << EOF
-Package: tachyon
+Package: tachyon-desktop
 Version: ${VERSION}
 Section: net
 Priority: optional
@@ -117,8 +117,8 @@ for cand in "$(command -v setcap 2>/dev/null || true)" /usr/sbin/setcap /sbin/se
         break
     fi
 done
-if [ -n "$SETCAP_BIN" ] && [ -f /usr/bin/tachyon ]; then
-    "$SETCAP_BIN" cap_net_admin,cap_net_raw+eip /usr/bin/tachyon || true
+if [ -n "$SETCAP_BIN" ] && [ -f /usr/bin/tachyon-desktop ]; then
+    "$SETCAP_BIN" cap_net_admin,cap_net_raw+eip /usr/bin/tachyon-desktop || true
 fi
 exit 0
 EOF
@@ -127,12 +127,12 @@ chmod 0755 "${STAGE_DEB}/DEBIAN/postinst"
 cat > "${STAGE_DEB}/DEBIAN/prerm" << 'EOF'
 #!/bin/sh
 set -e
-pkill -x tachyon >/dev/null 2>&1 || true
+pkill -x tachyon-desktop >/dev/null 2>&1 || true
 exit 0
 EOF
 chmod 0755 "${STAGE_DEB}/DEBIAN/prerm"
 
-DEB_OUT="${DIST_DIR}/tachyon_${VERSION}_${DEB_ARCH}.deb"
+DEB_OUT="${DIST_DIR}/tachyon-desktop_${VERSION}_${DEB_ARCH}.deb"
 dpkg-deb --build --root-owner-group "${STAGE_DEB}" "${DEB_OUT}"
 echo "==> Created Debian package: ${DEB_OUT}"
 
@@ -140,18 +140,18 @@ echo "==> Created Debian package: ${DEB_OUT}"
 STAGE_TAR="${DIST_DIR}/tachyon-linux-${DEB_ARCH}"
 rm -rf "${STAGE_TAR}"
 mkdir -p "${STAGE_TAR}"
-cp "${BIN_PATH}" "${STAGE_TAR}/tachyon"
-cp "${STAGE_DEB}/usr/share/applications/tachyon.desktop" "${STAGE_TAR}/"
-cp "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/tachyon.svg" "${STAGE_TAR}/"
+cp "${BIN_PATH}" "${STAGE_TAR}/tachyon-desktop"
+cp "${STAGE_DEB}/usr/share/applications/tachyon-desktop.desktop" "${STAGE_TAR}/"
+cp "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/tachyon-desktop.svg" "${STAGE_TAR}/"
 cp "${STAGE_DEB}/usr/share/polkit-1/actions/io.tachyon.desktop.policy" "${STAGE_TAR}/"
 
 cat > "${STAGE_TAR}/install.sh" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-sudo install -Dm755 "${DIR}/tachyon" /usr/bin/tachyon
-sudo install -Dm644 "${DIR}/tachyon.desktop" /usr/share/applications/tachyon.desktop
-sudo install -Dm644 "${DIR}/tachyon.svg" /usr/share/icons/hicolor/scalable/apps/tachyon.svg
+sudo install -Dm755 "${DIR}/tachyon-desktop" /usr/bin/tachyon-desktop
+sudo install -Dm644 "${DIR}/tachyon-desktop.desktop" /usr/share/applications/tachyon-desktop.desktop
+sudo install -Dm644 "${DIR}/tachyon-desktop.svg" /usr/share/icons/hicolor/scalable/apps/tachyon-desktop.svg
 if [[ -d /usr/share/polkit-1/actions ]]; then
   sudo install -Dm644 "${DIR}/io.tachyon.desktop.policy" /usr/share/polkit-1/actions/io.tachyon.desktop.policy || true
 fi
@@ -163,9 +163,9 @@ for cand in "$(command -v setcap 2>/dev/null || true)" /usr/sbin/setcap /sbin/se
   fi
 done
 if [[ -n "${SETCAP_BIN}" ]]; then
-  sudo "${SETCAP_BIN}" cap_net_admin,cap_net_raw+eip /usr/bin/tachyon || true
+  sudo "${SETCAP_BIN}" cap_net_admin,cap_net_raw+eip /usr/bin/tachyon-desktop || true
 fi
-echo "Tachyon установлен в /usr/bin/tachyon (с правами CAP_NET_ADMIN для TUN и Desync)!"
+echo "Tachyon установлен в /usr/bin/tachyon-desktop (с правами CAP_NET_ADMIN для TUN и Desync)!"
 EOF
 chmod 0755 "${STAGE_TAR}/install.sh"
 
