@@ -61,12 +61,20 @@ pub type SubscriptionEntry = SubscriptionItem;
 pub struct CustomRule {
     pub id: String,
     #[serde(default = "default_rule_type")]
-    pub rule_type: String, // "domain" | "domain_regex" | "ip" | "cidr" | "port" | "process"
+    pub rule_type: String, // "domain" | "domain_regex" | "ip" | "cidr" | "port" | "process" | "process_path_regex"
     pub value: String,
     #[serde(default = "default_rule_action")]
     pub action: String, // "vpn" | "desync" | "direct" | "block" | "NODE_<id>"
     #[serde(default)]
     pub time_window: String,
+    #[serde(default)]
+    pub clash_mode: String,
+    #[serde(default)]
+    pub override_address: String,
+    #[serde(default)]
+    pub override_port: Option<u16>,
+    #[serde(default)]
+    pub udp_timeout: String,
 }
 
 impl Default for CustomRule {
@@ -77,6 +85,10 @@ impl Default for CustomRule {
             value: String::new(),
             action: default_rule_action(),
             time_window: String::new(),
+            clash_mode: String::new(),
+            override_address: String::new(),
+            override_port: None,
+            udp_timeout: String::new(),
         }
     }
 }
@@ -234,6 +246,22 @@ pub struct VpnPrefs {
     pub app_strategies: BTreeMap<String, String>,
     #[serde(default)]
     pub global_hotkey_enabled: bool,
+    #[serde(default = "default_clash_mode")]
+    pub clash_mode: String,
+    #[serde(default)]
+    pub custom_clash_modes: Vec<String>,
+    #[serde(default)]
+    pub dns_optimistic: bool,
+    #[serde(default)]
+    pub dns_serve_stale: bool,
+    #[serde(default = "default_true")]
+    pub cache_store_rdrc: bool,
+    #[serde(default)]
+    pub dns_match_response_fallback: bool,
+    #[serde(default)]
+    pub dns_response_spoof_ips: Vec<String>,
+    #[serde(default)]
+    pub dns_corp_domains: Vec<String>,
 }
 
 fn default_update_channel() -> String {
@@ -317,6 +345,9 @@ fn default_dns_transport() -> String {
 fn default_ntp_server() -> String {
     "time.cloudflare.com".to_string()
 }
+fn default_clash_mode() -> String {
+    "rule".to_string()
+}
 
 impl Default for VpnPrefs {
     fn default() -> Self {
@@ -387,6 +418,14 @@ impl Default for VpnPrefs {
             custom_desync_profiles: Vec::new(),
             app_strategies: BTreeMap::new(),
             global_hotkey_enabled: false,
+            clash_mode: default_clash_mode(),
+            custom_clash_modes: Vec::new(),
+            dns_optimistic: false,
+            dns_serve_stale: false,
+            cache_store_rdrc: true,
+            dns_match_response_fallback: false,
+            dns_response_spoof_ips: Vec::new(),
+            dns_corp_domains: Vec::new(),
         }
     }
 }
@@ -1535,6 +1574,10 @@ impl PersistedState {
                     "value": r.value.trim(),
                     "action": r.action,
                     "timeWindow": r.time_window.trim(),
+                    "clashMode": r.clash_mode.trim(),
+                    "overrideAddress": r.override_address.trim(),
+                    "overridePort": r.override_port,
+                    "udpTimeout": r.udp_timeout.trim(),
                 })
             })
             .collect();
@@ -1730,6 +1773,38 @@ impl PersistedState {
             obj.insert(
                 "appStrategies".to_string(),
                 serde_json::json!(self.vpn_prefs.app_strategies),
+            );
+            obj.insert(
+                "clashMode".to_string(),
+                serde_json::json!(self.vpn_prefs.clash_mode),
+            );
+            obj.insert(
+                "customClashModes".to_string(),
+                serde_json::json!(self.vpn_prefs.custom_clash_modes),
+            );
+            obj.insert(
+                "dnsOptimistic".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_optimistic),
+            );
+            obj.insert(
+                "dnsServeStale".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_serve_stale),
+            );
+            obj.insert(
+                "cacheStoreRdrc".to_string(),
+                serde_json::json!(self.vpn_prefs.cache_store_rdrc),
+            );
+            obj.insert(
+                "dnsMatchResponseFallback".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_match_response_fallback),
+            );
+            obj.insert(
+                "dnsResponseSpoofIps".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_response_spoof_ips),
+            );
+            obj.insert(
+                "dnsCorpDomains".to_string(),
+                serde_json::json!(self.vpn_prefs.dns_corp_domains),
             );
         }
 
@@ -2551,7 +2626,7 @@ fn scan_leveldb_bytes(
                     rule_type,
                     value,
                     action,
-                    time_window: String::new(),
+                    ..Default::default()
                 });
             }
             if !parsed.is_empty() {

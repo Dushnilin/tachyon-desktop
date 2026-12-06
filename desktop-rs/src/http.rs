@@ -885,6 +885,281 @@ where
     })
 }
 
+#[inline]
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn ws_accept_for_key(key_b64: &str) -> String {
+    use base64::Engine;
+    let combined = format!("{key_b64}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = sha1_digest(combined.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+pub struct ClashWsStream {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl ClashWsStream {
+    pub async fn connect(port: u16, secret: &str, path_and_query: &str) -> Result<Self, String> {
+        use base64::Engine;
+        let addr = format!("127.0.0.1:{port}");
+        let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&addr))
+            .await
+            .map_err(|_| format!("ws connect timeout to {addr}"))?
+            .map_err(|e| format!("ws connect {addr}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| format!("ws rng: {e}"))?;
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(nonce);
+        let expected_accept = ws_accept_for_key(&key_b64);
+
+        let path = if path_and_query.starts_with('/') {
+            path_and_query.to_string()
+        } else {
+            format!("/{path_and_query}")
+        };
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key_b64}\r\n\
+             Sec-WebSocket-Version: 13\r\n"
+        );
+        if !secret.is_empty() {
+            req.push_str(&format!("Authorization: Bearer {secret}\r\n"));
+        }
+        req.push_str("\r\n");
+
+        tokio::time::timeout(Duration::from_secs(4), stream.write_all(req.as_bytes()))
+            .await
+            .map_err(|_| "ws handshake write timeout".to_string())?
+            .map_err(|e| format!("ws handshake write: {e}"))?;
+
+        let mut raw = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if raw.len() >= 16 * 1024 {
+                return Err("ws handshake response headers too large".to_string());
+            }
+            let n = tokio::time::timeout(Duration::from_secs(4), stream.read(&mut tmp))
+                .await
+                .map_err(|_| "ws handshake read timeout".to_string())?
+                .map_err(|e| format!("ws handshake read: {e}"))?;
+            if n == 0 {
+                return Err("ws handshake EOF".to_string());
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+
+        let header_str = String::from_utf8_lossy(&raw[..header_end]);
+        let mut lines = header_str.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        if !status_line.contains(" 101 ") {
+            return Err(format!("ws unexpected HTTP status: {status_line}"));
+        }
+        let mut accept_ok = false;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                && val.trim() == expected_accept
+            {
+                accept_ok = true;
+            }
+        }
+        if !accept_ok {
+            return Err("ws Sec-WebSocket-Accept mismatch".to_string());
+        }
+
+        let leftover = raw[header_end..].to_vec();
+        Ok(Self {
+            stream,
+            buf: leftover,
+        })
+    }
+
+    async fn read_exact_buffered(
+        &mut self,
+        len: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        while self.buf.len() < len {
+            let mut chunk = [0u8; 4096];
+            let n = tokio::time::timeout(timeout, self.stream.read(&mut chunk))
+                .await
+                .map_err(|_| "ws frame read timeout".to_string())?
+                .map_err(|e| format!("ws frame read: {e}"))?;
+            if n == 0 {
+                return Err("ws stream closed".to_string());
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+        let tail = self.buf.split_off(len);
+        let head = std::mem::replace(&mut self.buf, tail);
+        Ok(head)
+    }
+
+    async fn send_masked_control(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let len = payload.len().min(125);
+        let mut mask = [0u8; 4];
+        let _ = getrandom::fill(&mut mask);
+        let mut frame = Vec::with_capacity(6 + len);
+        frame.push(0x80 | (opcode & 0x0F));
+        frame.push(0x80 | (len as u8));
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload[..len].iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        tokio::time::timeout(Duration::from_secs(3), self.stream.write_all(&frame))
+            .await
+            .map_err(|_| "ws control write timeout".to_string())?
+            .map_err(|e| format!("ws control write: {e}"))
+    }
+
+    /// Reads the next complete text message (`Ok(None)` on Close frame or clean EOF).
+    pub async fn next_text_frame(&mut self, timeout: Duration) -> Result<Option<String>, String> {
+        let mut assembled: Vec<u8> = Vec::new();
+        let mut in_fragment = false;
+        loop {
+            let hdr = match self.read_exact_buffered(2, timeout).await {
+                Ok(h) => h,
+                Err(e) if e == "ws stream closed" && !in_fragment => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let fin = (hdr[0] & 0x80) != 0;
+            let opcode = hdr[0] & 0x0F;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len7 = (hdr[1] & 0x7F) as u64;
+            let payload_len = match len7 {
+                126 => {
+                    let ext = self.read_exact_buffered(2, timeout).await?;
+                    u16::from_be_bytes([ext[0], ext[1]]) as usize
+                }
+                127 => {
+                    let ext = self.read_exact_buffered(8, timeout).await?;
+                    let raw_len = u64::from_be_bytes([
+                        ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                    ]);
+                    usize::try_from(raw_len.min(16 * 1024 * 1024))
+                        .map_err(|_| "ws frame too large".to_string())?
+                }
+                n => n as usize,
+            };
+            if payload_len > 16 * 1024 * 1024 {
+                return Err("ws payload exceeds 16 MiB limit".to_string());
+            }
+            let mask_key = if masked {
+                let m = self.read_exact_buffered(4, timeout).await?;
+                Some([m[0], m[1], m[2], m[3]])
+            } else {
+                None
+            };
+            let mut payload = if payload_len > 0 {
+                self.read_exact_buffered(payload_len, timeout).await?
+            } else {
+                Vec::new()
+            };
+            if let Some(m) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+
+            match opcode {
+                0x8 => {
+                    let _ = self.send_masked_control(0x8, &[]).await;
+                    return Ok(None);
+                }
+                0x9 => {
+                    self.send_masked_control(0xA, &payload).await?;
+                }
+                0xA => {}
+                0x0..=0x2 => {
+                    if opcode == 0x0 && !in_fragment {
+                        return Err("ws unexpected continuation frame".to_string());
+                    }
+                    if opcode != 0x0 {
+                        assembled.clear();
+                    }
+                    assembled.extend_from_slice(&payload);
+                    if fin {
+                        let text = String::from_utf8(assembled)
+                            .map_err(|e| format!("ws invalid utf-8 frame: {e}"))?;
+                        return Ok(Some(text));
+                    }
+                    in_fragment = true;
+                }
+                other => return Err(format!("ws unsupported opcode {other}")),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,5 +1285,75 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r3.text(), "clean");
+    }
+
+    #[test]
+    fn rfc6455_accept_key_matches_rfc_vector() {
+        assert_eq!(
+            ws_accept_for_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[tokio::test]
+    async fn clash_ws_stream_receives_fragmented_frames_and_replies_pong() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("Authorization: Bearer sec123\r\n"));
+            let key_line = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
+                .unwrap();
+            let key = key_line.split_once(':').unwrap().1.trim();
+            let accept = ws_accept_for_key(key);
+            let hs = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(hs.as_bytes()).await.unwrap();
+
+            // Ping frame ("hi")
+            sock.write_all(&[0x89, 2, b'h', b'i']).await.unwrap();
+            // Fragmented text frame: "{\"up\":12," + " \"down\":34}"
+            sock.write_all(&[0x01, 9]).await.unwrap();
+            sock.write_all(br#"{"up":12,"#).await.unwrap();
+            sock.write_all(&[0x80, 11]).await.unwrap();
+            sock.write_all(br#" "down":34}"#).await.unwrap();
+            // Close frame
+            sock.write_all(&[0x88, 0]).await.unwrap();
+
+            // Verify client echoed masked Pong with payload "hi"
+            let mut resp = [0u8; 32];
+            let m = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(m >= 8);
+            assert_eq!(resp[0], 0x8A);
+            assert_eq!(resp[1], 0x82);
+            let mask = [resp[2], resp[3], resp[4], resp[5]];
+            assert_eq!(resp[6] ^ mask[0], b'h');
+            assert_eq!(resp[7] ^ mask[1], b'i');
+        });
+
+        let mut ws = ClashWsStream::connect(port, "sec123", "/traffic")
+            .await
+            .expect("ws connect");
+        let msg = ws
+            .next_text_frame(Duration::from_secs(2))
+            .await
+            .expect("frame")
+            .expect("text");
+        assert_eq!(msg, r#"{"up":12, "down":34}"#);
+        let eof = ws
+            .next_text_frame(Duration::from_secs(2))
+            .await
+            .expect("close");
+        assert!(eof.is_none());
+        server.await.unwrap();
     }
 }

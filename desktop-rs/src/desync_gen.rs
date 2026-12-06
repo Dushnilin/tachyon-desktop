@@ -102,11 +102,14 @@ pub fn recipe_mode_str(m: DesyncMode) -> &'static str {
         DesyncMode::Fake => "fake",
         DesyncMode::FakeSplit => "fake_split",
         DesyncMode::FakeDisorder => "fake_disorder",
+        DesyncMode::FakedSplit => "faked_split",
+        DesyncMode::FakedDisorder => "faked_disorder",
         DesyncMode::MultiSplit => "multi_split",
         DesyncMode::MultiDisorder => "multi_disorder",
         DesyncMode::TlsRec => "tlsrec",
         DesyncMode::Oob => "oob",
         DesyncMode::Disoob => "disoob",
+        DesyncMode::FirstByte => "first_byte",
     }
 }
 
@@ -121,10 +124,14 @@ pub fn recipe_fooling_str(f: DesyncFooling) -> &'static str {
         DesyncFooling::HopByHop => "hopbyhop2",
         DesyncFooling::Ip6DestOpt => "destopt2",
         DesyncFooling::Ip6Ah => "ip6_ah",
+        DesyncFooling::Ip6Routing => "ip6_routing",
         DesyncFooling::BadSeqBadAckBadSum => "badseq_badack_badsum",
         DesyncFooling::Md5BadAck => "md5_badack",
         DesyncFooling::DataNoAck => "datanoack",
         DesyncFooling::FinRst => "finrst",
+        DesyncFooling::PastSeq => "past_seq",
+        DesyncFooling::RandSeq => "rand_seq",
+        DesyncFooling::TcbTeardown => "tcb_teardown",
     }
 }
 

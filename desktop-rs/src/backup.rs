@@ -418,7 +418,7 @@ pub fn import_transfer_ticket(
                 rule_type: "domain".to_string(),
                 value: clean.to_string(),
                 action: "vpn".to_string(),
-                time_window: String::new(),
+                ..Default::default()
             });
             stats.added_rules += 1;
         }
@@ -437,7 +437,7 @@ pub fn import_transfer_ticket(
                 rule_type: "domain".to_string(),
                 value: clean.to_string(),
                 action: "direct".to_string(),
-                time_window: String::new(),
+                ..Default::default()
             });
             stats.added_rules += 1;
         }
@@ -582,7 +582,7 @@ mod tests {
             rule_type: "domain".to_string(),
             value: "example.com".to_string(),
             action: "direct".to_string(),
-            time_window: String::new(),
+            ..Default::default()
         });
 
         let uri = export_transfer_ticket(&src).expect("export ticket");

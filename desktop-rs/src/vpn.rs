@@ -23,7 +23,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::http::{clash_api_request, fetch_url, fetch_url_with_progress, run_speedtest_stream};
+use crate::http::{
+    ClashWsStream, clash_api_request, fetch_url, fetch_url_with_progress, run_speedtest_stream,
+};
 
 pub const API_PORT: u16 = 9090;
 pub const PROXY_PORT: u16 = 7897;
@@ -125,12 +127,16 @@ pub struct CommunityListRule {
     pub action: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CustomRouteRule {
     pub rtype: String,
     pub value: String,
     pub action: String,
     pub time_window: String,
+    pub clash_mode: String,
+    pub override_address: String,
+    pub override_port: Option<u16>,
+    pub udp_timeout: String,
 }
 
 #[derive(Debug, Clone)]
@@ -802,6 +808,14 @@ pub struct ConnectOptions {
     pub dns_overrides: Vec<String>,
     pub custom_desync_profiles: Vec<crate::desync_gen::NamedDesyncProfile>,
     pub app_strategies: std::collections::BTreeMap<String, String>,
+    pub clash_mode: String,
+    pub custom_clash_modes: Vec<String>,
+    pub dns_optimistic: bool,
+    pub dns_serve_stale: bool,
+    pub cache_store_rdrc: bool,
+    pub dns_match_response_fallback: bool,
+    pub dns_response_spoof_ips: Vec<String>,
+    pub dns_corp_domains: Vec<String>,
 }
 
 impl ConnectOptions {
@@ -854,6 +868,14 @@ impl ConnectOptions {
                 dns_overrides: Vec::new(),
                 custom_desync_profiles: Vec::new(),
                 app_strategies: std::collections::BTreeMap::new(),
+                clash_mode: "rule".to_string(),
+                custom_clash_modes: Vec::new(),
+                dns_optimistic: false,
+                dns_serve_stale: false,
+                cache_store_rdrc: true,
+                dns_match_response_fallback: false,
+                dns_response_spoof_ips: Vec::new(),
+                dns_corp_domains: Vec::new(),
             });
         }
 
@@ -1256,12 +1278,43 @@ impl ConnectOptions {
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let clash_mode = item
+                    .get("clashMode")
+                    .or_else(|| item.get("clash_mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let override_address = item
+                    .get("overrideAddress")
+                    .or_else(|| item.get("override_address"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let override_port = item
+                    .get("overridePort")
+                    .or_else(|| item.get("override_port"))
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0);
+                let udp_timeout = item
+                    .get("udpTimeout")
+                    .or_else(|| item.get("udp_timeout"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 if !value.is_empty() && action != "off" && action != "none" {
                     custom_rules.push(CustomRouteRule {
                         rtype,
                         value,
                         action,
                         time_window,
+                        clash_mode,
+                        override_address,
+                        override_port,
+                        udp_timeout,
                     });
                 }
             }
@@ -1352,6 +1405,62 @@ impl ConnectOptions {
             .get("dnsStripSvcbHints")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let clash_mode = root
+            .get("clashMode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rule")
+            .to_string();
+        let custom_clash_modes: Vec<String> = root
+            .get("customClashModes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dns_optimistic = root
+            .get("dnsOptimistic")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dns_serve_stale = root
+            .get("dnsServeStale")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cache_store_rdrc = root
+            .get("cacheStoreRdrc")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let dns_match_response_fallback = root
+            .get("dnsMatchResponseFallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let dns_response_spoof_ips: Vec<String> = root
+            .get("dnsResponseSpoofIps")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dns_corp_domains: Vec<String> = root
+            .get("dnsCorpDomains")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let dns_overrides: Vec<String> = root
             .get("dnsOverrides")
             .and_then(Value::as_array)
@@ -1419,6 +1528,14 @@ impl ConnectOptions {
             dns_overrides,
             custom_desync_profiles,
             app_strategies,
+            clash_mode,
+            custom_clash_modes,
+            dns_optimistic,
+            dns_serve_stale,
+            cache_store_rdrc,
+            dns_match_response_fallback,
+            dns_response_spoof_ips,
+            dns_corp_domains,
         })
     }
 }
@@ -1551,6 +1668,136 @@ fn remote_trs_slug(canonical_name: &str) -> &str {
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Debug, Clone)]
+struct CatalogListEntry {
+    id: String,
+    trs_rel: String,
+    trs_delta_rel: String,
+    sha256_trs: String,
+    base_sha256_trs_delta: String,
+    sha256_trs_delta: String,
+}
+
+fn parse_lists_catalog(bytes: &[u8]) -> Option<Vec<CatalogListEntry>> {
+    let doc: Value = serde_json::from_slice(bytes).ok()?;
+    let arr = doc.get("lists")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let files = item.get("files");
+        let trs_rel = files
+            .and_then(|f| f.get("trs"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let trs_delta_rel = files
+            .and_then(|f| f.get("trs_delta"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let sha256_trs = item
+            .get("sha256_trs")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let base_sha256_trs_delta = item
+            .get("base_sha256_trs_delta")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let sha256_trs_delta = item
+            .get("sha256_trs_delta")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        out.push(CatalogListEntry {
+            id,
+            trs_rel,
+            trs_delta_rel,
+            sha256_trs,
+            base_sha256_trs_delta,
+            sha256_trs_delta,
+        });
+    }
+    Some(out)
+}
+
+fn sanitize_clash_mode_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn normalize_duration_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        format!("{trimmed}s")
+    } else {
+        trimmed.to_string()
+    };
+    let lower = normalized.to_ascii_lowercase();
+    let valid = !lower.is_empty()
+        && lower
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'n' | b'u' | b'm' | b's' | b'h' | b'.'))
+        && lower.chars().any(|c| matches!(c, 's' | 'm' | 'h'));
+    valid.then_some(lower)
+}
+
+fn collect_dns_endpoint_specs(
+    parsed: &(Vec<Value>, Vec<Value>, Vec<String>),
+    out: &mut Vec<(String, &'static str)>,
+) {
+    let (eps, obs, _) = parsed;
+    for item in eps.iter().chain(obs.iter()) {
+        let Some(tag) = item.get("tag").and_then(Value::as_str) else {
+            continue;
+        };
+        if tag.trim().is_empty() {
+            continue;
+        }
+        let ty = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let dns_ty = match ty.as_str() {
+            "openvpn-client" | "openvpn" => "openvpn",
+            "openconnect" => "openconnect",
+            "tailscale" => "tailscale",
+            _ => continue,
+        };
+        if !out.iter().any(|(t, _)| t == tag) {
+            out.push((tag.to_string(), dns_ty));
+        }
+    }
+}
+
 struct RunningEngine {
     in_proc: Option<BoxInstance>,
     worker: Option<Child>,
@@ -1615,6 +1862,16 @@ impl Default for VpnRuntimeSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReloadPlanPreview {
+    pub changed: bool,
+    pub mode: String,
+    pub in_place: bool,
+    pub direct_proxy_changed: bool,
+    pub reasons: Vec<String>,
+    pub changed_sections: Vec<String>,
+}
+
 pub struct VpnManager {
     data_dir: PathBuf,
     log_path: PathBuf,
@@ -1622,7 +1879,9 @@ pub struct VpnManager {
     engine: Arc<tokio::sync::Mutex<Option<RunningEngine>>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     stats_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    logs_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     speedtest_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    live_totals: Arc<(AtomicU64, AtomicU64)>,
     last_connect_opts: Arc<Mutex<Option<String>>>,
     runtime_state: Arc<Mutex<VpnRuntimeSnapshot>>,
     connect_gen: Arc<AtomicU64>,
@@ -1676,7 +1935,9 @@ impl VpnManager {
             engine: Arc::new(tokio::sync::Mutex::new(None)),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             stats_cancel: Arc::new(Mutex::new(None)),
+            logs_cancel: Arc::new(Mutex::new(None)),
             speedtest_cancel: Arc::new(Mutex::new(None)),
+            live_totals: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
             last_connect_opts: Arc::new(Mutex::new(None)),
             runtime_state: Arc::new(Mutex::new(VpnRuntimeSnapshot::default())),
             connect_gen: Arc::new(AtomicU64::new(0)),
@@ -1790,42 +2051,223 @@ impl VpnManager {
         let _ = fs::write(path, EMPTY_TRS_STUB);
     }
 
+    pub fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn apply_tdlt_delta_verified(
+        base_bytes: &[u8],
+        patch_bytes: &[u8],
+        expected_base_hex: Option<&str>,
+        expected_target_hex: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        if base_bytes.len() <= 96 || &base_bytes[0..4] != b"TSRS" {
+            return Err("invalid local base TSRS file".to_string());
+        }
+        if patch_bytes.len() < 72 || &patch_bytes[0..4] != b"TDLT" {
+            return Err("invalid TDLT delta magic/header".to_string());
+        }
+        if let Some(exp_base) = expected_base_hex.filter(|s| !s.trim().is_empty()) {
+            let local_hex = Self::sha256_hex(base_bytes);
+            if !local_hex.eq_ignore_ascii_case(exp_base.trim()) {
+                return Err(format!(
+                    "base sha256 mismatch: local {local_hex} != catalog {}",
+                    exp_base.trim()
+                ));
+            }
+        }
+        let rebuilt = core_runtime::route::mmap_set::apply_delta(base_bytes, patch_bytes)
+            .map_err(|e| format!("tdlt apply_delta: {e}"))?;
+        if rebuilt.len() <= 96 || &rebuilt[0..4] != b"TSRS" {
+            return Err("rebuilt payload is not a valid populated TSRS file".to_string());
+        }
+        if let Some(exp_target) = expected_target_hex.filter(|s| !s.trim().is_empty()) {
+            let actual_hex = Self::sha256_hex(&rebuilt);
+            if !actual_hex.eq_ignore_ascii_case(exp_target.trim()) {
+                return Err(format!(
+                    "target sha256 mismatch: rebuilt {actual_hex} != catalog {}",
+                    exp_target.trim()
+                ));
+            }
+        }
+        Ok(rebuilt)
+    }
+
+    fn write_atomic_ruleset_file(path: &Path, body: &[u8]) -> bool {
+        let tmp = path.with_extension("trs.tmp");
+        if fs::write(&tmp, body).is_err() {
+            return false;
+        }
+        if fs::rename(&tmp, path).is_err() {
+            if fs::copy(&tmp, path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return false;
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+        true
+    }
+
+    async fn fetch_url_with_fallback(
+        url: &str,
+        proxy_port: Option<u16>,
+        timeout: Duration,
+    ) -> Result<crate::http::HttpResponse, String> {
+        match fetch_url(url, "GET", &[], None, proxy_port, timeout).await {
+            Ok(r) => Ok(r),
+            Err(_) if proxy_port.is_some() => fetch_url(url, "GET", &[], None, None, timeout)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn fetch_lists_catalog(proxy_port: Option<u16>) -> Option<Vec<CatalogListEntry>> {
+        let release_base = TACHYON_LISTS_TRS_BASE.trim_end_matches("/tachyon");
+        let release_mirror = TACHYON_LISTS_TRS_MIRROR.trim_end_matches("/tachyon");
+        for url in [
+            format!("{release_base}/catalog.json"),
+            format!("{release_mirror}/catalog.json"),
+        ] {
+            if let Ok(resp) =
+                Self::fetch_url_with_fallback(&url, proxy_port, Duration::from_secs(6)).await
+                && resp.status == 200
+                && let Some(entries) = parse_lists_catalog(&resp.body)
+            {
+                return Some(entries);
+            }
+        }
+        None
+    }
+
     async fn download_ruleset_to_dir(
         data_dir: &Path,
         canonical_name: &str,
         proxy_port: Option<u16>,
     ) -> bool {
+        Self::download_ruleset_to_dir_with_catalog(data_dir, canonical_name, proxy_port, None).await
+    }
+
+    async fn download_ruleset_to_dir_with_catalog(
+        data_dir: &Path,
+        canonical_name: &str,
+        proxy_port: Option<u16>,
+        catalog: Option<&[CatalogListEntry]>,
+    ) -> bool {
         let dir = data_dir.join("rulesets");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join(format!("community-{canonical_name}.trs"));
         let slug = remote_trs_slug(canonical_name);
-        let urls = [
-            format!("{TACHYON_LISTS_TRS_BASE}/{slug}.trs"),
-            format!("{TACHYON_LISTS_TRS_MIRROR}/{slug}.trs"),
-        ];
-        for url in &urls {
-            let res =
-                match fetch_url(url, "GET", &[], None, proxy_port, Duration::from_secs(8)).await {
-                    Ok(r) => Ok(r),
-                    Err(_) if proxy_port.is_some() => {
-                        fetch_url(url, "GET", &[], None, None, Duration::from_secs(8)).await
-                    }
-                    Err(e) => Err(e),
+        let cat_entry = catalog.and_then(|list| {
+            let suffix = format!("/{slug}.trs");
+            list.iter()
+                .find(|e| e.id == slug || e.trs_rel.ends_with(&suffix))
+        });
+
+        let release_base = TACHYON_LISTS_TRS_BASE.trim_end_matches("/tachyon");
+        let release_mirror = TACHYON_LISTS_TRS_MIRROR.trim_end_matches("/tachyon");
+
+        // Инкрементальное обновление через TDLT-дельту при наличии валидной локальной базы.
+        if Self::is_valid_trs_file(&path, true)
+            && let Ok(base_bytes) = fs::read(&path)
+            && base_bytes.len() > 96
+            && &base_bytes[0..4] == b"TSRS"
+        {
+            let local_sha = Self::sha256_hex(&base_bytes);
+            if let Some(entry) = cat_entry
+                && !entry.sha256_trs.is_empty()
+                && local_sha.eq_ignore_ascii_case(&entry.sha256_trs)
+            {
+                return true;
+            }
+
+            let can_try_delta = match cat_entry {
+                Some(entry) => {
+                    !entry.trs_delta_rel.is_empty()
+                        && (entry.base_sha256_trs_delta.is_empty()
+                            || local_sha.eq_ignore_ascii_case(&entry.base_sha256_trs_delta))
+                }
+                None => true,
+            };
+
+            if can_try_delta {
+                let delta_urls = if let Some(entry) = cat_entry {
+                    let rel = entry.trs_delta_rel.trim_start_matches('/');
+                    [
+                        format!("{release_base}/{rel}"),
+                        format!("{release_mirror}/{rel}"),
+                    ]
+                } else {
+                    [
+                        format!("{TACHYON_LISTS_TRS_BASE}/{slug}.trs.delta"),
+                        format!("{TACHYON_LISTS_TRS_MIRROR}/{slug}.trs.delta"),
+                    ]
                 };
-            if let Ok(resp) = res
+
+                for d_url in &delta_urls {
+                    if let Ok(resp) =
+                        Self::fetch_url_with_fallback(d_url, proxy_port, Duration::from_secs(6))
+                            .await
+                        && resp.status == 200
+                        && resp.body.len() >= 72
+                        && &resp.body[0..4] == b"TDLT"
+                    {
+                        if let Some(entry) = cat_entry
+                            && !entry.sha256_trs_delta.is_empty()
+                            && !Self::sha256_hex(&resp.body)
+                                .eq_ignore_ascii_case(&entry.sha256_trs_delta)
+                        {
+                            continue;
+                        }
+                        let exp_base = cat_entry.map(|e| e.base_sha256_trs_delta.as_str());
+                        let exp_target = cat_entry.map(|e| e.sha256_trs.as_str());
+                        if let Ok(rebuilt) = Self::apply_tdlt_delta_verified(
+                            &base_bytes,
+                            &resp.body,
+                            exp_base,
+                            exp_target,
+                        ) && Self::write_atomic_ruleset_file(&path, &rebuilt)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Полный fallback на скачивание `.trs`, если дельта не применима или повреждена.
+        let urls = if let Some(entry) = cat_entry
+            && !entry.trs_rel.is_empty()
+        {
+            let rel = entry.trs_rel.trim_start_matches('/');
+            [
+                format!("{release_base}/{rel}"),
+                format!("{release_mirror}/{rel}"),
+            ]
+        } else {
+            [
+                format!("{TACHYON_LISTS_TRS_BASE}/{slug}.trs"),
+                format!("{TACHYON_LISTS_TRS_MIRROR}/{slug}.trs"),
+            ]
+        };
+        for url in &urls {
+            if let Ok(resp) =
+                Self::fetch_url_with_fallback(url, proxy_port, Duration::from_secs(8)).await
                 && resp.status == 200
                 && resp.body.len() > 96
                 && &resp.body[0..4] == b"TSRS"
             {
-                let tmp = path.with_extension("trs.tmp");
-                if fs::write(&tmp, &resp.body).is_ok() {
-                    if fs::rename(&tmp, &path).is_err() {
-                        if fs::copy(&tmp, &path).is_err() {
-                            let _ = fs::remove_file(&tmp);
-                            continue;
-                        }
-                        let _ = fs::remove_file(&tmp);
-                    }
+                if let Some(entry) = cat_entry
+                    && !entry.sha256_trs.is_empty()
+                    && !Self::sha256_hex(&resp.body).eq_ignore_ascii_case(&entry.sha256_trs)
+                {
+                    continue;
+                }
+                if Self::write_atomic_ruleset_file(&path, &resp.body) {
                     return true;
                 }
             }
@@ -1913,14 +2355,21 @@ impl VpnManager {
         } else {
             None
         };
+        let catalog: Option<Arc<Vec<CatalogListEntry>>> =
+            Self::fetch_lists_catalog(proxy).await.map(Arc::new);
         let sem = Arc::new(tokio::sync::Semaphore::new(6));
         let mut set = tokio::task::JoinSet::new();
         for can in to_fetch {
             let permit_fut = sem.clone();
             let this_data = self.data_dir.clone();
+            let cat_clone = catalog.clone();
             set.spawn(async move {
                 let _permit = permit_fut.acquire().await.ok();
-                let _ = VpnManager::download_ruleset_to_dir(&this_data, &can, proxy).await;
+                let cat_slice = cat_clone.as_deref().map(Vec::as_slice);
+                let _ = VpnManager::download_ruleset_to_dir_with_catalog(
+                    &this_data, &can, proxy, cat_slice,
+                )
+                .await;
             });
         }
         while set.join_next().await.is_some() {}
@@ -2343,6 +2792,14 @@ impl VpnManager {
             if let Some(obj) = node.as_object_mut() {
                 if ntype == "openvpn" {
                     obj.insert("type".to_string(), json!("openvpn-client"));
+                }
+                if matches!(ntype.as_str(), "openvpn" | "openvpn-client")
+                    && let Some(tls_obj) = obj.get_mut("tls").and_then(Value::as_object_mut)
+                {
+                    tls_obj.remove("enabled");
+                    if tls_obj.is_empty() {
+                        obj.remove("tls");
+                    }
                 }
                 obj.insert("tag".to_string(), json!(tag));
                 if let Some(dt) = detour_tag {
@@ -2950,6 +3407,51 @@ impl VpnManager {
         let remote_is_tdns = remote_dns.get("type").and_then(Value::as_str) == Some("tdns");
         dns_servers.push(remote_dns);
 
+        let mut ep_dns_specs: Vec<(String, &'static str)> = Vec::new();
+        if let Some(p) = main_parsed.as_ref() {
+            collect_dns_endpoint_specs(p, &mut ep_dns_specs);
+        }
+        if let Some(p) = detour_parsed.as_ref() {
+            collect_dns_endpoint_specs(p, &mut ep_dns_specs);
+        }
+        for (_, p) in &extra_parsed {
+            collect_dns_endpoint_specs(p, &mut ep_dns_specs);
+        }
+
+        let mut corp_dns_tags: Vec<String> = Vec::new();
+        let mut ts_dns_pairs: Vec<(String, String)> = Vec::new();
+        for (ep_tag, dns_ty) in &ep_dns_specs {
+            let safe_ep = ep_tag
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            let dns_tag = format!("dns_ep_{safe_ep}");
+            if *dns_ty == "tailscale" {
+                dns_servers.push(json!({
+                    "type": "tailscale",
+                    "tag": dns_tag,
+                    "endpoint": ep_tag,
+                    "accept_default_resolvers": false
+                }));
+                ts_dns_pairs.push((ep_tag.clone(), dns_tag));
+            } else {
+                dns_servers.push(json!({
+                    "type": *dns_ty,
+                    "tag": dns_tag,
+                    "endpoint": ep_tag,
+                    "accept_default_resolvers": true,
+                    "accept_search_domain": true
+                }));
+                corp_dns_tags.push(dns_tag);
+            }
+        }
+
         let fake_ip_enabled = opts.fake_ip && !opts.proxy_mode && !suppress_fake_ip;
         if fake_ip_enabled {
             let mut fip = json!({
@@ -2981,6 +3483,32 @@ impl VpnManager {
                 "rcode": "NOERROR"
             }));
         }
+        if let Some(primary_corp_dns) = corp_dns_tags.first() {
+            let mut corp_suffixes: Vec<String> = opts
+                .dns_corp_domains
+                .iter()
+                .map(|d| {
+                    d.trim()
+                        .trim_start_matches("*.")
+                        .trim_start_matches('.')
+                        .to_string()
+                })
+                .filter(|d| !d.is_empty())
+                .collect();
+            if corp_suffixes.is_empty() {
+                corp_suffixes = vec![".corp".to_string(), ".intranet".to_string()];
+            }
+            dns_rules.push(json!({
+                "domain_suffix": corp_suffixes,
+                "server": primary_corp_dns
+            }));
+        }
+        for (ts_ep_tag, ts_dns_tag) in &ts_dns_pairs {
+            dns_rules.push(json!({
+                "preferred_by": [ts_ep_tag],
+                "server": ts_dns_tag
+            }));
+        }
         if opts.bypass_lan {
             dns_rules.push(json!({
                 "domain_suffix": [".lan", ".local", ".home.arpa", ".internal"],
@@ -2988,11 +3516,81 @@ impl VpnManager {
             }));
         }
 
-        if opts.dns_route_mode == "split_ru" || opts.dns_route_mode == "smart" {
-            dns_rules.push(json!({
-                "domain_suffix": [".ru", ".su", ".рф", "xn--p1ai"],
-                "server": "dns_direct"
+        let use_match_response = opts.dns_match_response_fallback;
+        let append_match_response_rules = |rules_out: &mut Vec<Value>| {
+            rules_out.push(json!({
+                "match_response": true,
+                "response_rcode": ["NXDOMAIN", "SERVFAIL"],
+                "action": "route",
+                "server": "dns_remote"
             }));
+            rules_out.push(json!({
+                "match_response": true,
+                "response_answer": [r"\sIN\s+A+\s+(127\.0\.0\.1|0\.0\.0\.0|::1?)$"],
+                "action": "route",
+                "server": "dns_remote"
+            }));
+            let mut spoof_cidrs: Vec<String> = Vec::new();
+            let mut spoof_regexes: Vec<String> = Vec::new();
+            for raw in &opts.dns_response_spoof_ips {
+                let s = raw.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if s.parse::<IpAddr>().is_ok() {
+                    let cidr = if s.contains(':') {
+                        format!("{s}/128")
+                    } else {
+                        format!("{s}/32")
+                    };
+                    spoof_cidrs.push(cidr);
+                } else if let Some((addr, pref)) = s.split_once('/')
+                    && addr.trim().parse::<IpAddr>().is_ok()
+                    && pref.trim().parse::<u8>().is_ok()
+                {
+                    spoof_cidrs.push(s.to_string());
+                } else if Regex::new(s).is_ok() {
+                    spoof_regexes.push(s.to_string());
+                }
+            }
+            if !spoof_cidrs.is_empty() {
+                rules_out.push(json!({
+                    "match_response": true,
+                    "ip_cidr": spoof_cidrs,
+                    "action": "route",
+                    "server": "dns_remote"
+                }));
+            }
+            if !spoof_regexes.is_empty() {
+                rules_out.push(json!({
+                    "match_response": true,
+                    "response_answer": spoof_regexes,
+                    "action": "route",
+                    "server": "dns_remote"
+                }));
+            }
+        };
+
+        if opts.dns_route_mode == "split_ru" || opts.dns_route_mode == "smart" {
+            if use_match_response {
+                dns_rules.push(json!({
+                    "domain_suffix": [".ru", ".su", ".рф", "xn--p1ai"],
+                    "action": "evaluate",
+                    "server": "dns_direct"
+                }));
+                if !fake_ip_enabled {
+                    dns_rules.push(json!({
+                        "action": "evaluate",
+                        "server": "dns_direct"
+                    }));
+                }
+                append_match_response_rules(&mut dns_rules);
+            } else {
+                dns_rules.push(json!({
+                    "domain_suffix": [".ru", ".su", ".рф", "xn--p1ai"],
+                    "server": "dns_direct"
+                }));
+            }
             if fake_ip_enabled {
                 dns_rules.push(json!({
                     "query_type": ["A", "AAAA"],
@@ -3000,12 +3598,26 @@ impl VpnManager {
                     "rewrite_ttl": 1
                 }));
             }
-        } else if opts.dns_route_mode == "proxy" && fake_ip_enabled {
+        } else if opts.dns_route_mode == "proxy" {
+            if fake_ip_enabled {
+                dns_rules.push(json!({
+                    "query_type": ["A", "AAAA"],
+                    "server": "dns-fakeip",
+                    "rewrite_ttl": 1
+                }));
+            } else if use_match_response {
+                dns_rules.push(json!({
+                    "action": "evaluate",
+                    "server": "dns_direct"
+                }));
+                append_match_response_rules(&mut dns_rules);
+            }
+        } else if use_match_response {
             dns_rules.push(json!({
-                "query_type": ["A", "AAAA"],
-                "server": "dns-fakeip",
-                "rewrite_ttl": 1
+                "action": "evaluate",
+                "server": "dns_direct"
             }));
+            append_match_response_rules(&mut dns_rules);
         }
 
         let final_dns_tag =
@@ -3015,13 +3627,19 @@ impl VpnManager {
                 "dns_remote"
             };
 
-        let dns_obj = json!({
+        let mut dns_obj = json!({
             "servers": dns_servers,
             "rules": dns_rules,
             "final": final_dns_tag,
             "strategy": opts.dns_strategy,
             "reverse_mapping": opts.dns_reverse_mapping
         });
+        if opts.dns_optimistic {
+            dns_obj["optimistic"] = json!(true);
+        }
+        if opts.dns_serve_stale {
+            dns_obj["serve_stale"] = json!(true);
+        }
 
         let mut inbounds = Vec::new();
         if !opts.proxy_mode {
@@ -3433,6 +4051,32 @@ impl VpnManager {
             &mut registered_rs,
         );
 
+        let mut registered_modes: HashSet<String> = opts
+            .custom_rules
+            .iter()
+            .filter_map(|r| sanitize_clash_mode_slug(&r.clash_mode))
+            .collect();
+        if !registered_modes.contains("gaming") {
+            rules.push(json!({
+                "clash_mode": "gaming",
+                "network": "udp",
+                "udp_timeout": "5m",
+                "action": "route-options"
+            }));
+            registered_modes.insert("gaming".to_string());
+        }
+        for raw_mode in &opts.custom_clash_modes {
+            if let Some(slug) = sanitize_clash_mode_slug(raw_mode)
+                && !matches!(slug.as_str(), "rule" | "direct" | "global")
+                && registered_modes.insert(slug.clone())
+            {
+                rules.push(json!({
+                    "clash_mode": slug,
+                    "action": "route-options"
+                }));
+            }
+        }
+
         if opts.desync.anticheat_bypass && opts.desync.lists_override_game_bypass {
             rules.push(json!({
                 "process_name": ANTICHEAT_PROCESSES,
@@ -3526,15 +4170,19 @@ impl VpnManager {
             route_obj["rule_set"] = Value::Array(rule_sets);
         }
 
+        let default_clash_mode =
+            sanitize_clash_mode_slug(&opts.clash_mode).unwrap_or_else(|| "rule".to_string());
         let experimental = json!({
             "clash_api": {
                 "external_controller": format!("127.0.0.1:{API_PORT}"),
-                "secret": self.secret
+                "secret": self.secret,
+                "default_mode": default_clash_mode
             },
             "cache_file": {
                 "enabled": true,
                 "path": self.data_dir.join("cache.db").to_string_lossy(),
-                "store_fakeip": fake_ip_enabled
+                "store_fakeip": fake_ip_enabled,
+                "store_rdrc": opts.cache_store_rdrc || opts.dns_match_response_fallback
             }
         });
 
@@ -3670,15 +4318,18 @@ impl VpnManager {
         registered_rs: &mut HashSet<String>,
     ) {
         let is_selective = opts.route == RouteMode::Selective;
-        let mut custom_groups = vec!["block".to_string()];
-        if !is_selective {
-            custom_groups.push("direct".to_string());
-        }
-        custom_groups.push("desync".to_string());
-        for t in valid_extra_tags {
-            custom_groups.push(t.clone());
-        }
-        custom_groups.push("vpn".to_string());
+        let custom_groups = {
+            let mut g = vec![
+                "block".to_string(),
+                "direct".to_string(),
+                "desync".to_string(),
+            ];
+            for t in valid_extra_tags {
+                g.push(t.clone());
+            }
+            g.push("vpn".to_string());
+            g
+        };
 
         static IP_RE: OnceLock<Regex> = OnceLock::new();
         let ip_re =
@@ -3700,79 +4351,111 @@ impl VpnManager {
             let mut ip_cidrs = Vec::new();
             let mut procs = Vec::new();
             let mut proc_paths = Vec::new();
+            let mut proc_path_regexes = Vec::new();
             let mut ports: Vec<u16> = Vec::new();
             let mut port_ranges: Vec<String> = Vec::new();
 
-            let emit_matcher =
-                |mut matcher: Map<String, Value>, tw: Option<&str>, rules_out: &mut Vec<Value>| {
-                    if let Some(window_str) = tw {
-                        matcher.insert("time_window".to_string(), json!(window_str));
+            let emit_matcher = |mut matcher: Map<String, Value>,
+                                cr_meta: Option<&CustomRouteRule>,
+                                rules_out: &mut Vec<Value>| {
+                if let Some(cr) = cr_meta {
+                    let tw = cr.time_window.trim();
+                    if !tw.is_empty() && Self::is_valid_time_window(tw) {
+                        matcher.insert("time_window".to_string(), json!(tw));
                     }
-                    if group == "block" {
-                        matcher.insert("action".to_string(), json!("reject"));
-                        rules_out.push(Value::Object(matcher));
-                    } else if group == "direct" {
-                        matcher.insert("outbound".to_string(), json!("direct"));
-                        rules_out.push(Value::Object(matcher));
-                    } else if group == "desync" {
-                        if opts.desync.block_quic {
-                            let mut q = matcher.clone();
-                            q.insert("network".to_string(), json!("udp"));
-                            q.insert("port".to_string(), json!(443));
-                            q.insert("action".to_string(), json!("reject"));
-                            rules_out.push(Value::Object(q));
+                    if let Some(cm) = sanitize_clash_mode_slug(&cr.clash_mode) {
+                        matcher.insert("clash_mode".to_string(), json!(cm));
+                    }
+                    if group != "block" {
+                        let oaddr = cr.override_address.trim();
+                        if !oaddr.is_empty() {
+                            matcher.insert("override_address".to_string(), json!(oaddr));
                         }
-                        matcher.insert("outbound".to_string(), json!("DESYNC"));
-                        rules_out.push(Value::Object(matcher));
-                    } else if valid_extra_tags.contains(group) {
-                        matcher.insert("outbound".to_string(), json!(group));
-                        rules_out.push(Value::Object(matcher));
-                    } else {
-                        matcher.insert("outbound".to_string(), json!(vpn_target_tag));
-                        rules_out.push(Value::Object(matcher));
+                        if let Some(oport) = cr.override_port.filter(|&p| p > 0) {
+                            matcher.insert("override_port".to_string(), json!(oport));
+                        }
+                        if let Some(ut) = normalize_duration_str(&cr.udp_timeout) {
+                            matcher.insert("udp_timeout".to_string(), json!(ut));
+                        }
                     }
-                };
+                }
+                if group == "block" {
+                    matcher.insert("action".to_string(), json!("reject"));
+                    rules_out.push(Value::Object(matcher));
+                } else if group == "direct" {
+                    matcher.insert("outbound".to_string(), json!("direct"));
+                    rules_out.push(Value::Object(matcher));
+                } else if group == "desync" {
+                    if opts.desync.block_quic {
+                        let mut q = matcher.clone();
+                        q.insert("network".to_string(), json!("udp"));
+                        q.insert("port".to_string(), json!(443));
+                        q.insert("action".to_string(), json!("reject"));
+                        rules_out.push(Value::Object(q));
+                    }
+                    matcher.insert("outbound".to_string(), json!("DESYNC"));
+                    rules_out.push(Value::Object(matcher));
+                } else if valid_extra_tags.contains(group) {
+                    matcher.insert("outbound".to_string(), json!(group));
+                    rules_out.push(Value::Object(matcher));
+                } else {
+                    matcher.insert("outbound".to_string(), json!(vpn_target_tag));
+                    rules_out.push(Value::Object(matcher));
+                }
+            };
 
-            let mut windowed: Vec<(String, Map<String, Value>)> = Vec::new();
+            let mut individual: Vec<(&CustomRouteRule, Map<String, Value>)> = Vec::new();
 
             for cr in matching {
                 let val = cr.value.trim();
                 if val.is_empty() {
                     continue;
                 }
-                let tw = {
+                let has_tw = {
                     let t = cr.time_window.trim();
-                    if !t.is_empty() && Self::is_valid_time_window(t) {
-                        Some(t.to_string())
-                    } else {
-                        None
-                    }
+                    !t.is_empty() && Self::is_valid_time_window(t)
                 };
+                let has_cm = sanitize_clash_mode_slug(&cr.clash_mode).is_some();
+                let has_overrides = group != "block"
+                    && (!cr.override_address.trim().is_empty()
+                        || cr.override_port.is_some_and(|p| p > 0)
+                        || normalize_duration_str(&cr.udp_timeout).is_some());
+                let is_individual = has_tw || has_cm || has_overrides;
 
-                if cr.rtype == "process_path"
+                if cr.rtype == "process_path_regex" {
+                    if Regex::new(val).is_ok() {
+                        if is_individual {
+                            let mut m = Map::new();
+                            m.insert("process_path_regex".to_string(), json!([val]));
+                            individual.push((cr, m));
+                        } else {
+                            proc_path_regexes.push(val.to_string());
+                        }
+                    }
+                } else if cr.rtype == "process_path"
                     || (cr.rtype == "process" && (val.contains('/') || val.contains('\\')))
                 {
-                    if let Some(w) = tw {
+                    if is_individual {
                         let mut m = Map::new();
                         m.insert("process_path".to_string(), json!([val]));
-                        windowed.push((w, m));
+                        individual.push((cr, m));
                     } else {
                         proc_paths.push(val.to_string());
                     }
                 } else if cr.rtype == "process" || val.to_ascii_lowercase().ends_with(".exe") {
-                    if let Some(w) = tw {
+                    if is_individual {
                         let mut m = Map::new();
                         m.insert("process_name".to_string(), json!([val]));
-                        windowed.push((w, m));
+                        individual.push((cr, m));
                     } else {
                         procs.push(val.to_string());
                     }
                 } else if cr.rtype == "domain_regex" {
                     if Regex::new(val).is_ok() {
-                        if let Some(w) = tw {
+                        if is_individual {
                             let mut m = Map::new();
                             m.insert("domain_regex".to_string(), json!([val]));
-                            windowed.push((w, m));
+                            individual.push((cr, m));
                         } else {
                             dom_regexes.push(val.to_string());
                         }
@@ -3782,10 +4465,10 @@ impl VpnManager {
                     if let Some((a, b)) = norm.split_once(':') {
                         if a.trim().parse::<u16>().is_ok() && b.trim().parse::<u16>().is_ok() {
                             let pr = format!("{}:{}", a.trim(), b.trim());
-                            if let Some(w) = tw {
+                            if is_individual {
                                 let mut m = Map::new();
                                 m.insert("port_range".to_string(), json!([pr]));
-                                windowed.push((w, m));
+                                individual.push((cr, m));
                             } else {
                                 port_ranges.push(pr);
                             }
@@ -3793,10 +4476,10 @@ impl VpnManager {
                     } else if let Ok(p) = val.parse::<u16>()
                         && p > 0
                     {
-                        if let Some(w) = tw {
+                        if is_individual {
                             let mut m = Map::new();
                             m.insert("port".to_string(), json!([p]));
-                            windowed.push((w, m));
+                            individual.push((cr, m));
                         } else {
                             ports.push(p);
                         }
@@ -3826,10 +4509,10 @@ impl VpnManager {
                         None
                     };
                     if let Some(cidr) = parsed_cidr {
-                        if let Some(w) = tw {
+                        if is_individual {
                             let mut m = Map::new();
                             m.insert("ip_cidr".to_string(), json!([cidr]));
-                            windowed.push((w, m));
+                            individual.push((cr, m));
                         } else {
                             ip_cidrs.push(cidr);
                         }
@@ -3837,10 +4520,10 @@ impl VpnManager {
                 } else if let Some(kw) = val.strip_prefix("keyword:") {
                     let kwt = kw.trim();
                     if !kwt.is_empty() {
-                        if let Some(w) = tw {
+                        if is_individual {
                             let mut m = Map::new();
                             m.insert("domain_keyword".to_string(), json!([kwt]));
-                            windowed.push((w, m));
+                            individual.push((cr, m));
                         } else {
                             dom_keywords.push(kwt.to_string());
                         }
@@ -3856,10 +4539,10 @@ impl VpnManager {
                         .trim()
                         .trim_start_matches('.');
                     if !clean.is_empty() {
-                        if let Some(w) = tw {
+                        if is_individual {
                             let mut m = Map::new();
                             m.insert("domain_suffix".to_string(), json!([clean]));
-                            windowed.push((w, m));
+                            individual.push((cr, m));
                         } else {
                             dom_suffixes.push(clean.to_string());
                         }
@@ -3897,6 +4580,11 @@ impl VpnManager {
                 m.insert("process_path".to_string(), json!(proc_paths));
                 emit_matcher(m, None, rules_list);
             }
+            if !proc_path_regexes.is_empty() {
+                let mut m = Map::new();
+                m.insert("process_path_regex".to_string(), json!(proc_path_regexes));
+                emit_matcher(m, None, rules_list);
+            }
             if !ports.is_empty() {
                 let mut m = Map::new();
                 m.insert("port".to_string(), json!(ports));
@@ -3907,8 +4595,8 @@ impl VpnManager {
                 m.insert("port_range".to_string(), json!(port_ranges));
                 emit_matcher(m, None, rules_list);
             }
-            for (tw, m) in windowed {
-                emit_matcher(m, Some(&tw), rules_list);
+            for (cr, m) in individual {
+                emit_matcher(m, Some(cr), rules_list);
             }
         }
 
@@ -4035,6 +4723,200 @@ impl VpnManager {
         }
     }
 
+    fn parse_reload_plan_value(v: &Value) -> ReloadPlanPreview {
+        let mode = v
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("restart_required")
+            .to_string();
+        let in_place = v
+            .get("in_place")
+            .and_then(Value::as_bool)
+            .unwrap_or(mode == "in_place" || mode == "noop");
+        let changed = v
+            .get("changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(mode != "noop");
+        let direct_proxy_changed = v
+            .get("direct_proxy_changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reasons = v
+            .get("reasons")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let changed_sections = v
+            .get("changed_sections")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        ReloadPlanPreview {
+            changed,
+            mode,
+            in_place,
+            direct_proxy_changed,
+            reasons,
+            changed_sections,
+        }
+    }
+
+    async fn query_reload_plan_for_config(
+        secret: &str,
+        running_cfg: &Value,
+        candidate_cfg: &Value,
+    ) -> ReloadPlanPreview {
+        let cfg_text = serde_json::to_string(candidate_cfg).unwrap_or_default();
+        let body = json!({ "payload": cfg_text }).to_string();
+        if let Ok((200, resp)) = clash_api_request(
+            API_PORT,
+            secret,
+            "POST",
+            "/tachyon/reload-plan",
+            Some(&body),
+        )
+        .await
+            && let Ok(doc) = serde_json::from_str::<Value>(&resp)
+        {
+            return Self::parse_reload_plan_value(&doc);
+        }
+        let changed = running_cfg != candidate_cfg;
+        let in_place = !changed || core_runtime::can_reload_in_place(running_cfg, candidate_cfg);
+        ReloadPlanPreview {
+            changed,
+            mode: if !changed {
+                "noop".to_string()
+            } else if in_place {
+                "in_place".to_string()
+            } else {
+                "restart_required".to_string()
+            },
+            in_place,
+            direct_proxy_changed: changed,
+            reasons: if in_place {
+                Vec::new()
+            } else {
+                vec!["requires_core_restart".to_string()]
+            },
+            changed_sections: Vec::new(),
+        }
+    }
+
+    pub async fn preview_reload_plan(
+        &self,
+        options_json: String,
+    ) -> Result<ReloadPlanPreview, String> {
+        let opts = ConnectOptions::parse(&options_json)?;
+        let (running_opt, suppress_fake_ip) = {
+            let guard = self.engine.lock().await;
+            let Some(eng) = guard.as_ref() else {
+                return Err("Ядро не запущено".to_string());
+            };
+            if eng.proxy_mode != opts.proxy_mode || eng.block_only != opts.block_only {
+                return Ok(ReloadPlanPreview {
+                    changed: true,
+                    mode: "restart_required".to_string(),
+                    in_place: false,
+                    direct_proxy_changed: true,
+                    reasons: vec!["tunnel_mode_changed".to_string()],
+                    changed_sections: vec!["inbounds".to_string()],
+                });
+            }
+            (eng.running_config.clone(), eng.suppress_fake_ip)
+        };
+        let (cfg_val, _) = self.build_config_with_fakeip_override(&opts, suppress_fake_ip)?;
+        Ok(Self::query_reload_plan_for_config(&self.secret, &running_opt, &cfg_val).await)
+    }
+
+    pub async fn get_clash_configs(&self) -> Result<(String, Vec<String>), String> {
+        let (status, body) = clash_api_request(API_PORT, &self.secret, "GET", "/configs", None)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("GET /configs HTTP {status}: {body}"));
+        }
+        let doc: Value = serde_json::from_str(&body).map_err(|e| format!("parse /configs: {e}"))?;
+        let mode = doc
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("rule")
+            .to_string();
+        let mode_list = doc
+            .get("mode-list")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["rule".into(), "global".into(), "direct".into()]);
+        Ok((mode, mode_list))
+    }
+
+    pub async fn set_clash_mode(&self, mode: &str) -> Result<String, String> {
+        let slug = sanitize_clash_mode_slug(mode)
+            .ok_or_else(|| format!("Некорректный режим clash_mode: {mode}"))?;
+        let body = json!({ "mode": slug }).to_string();
+        let (status, resp) =
+            clash_api_request(API_PORT, &self.secret, "PATCH", "/configs", Some(&body))
+                .await
+                .map_err(|e| e.to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("PATCH /configs HTTP {status}: {resp}"));
+        }
+        Ok(slug)
+    }
+
+    pub async fn get_tailscale_status(&self) -> Result<Value, String> {
+        let (status, body) = clash_api_request(API_PORT, &self.secret, "GET", "/tailscale", None)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("GET /tailscale HTTP {status}: {body}"));
+        }
+        serde_json::from_str::<Value>(&body).map_err(|e| format!("parse /tailscale: {e}"))
+    }
+
+    pub async fn ping_tailscale_peer(
+        &self,
+        tag: &str,
+        address: &str,
+        timeout_ms: u64,
+    ) -> Result<f64, String> {
+        let clean_tag = tag.trim();
+        let clean_addr = address.trim();
+        if clean_tag.is_empty() || clean_addr.is_empty() {
+            return Err("Не указан endpoint или адрес пира Tailscale".to_string());
+        }
+        let enc_tag = core_config::subscription::percent_encode_component(clean_tag);
+        let enc_addr = core_config::subscription::percent_encode_component(clean_addr);
+        let path = format!(
+            "/tailscale/{enc_tag}/ping?address={enc_addr}&timeout={}",
+            timeout_ms.clamp(200, 15000)
+        );
+        let (status, body) = clash_api_request(API_PORT, &self.secret, "GET", &path, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("GET {path} HTTP {status}: {body}"));
+        }
+        let doc: Value = serde_json::from_str(&body).map_err(|e| format!("parse ping: {e}"))?;
+        doc.get("latency")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "В ответе /tailscale/ping отсутствует latency".to_string())
+    }
+
     pub async fn connect(&self, options_json: String) {
         let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let opts = match ConnectOptions::parse(&options_json) {
@@ -4053,7 +4935,7 @@ impl VpnManager {
 
         let cfg_path = self.data_dir.join("config.json");
 
-        // Try fast in-place hot reload if already running in the same mode and rulesets exist
+        // Try fast in-place hot reload if already running in the same mode and reload-plan confirms in_place
         let can_hot_reload = {
             let guard = self.engine.lock().await;
             guard.as_ref().is_some_and(|e| {
@@ -4084,63 +4966,97 @@ impl VpnManager {
                             return;
                         }
                     };
-                let cfg_text = serde_json::to_string_pretty(&cfg_val).unwrap_or_default();
-                let _ = write_private_file(&cfg_path, cfg_text.as_bytes());
+                let plan =
+                    Self::query_reload_plan_for_config(&self.secret, &eng.running_config, &cfg_val)
+                        .await;
 
-                let mut reloaded = false;
-                if let Some(bx) = eng.in_proc.as_mut() {
-                    if bx.reload_in_place(&cfg_val).await.is_ok() {
-                        reloaded = true;
-                    }
-                } else if eng.linux_helper {
-                    #[cfg(target_os = "linux")]
-                    {
-                        let cfg_c = cfg_path.clone();
-                        reloaded = tokio::task::spawn_blocking(move || {
-                            linux_helper::reload_tunnel(&cfg_c)
-                        })
-                        .await
-                        .unwrap_or(false);
-                    }
-                } else if eng.worker.is_some() || eng.worker_pid.is_some() || eng.macos_helper {
-                    let body = json!({ "path": cfg_path.to_string_lossy() }).to_string();
-                    if let Ok((status, _)) = clash_api_request(
-                        API_PORT,
-                        &self.secret,
-                        "PUT",
-                        "/configs?force=true",
-                        Some(&body),
-                    )
-                    .await
-                    {
-                        reloaded = (200..300).contains(&status);
-                    }
-                }
-
-                if reloaded {
-                    let _ =
-                        clash_api_request(API_PORT, &self.secret, "DELETE", "/connections", None)
-                            .await;
-                    let _ = clash_api_request(
-                        API_PORT,
-                        &self.secret,
-                        "POST",
-                        "/tachyon/dns/flush",
-                        None,
-                    )
-                    .await;
+                if plan.mode == "noop" || !plan.changed {
                     let prev_has_node = eng.has_node;
                     eng.running_config = cfg_val;
                     eng.has_node = has_node;
-                    flush_os_dns();
                     if prev_has_node != has_node {
                         self.start_stats_loop(has_node);
                     }
-                    self.emit_vpn(json!({ "state": "switched" }));
+                    self.emit_vpn(json!({
+                        "state": "switched",
+                        "reloadMode": "noop",
+                        "inPlace": true
+                    }));
                     drop(guard);
                     drop(_life);
-                    self.spawn_stub_ruleset_backfill(&opts, my_gen);
                     return;
+                }
+
+                if plan.in_place {
+                    let cfg_text = serde_json::to_string_pretty(&cfg_val).unwrap_or_default();
+                    let _ = write_private_file(&cfg_path, cfg_text.as_bytes());
+
+                    let mut reloaded = false;
+                    if let Some(bx) = eng.in_proc.as_mut() {
+                        if bx.reload_in_place(&cfg_val).await.is_ok() {
+                            reloaded = true;
+                        }
+                    } else if eng.linux_helper {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let cfg_c = cfg_path.clone();
+                            reloaded = tokio::task::spawn_blocking(move || {
+                                linux_helper::reload_tunnel(&cfg_c)
+                            })
+                            .await
+                            .unwrap_or(false);
+                        }
+                    } else if eng.worker.is_some() || eng.worker_pid.is_some() || eng.macos_helper {
+                        let body = json!({ "path": cfg_path.to_string_lossy() }).to_string();
+                        if let Ok((status, _)) = clash_api_request(
+                            API_PORT,
+                            &self.secret,
+                            "PUT",
+                            "/configs?force=true",
+                            Some(&body),
+                        )
+                        .await
+                        {
+                            reloaded = (200..300).contains(&status);
+                        }
+                    }
+
+                    if reloaded {
+                        if plan.direct_proxy_changed {
+                            let _ = clash_api_request(
+                                API_PORT,
+                                &self.secret,
+                                "DELETE",
+                                "/connections",
+                                None,
+                            )
+                            .await;
+                        }
+                        let _ = clash_api_request(
+                            API_PORT,
+                            &self.secret,
+                            "POST",
+                            "/tachyon/dns/flush",
+                            None,
+                        )
+                        .await;
+                        let prev_has_node = eng.has_node;
+                        eng.running_config = cfg_val;
+                        eng.has_node = has_node;
+                        flush_os_dns();
+                        if prev_has_node != has_node {
+                            self.start_stats_loop(has_node);
+                        }
+                        self.emit_vpn(json!({
+                            "state": "switched",
+                            "reloadMode": plan.mode,
+                            "inPlace": true
+                        }));
+                        drop(guard);
+                        drop(_life);
+                        self.spawn_stub_ruleset_backfill(&opts, my_gen);
+                        return;
+                    }
                 }
             }
         }
@@ -4376,6 +5292,7 @@ impl VpnManager {
     pub async fn disconnect(&self) {
         self.connect_gen.fetch_add(1, Ordering::AcqRel);
         self.stop_stats_loop();
+        self.stop_logs_ws();
         let _life = self.lifecycle_lock.lock().await;
         let mut was_proxy = false;
         {
@@ -4406,112 +5323,266 @@ impl VpnManager {
         }
     }
 
-    fn start_stats_loop(&self, has_node: bool) {
-        self.stop_stats_loop();
-        let (tx, mut rx) = tokio::sync::watch::channel(false);
-        *self.stats_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    pub fn stop_logs_ws(&self) {
+        if let Some(tx) = self
+            .logs_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(true);
+        }
+    }
 
+    pub fn start_logs_ws(&self, level: &str) {
+        self.stop_logs_ws();
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        *self.logs_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+        let ws_level = match level.trim().to_ascii_lowercase().as_str() {
+            "warn" | "warning" => "warning",
+            "error" => "error",
+            "info" => "info",
+            _ => "debug",
+        };
+        let path = format!("/logs?level={ws_level}");
         let secret = self.secret.clone();
         let send_js = self.send_js.clone();
-        let mut rx_delay = rx.clone();
-        let secret_delay = secret.clone();
-        let send_js_delay = send_js.clone();
-
         tokio::spawn(async move {
-            let mut last_down = 0u64;
-            let mut last_up = 0u64;
-            let mut last_sample = Instant::now();
-
             loop {
                 if *rx.borrow() {
                     break;
                 }
-                let conn_res = tokio::select! {
-                    _ = rx.changed() => break,
-                    r = clash_api_request(API_PORT, &secret, "GET", "/connections", None) => r,
-                };
-                if *rx.borrow() {
+                match ClashWsStream::connect(API_PORT, &secret, &path).await {
+                    Ok(mut ws) => {
+                        (send_js)("log:ws:connected".to_string());
+                        while !*rx.borrow() {
+                            let frame = tokio::select! {
+                                _ = rx.changed() => break,
+                                f = ws.next_text_frame(Duration::from_secs(30)) => f,
+                            };
+                            match frame {
+                                Ok(Some(text)) => {
+                                    (send_js)(format!("log:ws:frame:{text}"));
+                                }
+                                Ok(None) => break,
+                                Err(e) if e == "ws frame read timeout" => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::select! {
+                            _ = rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn build_balancer_payload(pdoc: &Value) -> Option<Value> {
+        if pdoc.get("type").and_then(Value::as_str) == Some("URLTest")
+            || pdoc.get("telemetry").is_some()
+        {
+            let now_tag = pdoc
+                .get("now")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let mode_str = pdoc
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("stability")
+                .to_string();
+            let telemetry = pdoc.get("telemetry").cloned().unwrap_or_else(|| json!({}));
+            let all = pdoc.get("all").cloned().unwrap_or_else(|| json!([]));
+            let rtt = telemetry
+                .get(&now_tag)
+                .and_then(|t| t.get("rtt_ms"))
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms > 0);
+            Some(json!({
+                "ping": rtt,
+                "balancer": {
+                    "tag": "PROXY",
+                    "now": now_tag,
+                    "mode": mode_str,
+                    "all": all,
+                    "telemetry": telemetry
+                }
+            }))
+        } else {
+            None
+        }
+    }
+
+    fn start_stats_loop(&self, has_node: bool) {
+        self.stop_stats_loop();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *self.stats_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+        self.live_totals.0.store(0, Ordering::Relaxed);
+        self.live_totals.1.store(0, Ordering::Relaxed);
+
+        let secret = self.secret.clone();
+        let send_js = self.send_js.clone();
+        let live_totals = self.live_totals.clone();
+        let cached_balancer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+        let mut rx_traffic = rx.clone();
+        let secret_traffic = secret.clone();
+        let send_js_traffic = send_js.clone();
+        let totals_traffic = live_totals.clone();
+        let bal_traffic = cached_balancer.clone();
+
+        // WS /traffic: поток скорости rx/tx без поллинга /connections.
+        tokio::spawn(async move {
+            loop {
+                if *rx_traffic.borrow() {
                     break;
                 }
-                if let Ok((200, body)) = conn_res
-                    && let Ok(doc) = serde_json::from_str::<Value>(&body)
-                {
-                    let down_total = doc
-                        .get("downloadTotal")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let up_total = doc.get("uploadTotal").and_then(Value::as_u64).unwrap_or(0);
-                    let dt = last_sample.elapsed().as_secs_f64().max(0.2);
-                    let down_rate = if last_down == 0 {
-                        0
-                    } else {
-                        ((down_total.saturating_sub(last_down)) as f64 / dt) as u64
-                    };
-                    let up_rate = if last_up == 0 {
-                        0
-                    } else {
-                        ((up_total.saturating_sub(last_up)) as f64 / dt) as u64
-                    };
-                    last_down = down_total;
-                    last_up = up_total;
-                    last_sample = Instant::now();
-
-                    let mut msg = json!({
-                        "state": "connected",
-                        "down": down_rate,
-                        "up": up_rate,
-                        "totalDown": down_total,
-                        "totalUp": up_total
-                    });
-                    let proxy_res = tokio::select! {
-                        _ = rx.changed() => break,
-                        r = clash_api_request(API_PORT, &secret, "GET", "/proxies/PROXY", None) => r,
-                    };
-                    if let Ok((200, pbody)) = proxy_res
-                        && let Ok(pdoc) = serde_json::from_str::<Value>(&pbody)
-                        && (pdoc.get("type").and_then(Value::as_str) == Some("URLTest")
-                            || pdoc.get("telemetry").is_some())
-                    {
-                        let now_tag = pdoc
-                            .get("now")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let mode_str = pdoc
-                            .get("mode")
-                            .and_then(Value::as_str)
-                            .unwrap_or("stability")
-                            .to_string();
-                        let telemetry = pdoc.get("telemetry").cloned().unwrap_or_else(|| json!({}));
-                        let all = pdoc.get("all").cloned().unwrap_or_else(|| json!([]));
-                        if let Some(active_rtt) = telemetry
-                            .get(&now_tag)
-                            .and_then(|t| t.get("rtt_ms"))
-                            .and_then(Value::as_u64)
-                            .filter(|&ms| ms > 0)
-                        {
-                            msg["ping"] = json!(active_rtt);
+                match ClashWsStream::connect(API_PORT, &secret_traffic, "/traffic").await {
+                    Ok(mut ws) => {
+                        while !*rx_traffic.borrow() {
+                            let frame = tokio::select! {
+                                _ = rx_traffic.changed() => break,
+                                f = ws.next_text_frame(Duration::from_secs(5)) => f,
+                            };
+                            match frame {
+                                Ok(Some(text)) => {
+                                    if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                                        let up_rate =
+                                            doc.get("up").and_then(Value::as_u64).unwrap_or(0);
+                                        let down_rate =
+                                            doc.get("down").and_then(Value::as_u64).unwrap_or(0);
+                                        let down_total = totals_traffic.0.load(Ordering::Relaxed);
+                                        let up_total = totals_traffic.1.load(Ordering::Relaxed);
+                                        let mut msg = json!({
+                                            "state": "connected",
+                                            "down": down_rate,
+                                            "up": up_rate,
+                                            "totalDown": down_total,
+                                            "totalUp": up_total
+                                        });
+                                        if let Ok(g) = bal_traffic.lock()
+                                            && let Some(ref b) = *g
+                                        {
+                                            if let Some(p) = b.get("ping").and_then(Value::as_u64) {
+                                                msg["ping"] = json!(p);
+                                            }
+                                            if let Some(bal) = b.get("balancer") {
+                                                msg["balancer"] = bal.clone();
+                                            }
+                                        }
+                                        if *rx_traffic.borrow() {
+                                            break;
+                                        }
+                                        (send_js_traffic)(format!("vpn:{msg}"));
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) if e == "ws frame read timeout" => continue,
+                                Err(_) => break,
+                            }
                         }
-                        msg["balancer"] = json!({
-                            "tag": "PROXY",
-                            "now": now_tag,
-                            "mode": mode_str,
-                            "all": all,
-                            "telemetry": telemetry
-                        });
                     }
-                    if *rx.borrow() {
-                        break;
+                    Err(_) => {
+                        tokio::select! {
+                            _ = rx_traffic.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
                     }
-                    (send_js)(format!("vpn:{msg}"));
-                }
-                tokio::select! {
-                    _ = rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
         });
 
+        let mut rx_conns = rx.clone();
+        let secret_conns = secret.clone();
+        let send_js_conns = send_js.clone();
+        let totals_conns = live_totals;
+
+        // WS /connections?interval=1000: поток активных соединений и общих счётчиков.
+        tokio::spawn(async move {
+            loop {
+                if *rx_conns.borrow() {
+                    break;
+                }
+                match ClashWsStream::connect(API_PORT, &secret_conns, "/connections?interval=1000")
+                    .await
+                {
+                    Ok(mut ws) => {
+                        while !*rx_conns.borrow() {
+                            let frame = tokio::select! {
+                                _ = rx_conns.changed() => break,
+                                f = ws.next_text_frame(Duration::from_secs(6)) => f,
+                            };
+                            match frame {
+                                Ok(Some(text)) => {
+                                    if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                                        let down_total = doc
+                                            .get("downloadTotal")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        let up_total = doc
+                                            .get("uploadTotal")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        totals_conns.0.store(down_total, Ordering::Relaxed);
+                                        totals_conns.1.store(up_total, Ordering::Relaxed);
+                                        let formatted = Self::format_connections_snapshot(&doc);
+                                        if *rx_conns.borrow() {
+                                            break;
+                                        }
+                                        (send_js_conns)(format!("conn:data:{formatted}"));
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) if e == "ws frame read timeout" => continue,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::select! {
+                            _ = rx_conns.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(700)) => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut rx_proxy = rx.clone();
+        let secret_proxy = secret.clone();
+        let bal_proxy = cached_balancer;
+        tokio::spawn(async move {
+            loop {
+                if *rx_proxy.borrow() {
+                    break;
+                }
+                let proxy_res = tokio::select! {
+                    _ = rx_proxy.changed() => break,
+                    r = clash_api_request(API_PORT, &secret_proxy, "GET", "/proxies/PROXY", None) => r,
+                };
+                if let Ok((200, pbody)) = proxy_res
+                    && let Ok(pdoc) = serde_json::from_str::<Value>(&pbody)
+                    && let Some(parsed_bal) = Self::build_balancer_payload(&pdoc)
+                    && let Ok(mut g) = bal_proxy.lock()
+                {
+                    *g = Some(parsed_bal);
+                }
+                tokio::select! {
+                    _ = rx_proxy.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                }
+            }
+        });
+
+        let mut rx_delay = rx;
+        let secret_delay = secret;
+        let send_js_delay = send_js;
         tokio::spawn(async move {
             let mut stall_strikes: u8 = 0;
             loop {
@@ -4776,15 +5847,7 @@ impl VpnManager {
         )
     }
 
-    pub async fn get_connections_json(&self) -> String {
-        let Ok((200, body)) =
-            clash_api_request(API_PORT, &self.secret, "GET", "/connections", None).await
-        else {
-            return "{\"conns\":[],\"down\":0,\"up\":0}".to_string();
-        };
-        let Ok(doc) = serde_json::from_str::<Value>(&body) else {
-            return "{\"conns\":[],\"down\":0,\"up\":0}".to_string();
-        };
+    pub fn format_connections_snapshot(doc: &Value) -> String {
         let down = doc
             .get("downloadTotal")
             .and_then(Value::as_u64)
@@ -4855,6 +5918,18 @@ impl VpnManager {
             "conns": conns
         })
         .to_string()
+    }
+
+    pub async fn get_connections_json(&self) -> String {
+        let Ok((200, body)) =
+            clash_api_request(API_PORT, &self.secret, "GET", "/connections", None).await
+        else {
+            return "{\"conns\":[],\"down\":0,\"up\":0}".to_string();
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&body) else {
+            return "{\"conns\":[],\"down\":0,\"up\":0}".to_string();
+        };
+        Self::format_connections_snapshot(&doc)
     }
 
     pub async fn close_connection(&self, cid: Option<&str>) {
@@ -11991,7 +13066,7 @@ mod tests {
             rule_type: "domain".to_string(),
             value: "cloudfront.net".to_string(),
             action: "desync".to_string(),
-            time_window: String::new(),
+            ..Default::default()
         });
 
         let payload_on = st.build_connect_payload(None);
@@ -12186,7 +13261,9 @@ mod tests {
             "type": "openvpn",
             "server": "198.51.100.5",
             "server_port": 1194,
-            "tls": { "enabled": true }
+            "tls": {
+                "certificate": "-----BEGIN CERTIFICATE-----\nMIIBRjCB7qADAgECAhQH9Vr8fWuip/rOWYKeozPEichRSjAKBggqhkjOPQQDAjAU\nMRIwEAYDVQQDDAlsb2NhbGhvc3QwHhcNMjYwOTIyMTkwNDM5WhcNMzYwOTIwMTkw\nNDM5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMB\nBwNCAASd8JJPvCrfrRP7JOZcbn30AzTYmfpgN0WxquuVIPbMbFMYARGvmSUHh+DE\nu3KR+CHCkJRurp4b+cbQn14M+ZVmox4wHDAaBgNVHREEEzARgglsb2NhbGhvc3SH\nBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgfwHG/s+ea0AknE0TTE0cpJlngSFUMWsN\nk3fPLif9HHYCICbBbJOH0nhIxC50+OHBGLQpy2R50rct6tQ+lv7eWCnh\n-----END CERTIFICATE-----\n"
+            }
         });
         let (ovpn_ep, ovpn_val, _) = VpnManager::prepare_parsed_node(
             &encode_inline_node_uri(&ovpn_node),
@@ -12247,20 +13324,21 @@ mod tests {
                     value: "^.*\\.internal\\.example$".to_string(),
                     action: "direct".to_string(),
                     time_window: "mon-fri 09:00-18:00".to_string(),
+                    ..Default::default()
                 },
                 crate::state::CustomRule {
                     id: "r2".to_string(),
                     rule_type: "port".to_string(),
                     value: "8000-8080".to_string(),
                     action: "vpn".to_string(),
-                    time_window: String::new(),
+                    ..Default::default()
                 },
                 crate::state::CustomRule {
                     id: "r3".to_string(),
                     rule_type: "process".to_string(),
                     value: r"C:\Apps\tool.exe".to_string(),
                     action: "direct".to_string(),
-                    time_window: String::new(),
+                    ..Default::default()
                 },
             ];
 
@@ -12742,7 +13820,7 @@ mod tests {
             rule_type: "cidr".to_string(),
             value: "2001:db8::1".to_string(),
             action: "direct".to_string(),
-            time_window: String::new(),
+            ..Default::default()
         });
         let opts = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
         let (cfg, _) = mgr.build_config(&opts).expect("build_config ipv6 cidr");
@@ -12946,7 +14024,7 @@ IPv4 network interface information\n\
             rule_type: "domain".to_string(),
             value: "custom-site.org".to_string(),
             action: "NODE_srv-de".to_string(),
-            time_window: String::new(),
+            ..Default::default()
         });
 
         let opts = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
@@ -13390,7 +14468,10 @@ Endpoint = 198.51.100.1:51820\n";
             "russia_outside",
             "ru_banks_gov",
         ] {
-            assert!(is_priority_direct_ru_list(id), "{id} must be priority direct");
+            assert!(
+                is_priority_direct_ru_list(id),
+                "{id} must be priority direct"
+            );
         }
         for id in ["ru_domains", "kz_inside", "os_updates_cdn", "openai"] {
             assert!(
@@ -13398,5 +14479,365 @@ Endpoint = 198.51.100.1:51820\n";
                 "{id} must not be priority direct"
             );
         }
+    }
+
+    #[test]
+    fn tdlt_catalog_parsing_and_verified_delta_apply_and_fallback() {
+        use core_runtime::route::mmap_set::RuleSetCompiler;
+        use core_runtime::route::mmap_set::delta::OP_ADD_DOMAIN;
+        use sha2::{Digest, Sha256};
+
+        let mut base_c = RuleSetCompiler::new();
+        for idx in 0..16 {
+            base_c.add_domain(&format!("host-{idx}.alpha.example"));
+        }
+        base_c.add_suffix("beta.example");
+        let base_trs = base_c.finish();
+        assert!(base_trs.len() > 96);
+        assert_eq!(&base_trs[0..4], b"TSRS");
+
+        let mut target_c = RuleSetCompiler::new();
+        for idx in 0..16 {
+            target_c.add_domain(&format!("host-{idx}.alpha.example"));
+        }
+        target_c.add_suffix("beta.example");
+        target_c.add_domain("gamma.example");
+        let target_trs = target_c.finish();
+
+        let base_sha_raw: [u8; 32] = Sha256::digest(&base_trs).into();
+        let target_sha_raw: [u8; 32] = Sha256::digest(&target_trs).into();
+        let base_hex = VpnManager::sha256_hex(&base_trs);
+        let target_hex = VpnManager::sha256_hex(&target_trs);
+
+        let mut patch = Vec::new();
+        patch.extend_from_slice(b"TDLT");
+        patch.extend_from_slice(&1u32.to_le_bytes());
+        patch.extend_from_slice(&base_sha_raw);
+        patch.extend_from_slice(&target_sha_raw);
+        patch.push(OP_ADD_DOMAIN);
+        let added = b"gamma.example";
+        patch.extend_from_slice(&(added.len() as u16).to_le_bytes());
+        patch.extend_from_slice(added);
+        let patch_hex = VpnManager::sha256_hex(&patch);
+
+        let catalog_json = json!({
+            "schema_version": 1,
+            "lists": [
+                {
+                    "id": "openai",
+                    "files": {
+                        "trs": "tachyon/openai.trs",
+                        "trs_delta": "tachyon/openai.trs.delta"
+                    },
+                    "sha256_trs": target_hex,
+                    "base_sha256_trs_delta": base_hex,
+                    "sha256_trs_delta": patch_hex
+                }
+            ]
+        });
+        let entries =
+            parse_lists_catalog(catalog_json.to_string().as_bytes()).expect("catalog should parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "openai");
+        assert_eq!(entries[0].trs_delta_rel, "tachyon/openai.trs.delta");
+        assert_eq!(entries[0].base_sha256_trs_delta, base_hex);
+        assert_eq!(entries[0].sha256_trs, target_hex);
+
+        let rebuilt = VpnManager::apply_tdlt_delta_verified(
+            &base_trs,
+            &patch,
+            Some(&entries[0].base_sha256_trs_delta),
+            Some(&entries[0].sha256_trs),
+        )
+        .expect("verified TDLT apply must succeed");
+        assert_eq!(VpnManager::sha256_hex(&rebuilt), target_hex);
+
+        let mismatch_err = VpnManager::apply_tdlt_delta_verified(
+            &base_trs,
+            &patch,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            Some(&target_hex),
+        )
+        .unwrap_err();
+        assert!(mismatch_err.contains("base sha256 mismatch"));
+
+        let bad_magic_err =
+            VpnManager::apply_tdlt_delta_verified(&base_trs, b"NOPE_SHORT", None, None)
+                .unwrap_err();
+        assert!(bad_magic_err.contains("TDLT"));
+    }
+
+    #[test]
+    fn dns_optimistic_stale_rdrc_match_response_split_dns_and_rules_validate() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        let mut st = crate::state::PersistedState::default();
+        st.vpn_prefs.route = "selective".to_string();
+        st.vpn_prefs.dns_optimistic = true;
+        st.vpn_prefs.dns_serve_stale = true;
+        st.vpn_prefs.cache_store_rdrc = true;
+        st.vpn_prefs.dns_match_response_fallback = true;
+        st.vpn_prefs.dns_response_spoof_ips = vec!["127.0.0.1/32".to_string()];
+        st.vpn_prefs.dns_corp_domains =
+            vec!["corp.local".to_string(), "intranet.local".to_string()];
+        st.vpn_prefs.clash_mode = "gaming".to_string();
+        st.vpn_prefs.custom_clash_modes = vec!["work".to_string()];
+
+        let ts_node = json!({
+            "type": "tailscale",
+            "control_url": "https://controlplane.tailscale.com",
+            "auth_key": "tskey-auth-dummy"
+        });
+        let ovpn_node = json!({
+            "type": "openvpn",
+            "server": "198.51.100.5",
+            "server_port": 1194,
+            "tls": {
+                "certificate": "-----BEGIN CERTIFICATE-----\nMIIBRjCB7qADAgECAhQH9Vr8fWuip/rOWYKeozPEichRSjAKBggqhkjOPQQDAjAU\nMRIwEAYDVQQDDAlsb2NhbGhvc3QwHhcNMjYwOTIyMTkwNDM5WhcNMzYwOTIwMTkw\nNDM5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMB\nBwNCAASd8JJPvCrfrRP7JOZcbn30AzTYmfpgN0WxquuVIPbMbFMYARGvmSUHh+DE\nu3KR+CHCkJRurp4b+cbQn14M+ZVmox4wHDAaBgNVHREEEzARgglsb2NhbGhvc3SH\nBH8AAAEwCgYIKoZIzj0EAwIDRwAwRAIgfwHG/s+ea0AknE0TTE0cpJlngSFUMWsN\nk3fPLif9HHYCICbBbJOH0nhIxC50+OHBGLQpy2R50rct6tQ+lv7eWCnh\n-----END CERTIFICATE-----\n"
+            }
+        });
+
+        st.servers.push(crate::state::ServerNode {
+            id: "srv-main".to_string(),
+            name: "Main VLESS".to_string(),
+            country: "nl".to_string(),
+            vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&type=tcp&sni=example.com#Main".to_string(),
+            sub_id: None,
+            is_balancer: false,
+            balancer_mode: None,
+            member_count: None,
+            ping_ms: None,
+            ping_at: None,
+            alive: None,
+        });
+        st.servers.push(crate::state::ServerNode {
+            id: "srv-ts".to_string(),
+            name: "TS Mesh".to_string(),
+            country: "xx".to_string(),
+            vless: encode_inline_node_uri(&ts_node),
+            sub_id: None,
+            is_balancer: false,
+            balancer_mode: None,
+            member_count: None,
+            ping_ms: None,
+            ping_at: None,
+            alive: None,
+        });
+        st.servers.push(crate::state::ServerNode {
+            id: "srv-ovpn".to_string(),
+            name: "Corp OVPN".to_string(),
+            country: "xx".to_string(),
+            vless: encode_inline_node_uri(&ovpn_node),
+            sub_id: None,
+            is_balancer: false,
+            balancer_mode: None,
+            member_count: None,
+            ping_ms: None,
+            ping_at: None,
+            alive: None,
+        });
+        st.servers.push(crate::state::ServerNode {
+            id: "srv-oc".to_string(),
+            name: "Corp GP".to_string(),
+            country: "xx".to_string(),
+            vless: "openconnect://webvpn%3D1@198.51.100.6:443?flavor=globalprotect#CorpGP"
+                .to_string(),
+            sub_id: None,
+            is_balancer: false,
+            balancer_mode: None,
+            member_count: None,
+            ping_ms: None,
+            ping_at: None,
+            alive: None,
+        });
+        st.active_id = "srv-main".to_string();
+
+        st.custom_rules.push(crate::state::CustomRule {
+            id: "r-ts".to_string(),
+            rule_type: "cidr".to_string(),
+            value: "100.64.0.0/10".to_string(),
+            action: "NODE_srv-ts".to_string(),
+            ..Default::default()
+        });
+        st.custom_rules.push(crate::state::CustomRule {
+            id: "r-ovpn".to_string(),
+            rule_type: "domain".to_string(),
+            value: "portal.corp.local".to_string(),
+            action: "NODE_srv-ovpn".to_string(),
+            ..Default::default()
+        });
+        st.custom_rules.push(crate::state::CustomRule {
+            id: "r-oc".to_string(),
+            rule_type: "domain".to_string(),
+            value: "api.corp.local".to_string(),
+            action: "NODE_srv-oc".to_string(),
+            clash_mode: "work".to_string(),
+            override_address: "10.10.0.5".to_string(),
+            override_port: Some(8443),
+            udp_timeout: "45s".to_string(),
+            ..Default::default()
+        });
+        st.custom_rules.push(crate::state::CustomRule {
+            id: "r-game".to_string(),
+            rule_type: "process_path_regex".to_string(),
+            value: "Steam/steamapps/common/.*".to_string(),
+            action: "direct".to_string(),
+            clash_mode: "gaming".to_string(),
+            ..Default::default()
+        });
+
+        let opts = ConnectOptions::parse(&st.build_connect_payload(None)).expect("parse options");
+        let (cfg, has_node) = mgr.build_config(&opts).expect("build_config");
+        assert!(has_node);
+
+        let cfg_str = serde_json::to_string(&cfg).expect("serialize config");
+        core_config::check_str(&cfg_str)
+            .unwrap_or_else(|e| panic!("core_config::check_str failed: {e}\nconfig={cfg_str}"));
+
+        assert_eq!(cfg["dns"]["optimistic"], json!(true));
+        assert_eq!(cfg["dns"]["serve_stale"], json!(true));
+        assert_eq!(cfg["experimental"]["cache_file"]["store_rdrc"], json!(true));
+        assert_eq!(
+            cfg["experimental"]["clash_api"]["default_mode"],
+            json!("gaming")
+        );
+
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        assert!(
+            dns_servers
+                .iter()
+                .any(|s| s["type"] == "openvpn" && s["accept_default_resolvers"] == json!(true))
+        );
+        assert!(
+            dns_servers
+                .iter()
+                .any(|s| s["type"] == "openconnect" && s["accept_default_resolvers"] == json!(true))
+        );
+        assert!(dns_servers.iter().any(|s| s["type"] == "tailscale"));
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| {
+            r["domain_suffix"] == json!(["corp.local", "intranet.local"])
+                && r["server"] == json!("dns_ep_NODE_SRV-OVPN")
+        }));
+        assert!(dns_rules.iter().any(|r| {
+            r["preferred_by"] == json!(["NODE_SRV-TS"])
+                && r["server"] == json!("dns_ep_NODE_SRV-TS")
+        }));
+        assert!(
+            dns_rules
+                .iter()
+                .any(|r| r["action"] == "evaluate" && r["server"] == "dns_direct")
+        );
+        assert!(dns_rules.iter().any(|r| {
+            r["match_response"] == json!(true)
+                && r["response_rcode"] == json!(["NXDOMAIN", "SERVFAIL"])
+                && r["server"] == "dns_remote"
+        }));
+        assert!(dns_rules.iter().any(|r| {
+            r["match_response"] == json!(true)
+                && r["ip_cidr"] == json!(["127.0.0.1/32"])
+                && r["server"] == "dns_remote"
+        }));
+
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert!(outbounds.iter().any(|o| {
+            o["tag"] == "NODE_SRV-OC"
+                && o["type"] == "openconnect"
+                && o["flavor"] == "globalprotect"
+        }));
+        let endpoints = cfg["endpoints"].as_array().unwrap();
+        assert!(endpoints.iter().any(|e| e["type"] == "openvpn-client"));
+        assert!(endpoints.iter().any(|e| e["type"] == "tailscale"));
+
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().any(|r| {
+            r["process_path_regex"] == json!(["Steam/steamapps/common/.*"])
+                && r["clash_mode"] == "gaming"
+                && r["outbound"] == "direct"
+        }));
+        assert!(route_rules.iter().any(|r| {
+            r["domain_suffix"] == json!(["api.corp.local"])
+                && r["clash_mode"] == "work"
+                && r["outbound"] == "NODE_SRV-OC"
+                && r["override_address"] == "10.10.0.5"
+                && r["override_port"] == json!(8443)
+                && r["udp_timeout"] == "45s"
+        }));
+    }
+
+    #[test]
+    fn reload_plan_preview_and_clash_mode_and_connections_snapshot() {
+        assert_eq!(sanitize_clash_mode_slug(" Gaming "), Some("gaming".into()));
+        assert_eq!(
+            sanitize_clash_mode_slug("work_vpn-1"),
+            Some("work_vpn-1".into())
+        );
+        assert_eq!(sanitize_clash_mode_slug("bad space"), None);
+        assert_eq!(normalize_duration_str("45"), Some("45s".into()));
+        assert_eq!(normalize_duration_str("2M"), Some("2m".into()));
+
+        let parsed_plan = VpnManager::parse_reload_plan_value(&json!({
+            "changed": true,
+            "mode": "in_place",
+            "in_place": true,
+            "direct_proxy_changed": false,
+            "reasons": [],
+            "changed_sections": ["route"]
+        }));
+        assert!(parsed_plan.changed);
+        assert!(parsed_plan.in_place);
+        assert!(!parsed_plan.direct_proxy_changed);
+        assert_eq!(parsed_plan.changed_sections, vec!["route"]);
+
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        let mut st = crate::state::PersistedState::default();
+        st.servers.push(crate::state::ServerNode {
+            id: "srv-1".to_string(),
+            name: "NL".to_string(),
+            country: "nl".to_string(),
+            vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&type=tcp&sni=example.com#NL".to_string(),
+            sub_id: None,
+            is_balancer: false,
+            balancer_mode: None,
+            member_count: None,
+            ping_ms: None,
+            ping_at: None,
+            alive: None,
+        });
+        st.active_id = "srv-1".to_string();
+
+        let opts_a = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
+        let (cfg_a, _) = mgr.build_config(&opts_a).unwrap();
+
+        st.custom_rules.push(crate::state::CustomRule {
+            id: "r1".to_string(),
+            rule_type: "domain".to_string(),
+            value: "example.org".to_string(),
+            action: "direct".to_string(),
+            ..Default::default()
+        });
+        let opts_b = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
+        let (cfg_b, _) = mgr.build_config(&opts_b).unwrap();
+        assert!(core_runtime::can_reload_in_place(&cfg_a, &cfg_b));
+
+        let snap = VpnManager::format_connections_snapshot(&json!({
+            "downloadTotal": 1234,
+            "uploadTotal": 567,
+            "connections": [
+                {
+                    "id": "c1",
+                    "metadata": { "host": "example.org", "destinationPort": "443", "network": "tcp" },
+                    "upload": 100,
+                    "download": 200,
+                    "chains": ["PROXY"],
+                    "rule": "domain_suffix"
+                }
+            ]
+        }));
+        let parsed: Value = serde_json::from_str(&snap).unwrap();
+        assert_eq!(parsed["down"], json!(1234));
+        assert_eq!(parsed["up"], json!(567));
+        assert_eq!(parsed["conns"][0]["host"], json!("example.org"));
+        assert_eq!(parsed["conns"][0]["port"], json!("443"));
     }
 }

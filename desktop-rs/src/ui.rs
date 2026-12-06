@@ -65,6 +65,7 @@ pub enum ModalKind {
     RenameNode,
     CommandPalette,
     QrExport,
+    AddOpenConnect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,15 +156,15 @@ pub struct UpdateBanner {
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-struct LayoutMetrics {
-    width: f32,
-    height: f32,
-    avail_w: f32,
-    narrow: bool,
-    compact: bool,
-    short: bool,
-    wide: bool,
-    is_maximized: bool,
+pub(crate) struct LayoutMetrics {
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) avail_w: f32,
+    pub(crate) narrow: bool,
+    pub(crate) compact: bool,
+    pub(crate) short: bool,
+    pub(crate) wide: bool,
+    pub(crate) is_maximized: bool,
 }
 
 fn adaptive_card_width(avail: f32, min_card: f32, max_cols: usize, gap: f32) -> f32 {
@@ -210,6 +211,17 @@ pub struct TachyonApp {
     pub dns_override_input_state: Entity<InputState>,
     pub desync_prof_name_input_state: Entity<InputState>,
     pub app_strat_proc_input_state: Entity<InputState>,
+    pub custom_rule_override_addr_input: Entity<InputState>,
+    pub custom_rule_override_port_input: Entity<InputState>,
+    pub custom_rule_udp_timeout_input: Entity<InputState>,
+    pub custom_clash_mode_input: Entity<InputState>,
+    pub dns_spoof_ips_input_state: Entity<InputState>,
+    pub dns_corp_domains_input_state: Entity<InputState>,
+    pub oc_server_input: Entity<InputState>,
+    pub oc_user_input: Entity<InputState>,
+    pub oc_pass_input: Entity<InputState>,
+    pub oc_cookie_input: Entity<InputState>,
+    pub oc_name_input: Entity<InputState>,
     pub command_palette_query: String,
     pub qr_modal_title: String,
     pub qr_modal_payload: String,
@@ -272,6 +284,15 @@ pub struct TachyonApp {
     pub custom_rule_value: String,
     pub custom_rule_action: String,
     pub custom_rule_time_window: String,
+    pub custom_rule_clash_mode: String,
+    pub clash_mode_list: Vec<String>,
+    pub reload_plan_preview: Option<crate::vpn::ReloadPlanPreview>,
+    pub reload_plan_busy: bool,
+    pub tailscale_status: Option<Value>,
+    pub tailscale_status_busy: bool,
+    pub tailscale_ping_results: std::collections::HashMap<String, Result<f64, String>>,
+    pub tailscale_ping_busy: HashSet<String>,
+    pub oc_flavor: String,
     pub collapsed_countries: HashSet<String>,
 
     // Diagnostics & Tools
@@ -286,7 +307,6 @@ pub struct TachyonApp {
     pub log_filter_level: String,
     pub toast: Option<(String, ToastKind, Instant)>,
     pub update_banner: UpdateBanner,
-    pub last_conns_poll: Instant,
     // Живой RTT через туннель (не затирает прямой пинг узла)
     pub live_rtt_ms: Option<i64>,
     // Автопинг
@@ -532,6 +552,54 @@ impl TachyonApp {
         });
         let app_strat_proc_input_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("discord.exe / chrome.exe"));
+        let dns_spoof_init = state.vpn_prefs.dns_response_spoof_ips.join(", ");
+        let dns_corp_init = state.vpn_prefs.dns_corp_domains.join(", ");
+        let mut initial_clash_modes = vec![
+            "rule".to_string(),
+            "direct".to_string(),
+            "global".to_string(),
+            "gaming".to_string(),
+        ];
+        for m in &state.vpn_prefs.custom_clash_modes {
+            let clean = m.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !initial_clash_modes.contains(&clean) {
+                initial_clash_modes.push(clean);
+            }
+        }
+        let custom_rule_override_addr_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Override IP/Host"));
+        let custom_rule_override_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Port"));
+        let custom_rule_udp_timeout_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("UDP 5m"));
+        let custom_clash_mode_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "New clash_mode (e.g. work)"
+            } else {
+                "Новый clash_mode (напр. work)"
+            })
+        });
+        let dns_spoof_ips_input_state = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("10.10.34.34, 198.18.0.0/15");
+            if !dns_spoof_init.is_empty() {
+                st.set_value(dns_spoof_init, window, cx);
+            }
+            st
+        });
+        let dns_corp_domains_input_state = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("corp.local, intra.company.com");
+            if !dns_corp_init.is_empty() {
+                st.set_value(dns_corp_init, window, cx);
+            }
+            st
+        });
+        let oc_server_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("vpn.corp.com:443"));
+        let oc_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("username"));
+        let oc_pass_input = cx.new(|cx| InputState::new(window, cx).placeholder("password"));
+        let oc_cookie_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("cookie / token (optional)"));
+        let oc_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Corporate VPN"));
         let adblock_rules_initial = state.vpn_prefs.adblock_custom_rules.join("\n");
         let adblock_rules_input_state = cx.new(|cx| {
             let mut st = InputState::new(window, cx)
@@ -881,6 +949,46 @@ impl TachyonApp {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &dns_spoof_ips_input_state,
+            window,
+            |this, st, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let parsed: Vec<String> = st
+                        .read(cx)
+                        .value()
+                        .split([',', ';', '\n'])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parsed != this.state.vpn_prefs.dns_response_spoof_ips {
+                        this.state.vpn_prefs.dns_response_spoof_ips = parsed;
+                        this.reconnect_if_active();
+                        cx.notify();
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &dns_corp_domains_input_state,
+            window,
+            |this, st, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let parsed: Vec<String> = st
+                        .read(cx)
+                        .value()
+                        .split([',', ';', '\n'])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parsed != this.state.vpn_prefs.dns_corp_domains {
+                        this.state.vpn_prefs.dns_corp_domains = parsed;
+                        this.reconnect_if_active();
+                        cx.notify();
+                    }
+                }
+            },
+        ));
 
         let mut app = Self {
             state,
@@ -916,6 +1024,17 @@ impl TachyonApp {
             dns_override_input_state,
             desync_prof_name_input_state,
             app_strat_proc_input_state,
+            custom_rule_override_addr_input,
+            custom_rule_override_port_input,
+            custom_rule_udp_timeout_input,
+            custom_clash_mode_input,
+            dns_spoof_ips_input_state,
+            dns_corp_domains_input_state,
+            oc_server_input,
+            oc_user_input,
+            oc_pass_input,
+            oc_cookie_input,
+            oc_name_input,
             command_palette_query: String::new(),
             qr_modal_title: String::new(),
             qr_modal_payload: String::new(),
@@ -974,6 +1093,15 @@ impl TachyonApp {
             custom_rule_value: String::new(),
             custom_rule_action: "vpn".to_string(),
             custom_rule_time_window: String::new(),
+            custom_rule_clash_mode: String::new(),
+            clash_mode_list: initial_clash_modes,
+            reload_plan_preview: None,
+            reload_plan_busy: false,
+            tailscale_status: None,
+            tailscale_status_busy: false,
+            tailscale_ping_results: std::collections::HashMap::new(),
+            tailscale_ping_busy: HashSet::new(),
+            oc_flavor: "globalprotect".to_string(),
             collapsed_countries: HashSet::new(),
             connections: Vec::new(),
             running_apps: Vec::new(),
@@ -986,7 +1114,6 @@ impl TachyonApp {
             log_filter_level: log_filter_init,
             toast: None,
             update_banner: UpdateBanner::default(),
-            last_conns_poll: Instant::now(),
             live_rtt_ms: None,
             last_auto_ping: Instant::now(),
             auto_ping_busy: None,
@@ -1113,25 +1240,12 @@ impl TachyonApp {
             self.toast = None;
             needs_notify = true;
         }
-        if self.vpn_status == "connected" {
-            if self.tab == Tab::Tunnel && self.last_uptime_tick.elapsed() >= Duration::from_secs(1)
-            {
-                self.last_uptime_tick = Instant::now();
-                needs_notify = true;
-            }
-            if self.tab == Tab::Traffic
-                && self.last_conns_poll.elapsed() >= Duration::from_millis(1800)
-            {
-                self.last_conns_poll = Instant::now();
-                let v = self.vpn.clone();
-                let eq = self.event_queue.clone();
-                self.rt.spawn(async move {
-                    let data = v.get_connections_json().await;
-                    if let Ok(mut g) = eq.lock() {
-                        g.push(format!("conn:data:{data}"));
-                    }
-                });
-            }
+        if self.vpn_status == "connected"
+            && self.tab == Tab::Tunnel
+            && self.last_uptime_tick.elapsed() >= Duration::from_secs(1)
+        {
+            self.last_uptime_tick = Instant::now();
+            needs_notify = true;
         }
 
         // Автопинг по таймеру
@@ -1182,15 +1296,37 @@ impl TachyonApp {
                                 if st == "switched" {
                                     self.https_probe_result = None;
                                     self.live_rtt_ms = None;
+                                    if doc.get("inPlace").and_then(Value::as_bool) == Some(true) {
+                                        let rmode = doc
+                                            .get("reloadMode")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("in_place");
+                                        if rmode != "noop" {
+                                            self.show_toast(self.tr(
+                                                "Применено без разрыва (in-place)",
+                                                "Applied in-place without disconnect",
+                                            ));
+                                        }
+                                        self.reload_plan_preview =
+                                            Some(crate::vpn::ReloadPlanPreview {
+                                                changed: false,
+                                                mode: "noop".to_string(),
+                                                in_place: true,
+                                                ..Default::default()
+                                            });
+                                    }
                                 }
                                 if prev != "connected" {
                                     self.connected_since = Some(Instant::now());
                                     self.last_error.clear();
                                     self.https_probe_result = None;
                                     self.refresh_exit_info();
+                                    self.refresh_clash_configs_async();
+                                    self.trigger_reload_plan_preview();
                                     self.trigger_auto_ping_debounced();
                                 } else if st == "switched" {
                                     self.refresh_exit_info();
+                                    self.refresh_clash_configs_async();
                                 }
                             }
                             "connecting" => {
@@ -3089,17 +3225,53 @@ impl TachyonApp {
             .value()
             .trim()
             .to_string();
-        if self.apply_custom_rules_raw(&raw) {
+        let oaddr = self
+            .custom_rule_override_addr_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let oport_raw = self
+            .custom_rule_override_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let ut_raw = self
+            .custom_rule_udp_timeout_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if self.apply_custom_rules_with_opts(&raw, &oaddr, &oport_raw, &ut_raw) {
             self.custom_rule_value.clear();
             self.custom_rule_time_window.clear();
+            self.custom_rule_clash_mode.clear();
             self.custom_rule_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.custom_rule_tw_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.custom_rule_override_addr_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.custom_rule_override_port_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.custom_rule_udp_timeout_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
         }
     }
 
+    #[allow(dead_code)]
     fn apply_custom_rules_raw(&mut self, raw: &str) -> bool {
+        self.apply_custom_rules_with_opts(raw, "", "", "")
+    }
+
+    fn apply_custom_rules_with_opts(
+        &mut self,
+        raw: &str,
+        override_addr: &str,
+        override_port_raw: &str,
+        udp_timeout_raw: &str,
+    ) -> bool {
         if !self.custom_rule_time_window.is_empty()
             && !is_valid_time_window(&self.custom_rule_time_window)
         {
@@ -3109,6 +3281,38 @@ impl TachyonApp {
             ));
             return false;
         }
+        let override_port = if override_port_raw.trim().is_empty() {
+            None
+        } else {
+            match override_port_raw.trim().parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => {
+                    self.show_error_toast(self.tr(
+                        "Некорректный порт переадресации (1..=65535)",
+                        "Invalid override port (1..=65535)",
+                    ));
+                    return false;
+                }
+            }
+        };
+        let udp_timeout = if udp_timeout_raw.trim().is_empty() {
+            String::new()
+        } else {
+            let trimmed = udp_timeout_raw.trim().to_ascii_lowercase();
+            let norm = if trimmed.chars().all(|c| c.is_ascii_digit()) {
+                format!("{trimmed}s")
+            } else {
+                trimmed
+            };
+            if !norm.chars().any(|c| matches!(c, 's' | 'm' | 'h')) {
+                self.show_error_toast(self.tr(
+                    "Некорректный udp_timeout (напр. 30s, 5m)",
+                    "Invalid udp_timeout (e.g. 30s, 5m)",
+                ));
+                return false;
+            }
+            norm
+        };
         let entries = parse_custom_rule_entries(&self.custom_rule_type, raw);
         if entries.is_empty() {
             self.show_error_toast(self.tr(
@@ -3118,15 +3322,20 @@ impl TachyonApp {
             return false;
         }
 
+        let oaddr_clean = override_addr.trim().to_string();
+        let cm_clean = self.custom_rule_clash_mode.trim().to_ascii_lowercase();
         for (rtype, val) in entries {
-            if let Some(existing) = self
-                .state
-                .custom_rules
-                .iter_mut()
-                .find(|r| r.rule_type == rtype && r.value.eq_ignore_ascii_case(&val))
-            {
+            if let Some(existing) = self.state.custom_rules.iter_mut().find(|r| {
+                r.rule_type == rtype
+                    && r.value.eq_ignore_ascii_case(&val)
+                    && r.clash_mode.eq_ignore_ascii_case(&cm_clean)
+            }) {
                 existing.action = self.custom_rule_action.clone();
                 existing.time_window = self.custom_rule_time_window.clone();
+                existing.clash_mode = cm_clean.clone();
+                existing.override_address = oaddr_clean.clone();
+                existing.override_port = override_port;
+                existing.udp_timeout = udp_timeout.clone();
             } else {
                 let id = gen_unique_id("rule");
                 self.state.custom_rules.push(CustomRule {
@@ -3135,6 +3344,10 @@ impl TachyonApp {
                     value: val,
                     action: self.custom_rule_action.clone(),
                     time_window: self.custom_rule_time_window.clone(),
+                    clash_mode: cm_clean.clone(),
+                    override_address: oaddr_clean.clone(),
+                    override_port,
+                    udp_timeout: udp_timeout.clone(),
                 });
             }
         }
@@ -3359,6 +3572,15 @@ pub fn parse_custom_rule_entries(selected_type: &str, raw: &str) -> Vec<(String,
             let pat = line.trim();
             if !pat.is_empty() && regex::Regex::new(pat).is_ok() {
                 out.push(("domain_regex".to_string(), pat.to_string()));
+            }
+        }
+        return out;
+    }
+    if sel == "process_path_regex" {
+        for line in raw.lines() {
+            let pat = line.trim();
+            if !pat.is_empty() && regex::Regex::new(pat).is_ok() {
+                out.push(("process_path_regex".to_string(), pat.to_string()));
             }
         }
         return out;
@@ -3608,7 +3830,7 @@ fn route_catalog_text(
     (name, group, desc)
 }
 
-fn gen_unique_id(prefix: &str) -> String {
+pub(crate) fn gen_unique_id(prefix: &str) -> String {
     static NEXT_UI_ID: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT_UI_ID.fetch_add(1, Ordering::Relaxed);
     let ts = std::time::SystemTime::now()
@@ -4302,7 +4524,7 @@ impl TachyonApp {
                             .hover(|s| s.underline())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = ModalKind::KernelLog;
-                                this.refresh_log_async(false);
+                                this.open_kernel_log_modal();
                                 cx.notify();
                             }))
                             .child(self.tr("Лог ядра", "Core Log")),
@@ -5655,6 +5877,7 @@ impl TachyonApp {
                                     ),
                             ),
                     )
+                    .child(self.render_clash_mode_strip(t, cx))
                     .child(
                         // Routing Mode Segmented Bar
                         div()
@@ -8516,6 +8739,7 @@ impl TachyonApp {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .children(self.render_reload_plan_banner(t, cx))
             .child(
                 // Local Network (LAN / Router / NAS) built-in rule card
                 div()
@@ -8652,6 +8876,7 @@ impl TachyonApp {
                             ("cidr", "IP / CIDR"),
                             ("port", self.tr("Порт", "Port")),
                             ("process", self.tr("Процесс", "Process")),
+                            ("process_path_regex", self.tr("Путь (RE)", "Path RE")),
                         ]
                         .into_iter()
                         .map(|(rt, rlabel)| {
@@ -8762,6 +8987,7 @@ impl TachyonApp {
                             .child(self.tr("Добавить", "Add")),
                     ),
             )
+            .child(self.render_custom_rule_advanced_row(m, t, cx))
             .child(
                 div()
                     .id("custom-rules-scroll")
@@ -8774,6 +9000,14 @@ impl TachyonApp {
                         self.state.custom_rules.iter().map(|rule| {
                             let rid = rule.id.clone();
                             let tw = rule.time_window.trim().to_string();
+                            let cm = rule.clash_mode.trim().to_string();
+                            let oaddr = rule.override_address.trim().to_string();
+                            let oport = rule.override_port;
+                            let ut = rule.udp_timeout.trim().to_string();
+                            let type_badge = match rule.rule_type.as_str() {
+                                "process_path_regex" => "PATH RE".to_string(),
+                                _ => rule.rule_type.to_uppercase(),
+                            };
                             div()
                                 .w_full()
                                 .p(px(10.0))
@@ -8802,7 +9036,7 @@ impl TachyonApp {
                                                 .bg(t.bg_elev)
                                                 .text_size(px(10.0))
                                                 .text_color(t.text_dim)
-                                                .child(rule.rule_type.to_uppercase()),
+                                                .child(type_badge),
                                         )
                                         .child(
                                             div()
@@ -8824,6 +9058,54 @@ impl TachyonApp {
                                                     .text_size(px(9.5))
                                                     .text_color(t.text_dim)
                                                     .child(tw),
+                                            )
+                                        })
+                                        .when(!cm.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.accent_bg)
+                                                    .border_1()
+                                                    .border_color(t.accent_border)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.accent)
+                                                    .child(format!("mode:{cm}")),
+                                            )
+                                        })
+                                        .when(!oaddr.is_empty() || oport.is_some(), |el| {
+                                            let tgt = match (oaddr.is_empty(), oport) {
+                                                (false, Some(p)) => format!("-> {oaddr}:{p}"),
+                                                (false, None) => format!("-> {oaddr}"),
+                                                (true, Some(p)) => format!("-> :{p}"),
+                                                _ => String::new(),
+                                            };
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.bg_elev)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.text_soft)
+                                                    .child(tgt),
+                                            )
+                                        })
+                                        .when(!ut.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.bg_elev)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(px(9.5))
+                                                    .text_color(t.text_dim)
+                                                    .child(format!("UDP {ut}")),
                                             )
                                         }),
                                 )
@@ -9418,6 +9700,31 @@ impl TachyonApp {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.green)
                                                     .child("+ Cloudflare WARP (AWG)"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-add-openconnect")
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.accent_bg)
+                                            .border_1()
+                                            .border_color(t.accent_border)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.modal = ModalKind::AddOpenConnect;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent)
+                                                    .child("+ OpenConnect / GlobalProtect"),
                                             ),
                                     ),
                             ),
@@ -11264,6 +11571,7 @@ impl TachyonApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.inspected_node_id = Some(sid_info.clone());
                                 this.modal = ModalKind::NodeInspector;
+                                this.on_open_node_inspector();
                                 cx.notify();
                             }))
                             .child(
@@ -12537,8 +12845,7 @@ impl TachyonApp {
                                                                                         .clone(),
                                                                                     action: "vpn"
                                                                                         .to_string(),
-                                                                                    time_window:
-                                                                                        String::new(),
+                                                                                    ..Default::default()
                                                                                 });
                                                                         }
                                                                         this.show_toast(
@@ -12606,6 +12913,7 @@ impl TachyonApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .children(self.render_reload_plan_banner(t, cx))
                     .child(
                         div()
                             .w_full()
@@ -13170,6 +13478,7 @@ impl TachyonApp {
                             cx.notify();
                         }),
                     ))
+                    .child(self.render_dns_advanced_controls(t, cx))
                     .child(self.render_toggle_row(
                         "opt-ru-bypass",
                         self.tr(
@@ -15212,6 +15521,13 @@ impl TachyonApp {
                     Ok(doc) => {
                         let ty = doc.get("type").and_then(Value::as_str).unwrap_or("-");
                         rows.push(("Core type".to_string(), ty.to_string()));
+                        if let Some(flavor) = doc
+                            .get("flavor")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            rows.push(("Flavor".to_string(), flavor.to_string()));
+                        }
                         if let Some(host) = doc.get("server").and_then(Value::as_str) {
                             let port = doc.get("server_port").and_then(Value::as_u64).unwrap_or(0);
                             let disp = if self.state.vpn_prefs.privacy_mode {
@@ -15468,7 +15784,13 @@ impl TachyonApp {
                                                     )
                                             }),
                                         )
-                                    }),
+                                    })
+                                    .children(self.render_tailscale_inspector_section(
+                                        &srv_opt,
+                                        is_active_connected,
+                                        t,
+                                        cx,
+                                    )),
                             ),
                     )
                     .child(
@@ -16648,6 +16970,7 @@ impl TachyonApp {
             }
             ModalKind::NodePicker => Some(self.render_node_picker_modal(m, t, modal_max_h, cx)),
             ModalKind::RenameNode => Some(self.render_rename_node_modal(m, t, cx)),
+            ModalKind::AddOpenConnect => Some(self.render_openconnect_quick_modal(m, t, modal_max_h, cx)),
             ModalKind::Subscriptions => Some(
                 div()
                     .id("modal-backdrop-subs")
@@ -16664,6 +16987,7 @@ impl TachyonApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            this.vpn.stop_logs_ws();
                             this.modal = ModalKind::None;
                             cx.notify();
                         }),
@@ -17226,6 +17550,7 @@ impl TachyonApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            this.vpn.stop_logs_ws();
                             this.modal = ModalKind::None;
                             cx.notify();
                         }),
@@ -17308,7 +17633,7 @@ impl TachyonApp {
                                                                 move |this, _, _, cx| {
                                                                     this.log_filter_level =
                                                                         flvl.to_string();
-                                                                    this.refresh_log_async(false);
+                                                                    this.open_kernel_log_modal();
                                                                     cx.notify();
                                                                 },
                                                             ))
@@ -17330,7 +17655,7 @@ impl TachyonApp {
                                                     .text_size(px(11.0))
                                                     .text_color(t.text_soft)
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.refresh_log_async(true);
+                                                        this.open_kernel_log_modal();
                                                         cx.notify();
                                                     }))
                                                     .child(self.tr("Обновить", "Refresh")),
@@ -17398,6 +17723,7 @@ impl TachyonApp {
                                                     .items_center()
                                                     .justify_center()
                                                     .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.vpn.stop_logs_ws();
                                                         this.modal = ModalKind::None;
                                                         cx.notify();
                                                     }))
@@ -18226,5 +18552,26 @@ mod tests {
         assert_eq!(d.udp_repeats, def.udp_repeats);
         assert_eq!(d.block_quic, def.block_quic);
         assert_eq!(d.udp_out_range, def.udp_out_range);
+    }
+
+    #[test]
+    fn test_parse_custom_rule_entries_process_path_regex_and_validation() {
+        let parsed = parse_custom_rule_entries(
+            "process_path_regex",
+            "Steam/steamapps/common/.*\n  \nC:/Games/App\\d{1,3}/.*\\.exe\n[unclosed",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    "process_path_regex".to_string(),
+                    "Steam/steamapps/common/.*".to_string()
+                ),
+                (
+                    "process_path_regex".to_string(),
+                    "C:/Games/App\\d{1,3}/.*\\.exe".to_string()
+                ),
+            ]
+        );
     }
 }
