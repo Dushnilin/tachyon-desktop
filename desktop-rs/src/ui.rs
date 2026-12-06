@@ -3506,6 +3506,18 @@ fn route_catalog_text(
             "Full Exported Domain Registry",
             "Large domain dataset from official export (higher RAM usage)",
         ),
+        "ru_banks_gov" => (
+            "RU Banks, Gosuslugi & Marketplaces (Compact)",
+            "Compact list of key domestic banks, SBP, government portals and marketplaces",
+        ),
+        "os_updates_cdn" => (
+            "OS Updates & OTA (Direct)",
+            "Windows Update, Apple Software Update, Android OTA — direct download",
+        ),
+        "kz_inside" => (
+            "Kazakhstan Services (Inside KZ)",
+            "Kaspi, Halyk, Freedom, eGov, local carriers and Kazakhstan online services",
+        ),
         "ai_all" => (
             "All AI Services (Bundle)",
             "ChatGPT, Claude, Gemini, Grok, Perplexity, Copilot, Cursor, Midjourney, HuggingFace",
@@ -3551,6 +3563,22 @@ fn route_catalog_text(
             "Hetzner Cloud (DC Subnets)",
             "hetzner.com, hetzner.de, your-server.de and IP ranges",
         ),
+        "aws" => (
+            "Amazon Web Services (AWS)",
+            "Official AWS cloud IP subnets (EC2, S3, excluding CloudFront)",
+        ),
+        "gcp" => (
+            "Google Cloud Platform (GCP)",
+            "Official Google Cloud IP subnets (cloud.json + AS396982)",
+        ),
+        "akamai" => (
+            "Akamai CDN (BGP Subnets)",
+            "Public IPv4/IPv6 subnets of Akamai CDN (AS20940, AS16625)",
+        ),
+        "cdn_web_assets" => (
+            "Web CDNs, Fonts & Static Assets",
+            "jsDelivr, cdnjs, unpkg, Google Fonts, esm.sh",
+        ),
         "torrents" => (
             "Torrent Trackers (RuTracker, Rutor, NNM)",
             "Access to tracker web mirrors",
@@ -3566,6 +3594,14 @@ fn route_catalog_text(
         "win_telemetry" => (
             "Windows Telemetry & Collectors",
             "vortex.data.microsoft.com, settings-win.data.microsoft.com, watson",
+        ),
+        "ads_hagezi_light" => (
+            "Ads & Trackers (Hagezi Light)",
+            "Lightweight ad network and analytics filter list",
+        ),
+        "oisd_big" => (
+            "Ads & Trackers (OISD Big)",
+            "Balanced ad and tracker filter list with minimal false positives",
         ),
         _ => (entry.name, entry.desc),
     };

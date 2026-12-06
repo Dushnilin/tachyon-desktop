@@ -1526,7 +1526,26 @@ pub fn canonical_ruleset_name(raw: &str) -> String {
 }
 
 fn is_priority_direct_ru_list(can: &str) -> bool {
-    matches!(can, "ru_whitelist" | "ru_only_inside" | "russia_outside")
+    matches!(
+        can,
+        "ru_whitelist" | "ru_only_inside" | "russia_outside" | "ru_banks_gov"
+    )
+}
+
+fn remote_trs_slug(canonical_name: &str) -> &str {
+    match canonical_name {
+        "claude" => "anthropic",
+        "gemini" => "google_ai",
+        "grok" => "xai",
+        "reestr" => "ru_blocked_all",
+        "figma" => "figma_adobe",
+        "notion" => "gitlab_notion",
+        "torrents" => "torrent",
+        "ads_all" => "ads_hagezi_pro",
+        "adguard" => "android_ads_block",
+        "win_telemetry" => "win_spy",
+        other => other,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1779,9 +1798,10 @@ impl VpnManager {
         let dir = data_dir.join("rulesets");
         let _ = fs::create_dir_all(&dir);
         let path = dir.join(format!("community-{canonical_name}.trs"));
+        let slug = remote_trs_slug(canonical_name);
         let urls = [
-            format!("{TACHYON_LISTS_TRS_BASE}/{canonical_name}.trs"),
-            format!("{TACHYON_LISTS_TRS_MIRROR}/{canonical_name}.trs"),
+            format!("{TACHYON_LISTS_TRS_BASE}/{slug}.trs"),
+            format!("{TACHYON_LISTS_TRS_MIRROR}/{slug}.trs"),
         ];
         for url in &urls {
             let res =
@@ -13326,5 +13346,57 @@ Endpoint = 198.51.100.1:51820\n";
             resolve_linux_helper_exe(Path::new("/usr/bin/tachyon"), false),
             PathBuf::from("/usr/bin/tachyon")
         );
+    }
+
+    #[test]
+    fn remote_trs_slug_maps_legacy_aliases_and_preserves_canonical_names() {
+        let aliases = [
+            ("claude", "anthropic"),
+            ("gemini", "google_ai"),
+            ("grok", "xai"),
+            ("reestr", "ru_blocked_all"),
+            ("figma", "figma_adobe"),
+            ("notion", "gitlab_notion"),
+            ("torrents", "torrent"),
+            ("ads_all", "ads_hagezi_pro"),
+            ("adguard", "android_ads_block"),
+            ("win_telemetry", "win_spy"),
+        ];
+        for (alias, expected) in aliases {
+            assert_eq!(remote_trs_slug(alias), expected);
+        }
+        for direct in [
+            "openai",
+            "youtube",
+            "os_updates_cdn",
+            "ru_banks_gov",
+            "kz_inside",
+            "aws",
+            "gcp",
+            "akamai",
+            "cdn_web_assets",
+            "ads_hagezi_light",
+            "oisd_big",
+        ] {
+            assert_eq!(remote_trs_slug(direct), direct);
+        }
+    }
+
+    #[test]
+    fn priority_direct_ru_list_includes_ru_banks_gov() {
+        for id in [
+            "ru_whitelist",
+            "ru_only_inside",
+            "russia_outside",
+            "ru_banks_gov",
+        ] {
+            assert!(is_priority_direct_ru_list(id), "{id} must be priority direct");
+        }
+        for id in ["ru_domains", "kz_inside", "os_updates_cdn", "openai"] {
+            assert!(
+                !is_priority_direct_ru_list(id),
+                "{id} must not be priority direct"
+            );
+        }
     }
 }

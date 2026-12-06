@@ -612,6 +612,27 @@ pub const ROUTE_CATALOG: &[RouteCatalogItem] = &[
         desc: "Крупная база доменов из официальной выгрузки (высокое потребление ОЗУ)",
         default_action: "off",
     },
+    RouteCatalogItem {
+        id: "ru_banks_gov",
+        name: "Банки РФ, Госуслуги и маркетплейсы (компактный)",
+        group: "Базовые списки РФ",
+        desc: "Компактный список ключевых банков РФ, СБП, госпорталов и площадок",
+        default_action: "off",
+    },
+    RouteCatalogItem {
+        id: "os_updates_cdn",
+        name: "Обновления ОС и OTA (Direct)",
+        group: "Базовые списки РФ",
+        desc: "Windows Update, Apple Software Update, Android OTA — прямая загрузка",
+        default_action: "off",
+    },
+    RouteCatalogItem {
+        id: "kz_inside",
+        name: "Сервисы Казахстана (внутри РК)",
+        group: "Базовые списки РФ",
+        desc: "Kaspi, Halyk, Freedom, eGov, операторы связи и сервисы Казахстана",
+        default_action: "off",
+    },
     // Видео, музыка и стриминг
     RouteCatalogItem {
         id: "youtube",
@@ -975,6 +996,34 @@ pub const ROUTE_CATALOG: &[RouteCatalogItem] = &[
         default_action: "off",
     },
     RouteCatalogItem {
+        id: "aws",
+        name: "Amazon Web Services (AWS)",
+        group: "Разработка и облака",
+        desc: "Официальные IP-подсети облака AWS (EC2, S3, без CloudFront)",
+        default_action: "off",
+    },
+    RouteCatalogItem {
+        id: "gcp",
+        name: "Google Cloud Platform (GCP)",
+        group: "Разработка и облака",
+        desc: "Официальные IP-подсети Google Cloud (cloud.json + AS396982)",
+        default_action: "off",
+    },
+    RouteCatalogItem {
+        id: "akamai",
+        name: "Akamai CDN (Подсети BGP)",
+        group: "Разработка и облака",
+        desc: "Публичные IPv4/IPv6-подсети сети доставки контента Akamai (AS20940, AS16625)",
+        default_action: "off",
+    },
+    RouteCatalogItem {
+        id: "cdn_web_assets",
+        name: "Веб-CDN, шрифты и статика",
+        group: "Разработка и облака",
+        desc: "jsDelivr, cdnjs, unpkg, Google Fonts, esm.sh",
+        default_action: "off",
+    },
+    RouteCatalogItem {
         id: "torrents",
         name: "Торрент-трекеры (RuTracker, Rutor, NNM)",
         group: "Разработка и облака",
@@ -1008,6 +1057,20 @@ pub const ROUTE_CATALOG: &[RouteCatalogItem] = &[
         name: "Телеметрия Windows и сборщики данных",
         group: "Блокировка и приватность",
         desc: "vortex.data.microsoft.com, settings-win.data.microsoft.com, watson",
+        default_action: "off",
+    },
+    RouteCatalogItem {
+        id: "ads_hagezi_light",
+        name: "Реклама и трекеры (Hagezi Light)",
+        group: "Блокировка и приватность",
+        desc: "Облегчённый список фильтрации рекламных сетей и счётчиков аналитики",
+        default_action: "off",
+    },
+    RouteCatalogItem {
+        id: "oisd_big",
+        name: "Реклама и трекеры (OISD Big)",
+        group: "Блокировка и приватность",
+        desc: "Сбалансированный список фильтрации рекламы и трекеров с минимумом ложных срабатываний",
         default_action: "off",
     },
 ];
