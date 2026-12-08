@@ -344,7 +344,15 @@ where
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some((_, loc)) = headers.iter().find(|(k, _)| k == "location")
         {
-            current = current.join(loc)?;
+            let loc_trimmed = loc.trim();
+            let loc_low = loc_trimmed.to_ascii_lowercase();
+            if loc_trimmed.contains("://")
+                && !loc_low.starts_with("http://")
+                && !loc_low.starts_with("https://")
+            {
+                return Err(io::Error::other(format!("NON_HTTP_REDIRECT:{loc_trimmed}")));
+            }
+            current = current.join(loc_trimmed)?;
             if status == 303 || (status == 302 && cur_method.eq_ignore_ascii_case("POST")) {
                 cur_method = "GET".to_string();
                 cur_body = None;
@@ -1105,8 +1113,10 @@ impl ClashWsStream {
                     let raw_len = u64::from_be_bytes([
                         ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
                     ]);
-                    usize::try_from(raw_len.min(16 * 1024 * 1024))
-                        .map_err(|_| "ws frame too large".to_string())?
+                    if raw_len > 16 * 1024 * 1024 {
+                        return Err("ws payload exceeds 16 MiB limit".to_string());
+                    }
+                    usize::try_from(raw_len).map_err(|_| "ws frame too large".to_string())?
                 }
                 n => n as usize,
             };

@@ -126,8 +126,10 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
         .unwrap_or_else(app_data_dir);
     let pid_file = data_dir.join("core.pid");
     let err_file = data_dir.join("core.err");
+    let ready_file = data_dir.join("core.ready");
     let stop_file = data_dir.join("config.stop");
     let _ = fs::remove_file(&err_file);
+    let _ = fs::remove_file(&ready_file);
     let _ = fs::write(&pid_file, std::process::id().to_string());
 
     let fail = |msg: String| -> i32 {
@@ -150,6 +152,7 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
         .expect("tokio runtime");
 
     let stop_file_wait = stop_file.clone();
+    let ready_file_async = ready_file.clone();
     let data_dir_fix = data_dir.clone();
     let code = rt.block_on(async move {
         let mut bx = match core_runtime::start(&root).await {
@@ -173,6 +176,7 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
             bx.shutdown_wait().await;
             return 1;
         }
+        let _ = fs::write(&ready_file_async, "ok");
 
         let stop_loop = async {
             let mut ticks = 0u32;
@@ -221,6 +225,7 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
     });
 
     let _ = fs::remove_file(&stop_file);
+    let _ = fs::remove_file(&ready_file);
     let _ = fs::remove_file(&pid_file);
     code
 }
@@ -240,6 +245,21 @@ fn find_incoming_uri_arg(args: &[String]) -> Option<String> {
         "happ://",
         "socks://",
         "socks5://",
+        "sub://",
+        "ssconf://",
+        "v2raytun://",
+        "incy://",
+        "hiddify://",
+        "clash://",
+        "clashmeta://",
+        "sing-box://",
+        "tewfai://",
+        "anytls://",
+        "masque://",
+        "naive+https://",
+        "openconnect://",
+        "mieru://",
+        "trusttunnel://",
     ];
     for arg in args.iter().skip(1) {
         let trimmed = arg.trim();

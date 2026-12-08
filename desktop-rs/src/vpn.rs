@@ -1918,6 +1918,12 @@ fn parse_dns_override_entry(raw: &str) -> Option<(String, IpAddr)> {
     None
 }
 
+fn format_client_log_line(level: &str, msg: &str) -> String {
+    let cleaned = msg.replace(['\r', '\n'], " ");
+    let trimmed = cleaned.trim();
+    format!("[{level}] {trimmed}")
+}
+
 impl VpnManager {
     pub fn new(send_js: Arc<dyn Fn(String) + Send + Sync>) -> Self {
         #[cfg(target_os = "windows")]
@@ -1978,16 +1984,42 @@ impl VpnManager {
                 "error" => {
                     snap.status = "disconnected".to_string();
                     snap.connected_since = None;
-                    snap.last_error = payload
+                    let err_msg = payload
                         .get("error")
                         .and_then(Value::as_str)
                         .unwrap_or("Ошибка запуска туннеля")
                         .to_string();
+                    snap.last_error = err_msg.clone();
+                    let details = payload
+                        .get("details")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|d| !d.is_empty() && !err_msg.contains(d));
+                    let full_err = match details {
+                        Some(d) => format!("{err_msg} ({d})"),
+                        None => err_msg,
+                    };
+                    self.append_log_line("ERROR", &full_err);
                 }
                 _ => {}
             }
         }
         self.emit(format!("vpn:{payload}"));
+    }
+
+    fn append_log_line(&self, level: &str, msg: &str) {
+        if cfg!(test) || msg.trim().is_empty() {
+            return;
+        }
+        ensure_private_dir(&self.data_dir);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{}", format_client_log_line(level, msg));
+        }
     }
 
     pub fn runtime_snapshot(&self) -> VpnRuntimeSnapshot {
@@ -1997,9 +2029,18 @@ impl VpnManager {
             .clone()
     }
 
-    #[allow(dead_code)]
     pub fn log_path(&self) -> &Path {
         &self.log_path
+    }
+
+    pub fn open_log_folder(&self) {
+        ensure_private_dir(&self.data_dir);
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("explorer.exe").arg(&self.data_dir).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = Command::new("open").arg(&self.data_dir).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = Command::new("xdg-open").arg(&self.data_dir).spawn();
     }
 
     pub async fn is_running(&self) -> bool {
@@ -2553,9 +2594,8 @@ impl VpnManager {
         let raw_mode = d.mode.trim().to_ascii_lowercase();
         let valid_mode = match raw_mode.as_str() {
             "auto" | "adaptive" | "smart" => "auto",
-            "fake_split" | "fakesplit" | "fakedsplit" | "hostfakesplit" | "host_fake_split" => {
-                "fake_split"
-            }
+            "faked_split" | "fakedsplit" | "fakedsplit2" => "faked_split",
+            "fake_split" | "fakesplit" | "hostfakesplit" | "host_fake_split" => "fake_split",
             "fake_disorder" | "fakedisorder" | "fakeddisorder" | "faked_disorder" | "fad" => {
                 "fake_disorder"
             }
@@ -2567,6 +2607,7 @@ impl VpnManager {
             "fake" | "syndata" => "fake",
             "oob" => "oob",
             "disoob" | "dis_oob" | "disorder_oob" => "disoob",
+            "firstbyte" | "first_byte" => "first_byte",
             _ => {
                 if mapped_preset.is_empty() {
                     "fake_split"
@@ -2586,6 +2627,7 @@ impl VpnManager {
             "hopbyhop" | "hopbyhop2" | "ip6_hopbyhop" | "ip6_hopbyhop2" => "hopbyhop2",
             "destopt" | "ip6_destopt" | "destopt2" | "ip6_destopt2" => "destopt2",
             "ip6_ah" | "ah" => "ip6_ah",
+            "ip6_routing" | "routing" => "ip6_routing",
             "badseq_badack_badsum" | "combo" | "badsum_combo" | "badseq,badsum" => {
                 "badseq_badack_badsum"
             }
@@ -2594,6 +2636,9 @@ impl VpnManager {
             | "md5sig,badsum" => "md5_badack",
             "datanoack" | "data_no_ack" | "noack" => "datanoack",
             "fin" | "rst" | "finrst" | "fin_rst" => "finrst",
+            "pastseq" | "past_seq" => "past_seq",
+            "randseq" | "rand_seq" => "rand_seq",
+            "tcb_teardown" | "tcb-teardown" | "teardown" => "tcb_teardown",
             _ => "md5",
         };
 
@@ -3585,6 +3630,12 @@ impl VpnManager {
                     }));
                 }
                 append_match_response_rules(&mut dns_rules);
+                if fake_ip_enabled {
+                    dns_rules.push(json!({
+                        "domain_suffix": [".ru", ".su", ".рф", "xn--p1ai"],
+                        "server": "dns_direct"
+                    }));
+                }
             } else {
                 dns_rules.push(json!({
                     "domain_suffix": [".ru", ".su", ".рф", "xn--p1ai"],
@@ -4072,6 +4123,8 @@ impl VpnManager {
             {
                 rules.push(json!({
                     "clash_mode": slug,
+                    "network": "udp",
+                    "udp_timeout": "5m",
                     "action": "route-options"
                 }));
             }
@@ -4918,6 +4971,14 @@ impl VpnManager {
     }
 
     pub async fn connect(&self, options_json: String) {
+        self.connect_internal(options_json, false).await;
+    }
+
+    pub async fn reconnect_stalled(&self, options_json: String) {
+        self.connect_internal(options_json, true).await;
+    }
+
+    async fn connect_internal(&self, options_json: String, force_restart: bool) {
         let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let opts = match ConnectOptions::parse(&options_json) {
             Ok(o) => {
@@ -4936,7 +4997,7 @@ impl VpnManager {
         let cfg_path = self.data_dir.join("config.json");
 
         // Try fast in-place hot reload if already running in the same mode and reload-plan confirms in_place
-        let can_hot_reload = {
+        let can_hot_reload = !force_restart && {
             let guard = self.engine.lock().await;
             guard.as_ref().is_some_and(|e| {
                 e.proxy_mode == opts.proxy_mode && !e.block_only && !opts.block_only
@@ -5134,18 +5195,34 @@ impl VpnManager {
         // when the process is not elevated! Therefore, if `opts.proxy_mode == false` and the
         // current process is not elevated (or TUN fell back to passive after `start()`),
         // we must spawn the elevated worker / helper so TUN actually routes traffic.
-        let try_in_proc_first = opts.proxy_mode || opts.block_only || is_current_process_elevated();
+        let already_elevated = is_current_process_elevated();
+        let try_in_proc_first = opts.proxy_mode || opts.block_only || already_elevated;
 
         if try_in_proc_first {
             self.emit_vpn(json!({ "state": "connecting", "stage": "core" }));
             match core_runtime::start(&cfg_val).await {
                 Ok(mut bx) => {
-                    let tun_failed_passively = !opts.proxy_mode
-                        && !opts.block_only
-                        && detect_passive_tun_error(&cfg_val).is_some();
+                    let passive_tun_err = if !opts.proxy_mode && !opts.block_only {
+                        detect_passive_tun_error(&cfg_val)
+                    } else {
+                        None
+                    };
 
-                    if tun_failed_passively {
+                    if let Some(tun_err) = passive_tun_err {
                         bx.shutdown_wait().await;
+                        if already_elevated {
+                            #[cfg(target_os = "windows")]
+                            let err_msg = format!(
+                                "{tun_err}. Вы можете переключиться в режим «Системный прокси» или проверить драйвер Wintun в Диспетчере устройств."
+                            );
+                            #[cfg(not(target_os = "windows"))]
+                            let err_msg = tun_err;
+                            self.emit_vpn(json!({
+                                "state": "error",
+                                "error": err_msg
+                            }));
+                            return;
+                        }
                         self.emit_vpn(json!({ "state": "connecting", "stage": "tun" }));
                         match spawn_elevated_worker(&cfg_path, &self.secret).await {
                             Ok(w) => {
@@ -5169,6 +5246,7 @@ impl VpnManager {
                 Err(err) => {
                     let err_str = format!("{err:#}");
                     let need_elevation = !opts.proxy_mode
+                        && !already_elevated
                         && (err_str.to_ascii_lowercase().contains("permission")
                             || err_str
                                 .to_ascii_lowercase()
@@ -5712,6 +5790,7 @@ impl VpnManager {
         let _ = fs::remove_file(app_data_dir().join("config.stop"));
         let _ = fs::remove_file(core_pid_path());
         let _ = fs::remove_file(core_err_path());
+        let _ = fs::remove_file(core_ready_path());
         steps.push(json!({
             "id": "repair-proc",
             "name": "Очистка фоновых процессов",
@@ -5948,6 +6027,7 @@ impl VpnManager {
     pub fn get_log_tail_filtered(&self, max_lines: usize, min_level: &str) -> String {
         use std::io::{Read, Seek, SeekFrom};
         const MAX_TAIL_BYTES: u64 = 256 * 1024;
+        let core_err = read_core_err_file();
         if let Ok(mut file) = fs::File::open(&self.log_path) {
             let len = file.metadata().map(|m| m.len()).unwrap_or(0);
             if len > 0 {
@@ -5964,18 +6044,24 @@ impl VpnManager {
                     };
                     let lines: Vec<&str> = trimmed.lines().collect();
                     if !lines.is_empty() {
-                        return filter_log_lines(&lines, max_lines, min_level);
+                        return merge_log_tail_with_core_err(
+                            &lines,
+                            core_err.as_deref(),
+                            max_lines,
+                            min_level,
+                        );
                     }
                 }
             }
         }
         let ring = core_runtime::logging::recent(core_runtime::logging::Level::Trace);
         let refs: Vec<&str> = ring.iter().map(String::as_str).collect();
-        filter_log_lines(&refs, max_lines, min_level)
+        merge_log_tail_with_core_err(&refs, core_err.as_deref(), max_lines, min_level)
     }
 
     pub fn clear_log_file(&self) {
         let _ = fs::write(&self.log_path, b"");
+        let _ = fs::remove_file(core_err_path());
     }
 
     pub async fn set_live_log_level(&self, level: &str) -> bool {
@@ -5997,25 +6083,66 @@ impl VpnManager {
                 .or_else(|| doc.get("name"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && *s != "Подписка")
                 .map(str::to_string);
             (u.trim().to_string(), h)
         } else {
             (raw_trimmed.to_string(), None)
         };
-        let input = actual_input.as_str();
+        let multi_urls: Vec<&str> = actual_input
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if multi_urls.len() >= 2
+            && multi_urls
+                .iter()
+                .all(|line| is_remote_subscription_url(line))
+        {
+            for sub_line in multi_urls {
+                self.import_single_subscription(sub_line, None).await;
+            }
+            return;
+        }
+        self.import_single_subscription(&actual_input, custom_handle_opt)
+            .await;
+    }
+
+    async fn import_single_subscription(&self, raw_input: &str, custom_handle_opt: Option<String>) {
+        let input = raw_input.trim();
         if input.is_empty() {
             self.emit(format!("sub:{}", json!({ "error": "Пустая ссылка" })));
             return;
         }
 
-        let hwid = HardwareIdentity::detect();
-        let resolved = resolve_subscription_input(input, Some(&hwid.hwid), None)
-            .unwrap_or_else(|_| input.to_string());
-        let resolved = resolved.trim();
+        let hwid_val = desktop_device_hwid();
+        let resolved_owned =
+            match resolve_subscription_input(input, Some(&hwid_val), Some(&hwid_val)) {
+                Ok(r) => r,
+                Err(e) => {
+                    let low_in = input.to_ascii_lowercase();
+                    if low_in.starts_with("happ://crypt")
+                        || low_in.starts_with("v2raytun://crypt")
+                        || low_in.starts_with("incy://crypt")
+                    {
+                        self.emit(format!(
+                            "sub:{}",
+                            json!({ "error": format!("Не удалось расшифровать подписку: {e}") })
+                        ));
+                        return;
+                    }
+                    input.to_string()
+                }
+            };
+        let resolved = resolved_owned.trim();
+
+        let is_single_http = !resolved.contains('\n') && !resolved.contains('\r') && {
+            let low = resolved.to_ascii_lowercase();
+            low.starts_with("http://") || low.starts_with("https://")
+        };
 
         // Single share link, balancer URI, inline node, or offline container/bundle
-        if !resolved.starts_with("http://") && !resolved.starts_with("https://") {
+        if !is_single_http {
             if let Some(bal) = decode_balancer_uri(resolved) {
                 let name = if let Some(h) = &custom_handle_opt {
                     h.clone()
@@ -6067,19 +6194,21 @@ impl VpnManager {
                 return;
             }
             if let Ok(nodes) =
-                parse_subscription_payload_with_hwid(resolved, Some(&hwid.hwid), None)
+                parse_subscription_payload_with_hwid(resolved, Some(&hwid_val), Some(&hwid_val))
             {
                 let real_nodes: Vec<Value> = nodes
                     .into_iter()
                     .filter(|n| !is_stub_or_dummy_outbound(n))
                     .collect();
-                let is_container = input.starts_with("happ://")
-                    || input.starts_with("v2raytun://")
-                    || input.starts_with("incy://")
-                    || input.starts_with("fptn:")
-                    || input.starts_with("fptnb:");
+                let low_in = input.to_ascii_lowercase();
+                let is_container = low_in.starts_with("happ://")
+                    || low_in.starts_with("v2raytun://")
+                    || low_in.starts_with("incy://")
+                    || low_in.starts_with("fptn:")
+                    || low_in.starts_with("fptnb:");
                 if real_nodes.len() >= 2 || (is_container && !real_nodes.is_empty()) {
-                    let meta = extract_subscription_metadata(resolved, None, None);
+                    let meta =
+                        extract_subscription_metadata(resolved, Some(&hwid_val), Some(&hwid_val));
                     let handle = custom_handle_opt
                         .clone()
                         .or(meta.profile_title.filter(|s| !s.is_empty()))
@@ -6089,6 +6218,7 @@ impl VpnManager {
                         let result = json!({
                             "handle": handle,
                             "url": input,
+                            "isRemoteSub": false,
                             "user": { "handle": handle },
                             "subscription": {
                                 "status": "active",
@@ -6118,6 +6248,7 @@ impl VpnManager {
                     let payload = json!({
                         "handle": tag,
                         "url": input,
+                        "isRemoteSub": false,
                         "user": { "handle": tag },
                         "servers": [{
                             "id": "custom-1",
@@ -6145,6 +6276,7 @@ impl VpnManager {
                     let payload = json!({
                         "handle": tag,
                         "url": input,
+                        "isRemoteSub": false,
                         "user": { "handle": tag },
                         "servers": [{
                             "id": "custom-1",
@@ -6162,7 +6294,7 @@ impl VpnManager {
             return;
         }
 
-        // Remote subscription URL: delegate to tachyon-core 0.4.0 adaptive fetcher
+        // Remote subscription URL: delegate to tachyon-core adaptive fetcher
         // (UA cascade, X-HWID headers, Encrypt-Tag AES-GCM decryption, WireGuard peer synthesis)
         let proxy_url = if self.is_running().await {
             Some(format!("socks5://127.0.0.1:{PROXY_PORT}"))
@@ -6171,7 +6303,7 @@ impl VpnManager {
         };
 
         let fetched_res =
-            fetch_subscription_with_tls_fallback(resolved, &hwid.hwid, proxy_url.as_deref()).await;
+            fetch_subscription_with_tls_fallback(resolved, &hwid_val, proxy_url.as_deref()).await;
 
         let fetched = match fetched_res {
             Ok(f) => f,
@@ -6227,12 +6359,14 @@ impl VpnManager {
         let result = json!({
             "handle": handle,
             "url": input,
+            "resolvedUrl": resolved,
+            "isRemoteSub": true,
             "user": { "handle": handle },
             "meta": {
                 "title": handle,
                 "usedBytes": traffic_used,
                 "totalBytes": traffic_total,
-                "expireUnix": expire_unix,
+                "expireUnix": expire_unix.unwrap_or(0),
                 "supportUrl": meta.support_url,
                 "webPageUrl": meta.web_page_url,
                 "announce": meta.announce
@@ -6241,7 +6375,7 @@ impl VpnManager {
                 "status": "active",
                 "trafficUsed": traffic_used,
                 "trafficTotal": traffic_total,
-                "expireUnix": expire_unix
+                "expireUnix": expire_unix.unwrap_or(0)
             },
             "servers": servers
         });
@@ -7021,9 +7155,16 @@ impl VpnManager {
     pub async fn run_self_check(&self) {
         let ver = option_env!("TACHYON_CORE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
         let is_running = self.is_running().await;
-        let running_cfg = {
+        let (running_cfg, running_in_proc, running_worker_pid) = {
             let guard = self.engine.lock().await;
-            guard.as_ref().map(|e| e.running_config.clone())
+            match guard.as_ref() {
+                Some(e) => (
+                    Some(e.running_config.clone()),
+                    e.in_proc.is_some(),
+                    e.worker_pid,
+                ),
+                None => (None, false, None),
+            }
         };
 
         let step1 = json!({
@@ -7037,19 +7178,70 @@ impl VpnManager {
         });
         self.emit(format!("diag:step:{step1}"));
 
+        #[cfg(target_os = "windows")]
+        {
+            let (status, summary) = if is_current_process_elevated() {
+                ("ok", "Запущено от имени администратора")
+            } else if is_running && !running_in_proc {
+                ("ok", "Обычный режим (TUN через привилегированный процесс)")
+            } else {
+                (
+                    "warn",
+                    "Без прав администратора (для TUN потребуется UAC или запуск от администратора)",
+                )
+            };
+            let priv_step = json!({
+                "id": "privileges",
+                "name": "Права администратора",
+                "status": status,
+                "summary": summary
+            });
+            self.emit(format!("diag:step:{priv_step}"));
+        }
+
+        let has_tun_in_cfg = running_cfg
+            .as_ref()
+            .and_then(|c| c.get("inbounds"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|ib| ib.get("type").and_then(Value::as_str) == Some("tun"))
+            });
+        #[cfg(target_os = "windows")]
+        let active_win_tun = is_running && has_tun_in_cfg && windows_has_active_tun_adapter();
+        #[cfg(not(target_os = "windows"))]
+        let active_win_tun = false;
+
         let tail = self.get_log_tail_filtered(80, "warn");
         let log_lines: Vec<&str> = tail.lines().collect();
         let err_file = read_core_err_file();
-        let mut tun_fail = if is_running {
-            detect_tun_log_failure(err_file.as_deref(), &log_lines)
+        let mut tun_fail = if is_running && has_tun_in_cfg {
+            if active_win_tun && err_file.is_none() {
+                None
+            } else {
+                detect_tun_log_failure(err_file.as_deref(), &log_lines)
+            }
         } else {
             None
         };
-        if tun_fail.is_none()
-            && is_running
-            && let Some(ref cfg) = running_cfg
-        {
-            tun_fail = detect_passive_tun_error(cfg);
+        if tun_fail.is_none() && is_running && has_tun_in_cfg {
+            if running_in_proc {
+                if let Some(ref cfg) = running_cfg {
+                    tun_fail = detect_passive_tun_error(cfg);
+                }
+            } else if let Some(pid) = running_worker_pid
+                && !is_pid_alive(pid)
+            {
+                tun_fail = Some("Привилегированный процесс ядра завершился".to_string());
+            } else {
+                #[cfg(target_os = "windows")]
+                if !active_win_tun {
+                    tun_fail = Some(
+                        "Виртуальный адаптер Wintun не обнаружен среди активных интерфейсов Windows"
+                            .to_string(),
+                    );
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         if tun_fail.is_none() && is_running {
@@ -8119,12 +8311,20 @@ fn is_current_process_elevated() -> bool {
     }
 }
 
+pub fn is_elevated() -> bool {
+    is_current_process_elevated()
+}
+
 fn core_pid_path() -> PathBuf {
     app_data_dir().join("core.pid")
 }
 
 fn core_err_path() -> PathBuf {
     app_data_dir().join("core.err")
+}
+
+fn core_ready_path() -> PathBuf {
+    app_data_dir().join("core.ready")
 }
 
 fn read_core_pid_file() -> Option<u32> {
@@ -8341,6 +8541,7 @@ pub fn extract_log_line_rank(line: &str) -> Option<u8> {
         ("[TRACE]", 0u8),
         ("[DEBUG]", 1u8),
         ("[INFO]", 2u8),
+        ("[WARNING]", 3u8),
         ("[WARN]", 3u8),
         ("[ERROR]", 4u8),
         ("[FATAL]", 5u8),
@@ -8352,26 +8553,158 @@ pub fn extract_log_line_rank(line: &str) -> Option<u8> {
     None
 }
 
-pub fn filter_log_lines(lines: &[&str], max_lines: usize, min_level: &str) -> String {
-    let min_rank = parse_log_level_rank(min_level);
-    if min_rank == 0 {
-        let start = lines.len().saturating_sub(max_lines);
-        return lines[start..].join("\n");
-    }
-    let mut kept = Vec::new();
-    let mut last_rank: Option<u8> = None;
-    for &line in lines {
-        if let Some(r) = extract_log_line_rank(line) {
-            last_rank = Some(r);
-            if r >= min_rank {
-                kept.push(line);
-            }
-        } else if last_rank.is_none_or(|r| r >= min_rank) {
-            kept.push(line);
+fn normalize_log_dedupe_key(line: &str) -> &str {
+    let trimmed = line.trim();
+    if let Some(bracket_idx) = trimmed.find('[') {
+        let prefix = trimmed[..bracket_idx].trim();
+        if !prefix.is_empty()
+            && prefix.chars().any(|c| c.is_ascii_digit())
+            && prefix.chars().all(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '-' | ':' | '.' | '/' | 'T' | 'Z' | '+' | ' ' | ',')
+            })
+        {
+            return &trimmed[bracket_idx..];
         }
     }
-    let start = kept.len().saturating_sub(max_lines);
-    kept[start..].join("\n")
+    trimmed
+}
+
+fn is_noisy_reject_line(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("rejected by rule") || lower.contains("dropped by rule")
+}
+
+pub fn collapse_repeated_log_lines(lines: &[&str]) -> Vec<String> {
+    enum Entry<'a> {
+        Normal {
+            line: &'a str,
+            key: &'a str,
+            count: usize,
+        },
+        NoisySlot(Option<usize>),
+    }
+
+    struct NoisyGroup<'a> {
+        line: &'a str,
+        count: usize,
+        last_slot_idx: usize,
+    }
+
+    let mut entries: Vec<Entry<'_>> = Vec::with_capacity(lines.len());
+    let mut noisy_map: HashMap<&str, usize> = HashMap::new();
+    let mut noisy_groups: Vec<NoisyGroup<'_>> = Vec::new();
+
+    for &raw_line in lines {
+        let line = raw_line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let key = normalize_log_dedupe_key(line);
+        if is_noisy_reject_line(key) {
+            let slot_idx = entries.len();
+            if let Some(&gid) = noisy_map.get(key) {
+                let prev_slot = noisy_groups[gid].last_slot_idx;
+                if let Some(Entry::NoisySlot(s)) = entries.get_mut(prev_slot) {
+                    *s = None;
+                }
+                noisy_groups[gid].line = line;
+                noisy_groups[gid].count += 1;
+                noisy_groups[gid].last_slot_idx = slot_idx;
+                entries.push(Entry::NoisySlot(Some(gid)));
+            } else {
+                let gid = noisy_groups.len();
+                noisy_groups.push(NoisyGroup {
+                    line,
+                    count: 1,
+                    last_slot_idx: slot_idx,
+                });
+                noisy_map.insert(key, gid);
+                entries.push(Entry::NoisySlot(Some(gid)));
+            }
+        } else if let Some(Entry::Normal {
+            line: prev_line,
+            key: prev_key,
+            count,
+        }) = entries.last_mut()
+            && *prev_key == key
+        {
+            *prev_line = line;
+            *count += 1;
+        } else {
+            entries.push(Entry::Normal {
+                line,
+                key,
+                count: 1,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Entry::Normal { line, count, .. } => {
+                if count > 1 {
+                    out.push(format!("{line} (×{count})"));
+                } else {
+                    out.push(line.to_string());
+                }
+            }
+            Entry::NoisySlot(Some(gid)) => {
+                let g = &noisy_groups[gid];
+                if g.count > 1 {
+                    out.push(format!("{} (×{})", g.line, g.count));
+                } else {
+                    out.push(g.line.to_string());
+                }
+            }
+            Entry::NoisySlot(None) => {}
+        }
+    }
+    out
+}
+
+pub fn filter_log_lines(lines: &[&str], max_lines: usize, min_level: &str) -> String {
+    let min_rank = parse_log_level_rank(min_level);
+    let kept: Vec<&str> = if min_rank == 0 {
+        lines.to_vec()
+    } else {
+        let mut v = Vec::new();
+        let mut last_rank: Option<u8> = None;
+        for &line in lines {
+            if let Some(r) = extract_log_line_rank(line) {
+                last_rank = Some(r);
+                if r >= min_rank {
+                    v.push(line);
+                }
+            } else if last_rank.is_none_or(|r| r >= min_rank) {
+                v.push(line);
+            }
+        }
+        v
+    };
+    let collapsed = collapse_repeated_log_lines(&kept);
+    let start = collapsed.len().saturating_sub(max_lines);
+    collapsed[start..].join("\n")
+}
+
+fn merge_log_tail_with_core_err(
+    lines: &[&str],
+    core_err: Option<&str>,
+    max_lines: usize,
+    min_level: &str,
+) -> String {
+    let err_trimmed = core_err.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(err) = err_trimmed
+        && !lines.iter().any(|l| l.contains(err))
+    {
+        let worker_line = format_client_log_line("ERROR", &format!("worker: {err}"));
+        let mut all_lines = Vec::with_capacity(lines.len() + 1);
+        all_lines.extend_from_slice(lines);
+        all_lines.push(worker_line.as_str());
+        return filter_log_lines(&all_lines, max_lines, min_level);
+    }
+    filter_log_lines(lines, max_lines, min_level)
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -9625,6 +9958,7 @@ pub fn cleanup_stale_state_on_startup() {
     let _ = fs::remove_file(app_data_dir().join("config.stop"));
     let _ = fs::remove_file(core_pid_path());
     let _ = fs::remove_file(core_err_path());
+    let _ = fs::remove_file(core_ready_path());
     cleanup_orphaned_wintun_routes();
     cleanup_orphaned_macos_routes();
     if proxy_points_to_us() {
@@ -9908,8 +10242,9 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if let Ok((200, _)) =
-                clash_api_request(API_PORT, secret, "GET", "/connections", None).await
+            if core_ready_path().exists()
+                && let Ok((200, _)) =
+                    clash_api_request(API_PORT, secret, "GET", "/connections", None).await
             {
                 return Ok(SpawnedWorker {
                     child: None,
@@ -9934,6 +10269,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
         let _ = fs::remove_file(app_data_dir().join("config.stop"));
         let _ = fs::remove_file(core_pid_path());
         let _ = fs::remove_file(core_err_path());
+        let _ = fs::remove_file(core_ready_path());
 
         let cfg_owned = cfg_path.to_path_buf();
         let pid = tokio::task::spawn_blocking(move || -> Result<Option<u32>, String> {
@@ -9945,8 +10281,9 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if let Ok((200, _)) =
-                clash_api_request(API_PORT, secret, "GET", "/connections", None).await
+            if core_ready_path().exists()
+                && let Ok((200, _)) =
+                    clash_api_request(API_PORT, secret, "GET", "/connections", None).await
             {
                 return Ok(SpawnedWorker {
                     child: None,
@@ -9971,6 +10308,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
         let _ = fs::remove_file(app_data_dir().join("config.stop"));
         let _ = fs::remove_file(core_pid_path());
         let _ = fs::remove_file(core_err_path());
+        let _ = fs::remove_file(core_ready_path());
 
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let cfg_str = cfg_path.to_string_lossy().into_owned();
@@ -10020,8 +10358,9 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
                 let _ = fs::remove_file(core_pid_path());
                 return Err(err_msg);
             }
-            if let Ok((200, _)) =
-                clash_api_request(API_PORT, secret, "GET", "/connections", None).await
+            if core_ready_path().exists()
+                && let Ok((200, _)) =
+                    clash_api_request(API_PORT, secret, "GET", "/connections", None).await
             {
                 if worker_pid.is_none() {
                     worker_pid = read_core_pid_file();
@@ -10164,11 +10503,10 @@ async fn run_urltest_chunk(
         "route": route_obj
     });
 
-    let Ok(mut bx) = core_runtime::start(&cfg).await else {
+    let Ok(router) = core_runtime::route::Router::new_isolated(&cfg) else {
         return Err(());
     };
 
-    let router = bx.router();
     let probe_target = router.inner().outbound_table().find_map(|(_, tag, ob)| {
         if tag == "PROBE"
             && let core_runtime::route::Outbound::Urltest(u) = ob
@@ -10199,7 +10537,8 @@ async fn run_urltest_chunk(
         }
     }
 
-    bx.shutdown_wait().await;
+    router.inner().shutdown_endpoints().await;
+    drop(router);
     Ok(results)
 }
 
@@ -11222,6 +11561,45 @@ fn windows_if_is_non_virtual(if_idx: u32) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_has_active_tun_adapter() -> bool {
+    const IF_OPER_STATUS_CONNECTED: u32 = 4;
+    const IF_OPER_STATUS_OPERATIONAL: u32 = 5;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetIfTable(p_if_table: *mut u8, pdw_size: *mut u32, b_order: i32) -> u32;
+    }
+    let mut size: u32 = 0;
+    let rc = unsafe { GetIfTable(std::ptr::null_mut(), &mut size, 0) };
+    if rc != ERROR_INSUFFICIENT_BUFFER || size < 4 {
+        return false;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { GetIfTable(buf.as_mut_ptr(), &mut size, 0) } != 0 {
+        return false;
+    }
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let row_size = std::mem::size_of::<MibIfRow>();
+    let avail = buf.len().saturating_sub(4) / row_size;
+    let n = count.min(avail);
+    let rows_ptr = unsafe { buf.as_ptr().add(4) as *const MibIfRow };
+    for i in 0..n {
+        let row = unsafe { std::ptr::read_unaligned(rows_ptr.add(i)) };
+        if row.dw_oper_status != IF_OPER_STATUS_CONNECTED
+            && row.dw_oper_status != IF_OPER_STATUS_OPERATIONAL
+        {
+            continue;
+        }
+        let len = (row.dw_descr_len as usize).min(row.b_descr.len());
+        let descr = String::from_utf8_lossy(&row.b_descr[..len]).to_ascii_lowercase();
+        if descr.contains("wintun") || descr.contains("tachyon") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
 fn windows_if_is_eligible_phys(if_idx: u32) -> bool {
     if_idx != 0 && windows_if_has_valid_phys_ipv4(if_idx) && windows_if_is_non_virtual(if_idx)
 }
@@ -11904,14 +12282,75 @@ pub fn flush_os_dns() {
     }
 }
 
+fn subtract_ipv4_cidr(
+    cur_net: u32,
+    cur_pfx: u8,
+    ex_net: u32,
+    ex_pfx: u8,
+    out: &mut Vec<(u32, u8)>,
+) {
+    let mask = |p: u8| -> u32 { if p == 0 { 0 } else { u32::MAX << (32 - p) } };
+    let c_net = cur_net & mask(cur_pfx);
+    let e_net = ex_net & mask(ex_pfx);
+    if cur_pfx <= ex_pfx {
+        if (e_net & mask(cur_pfx)) != c_net {
+            out.push((c_net, cur_pfx));
+            return;
+        }
+        if cur_pfx == ex_pfx {
+            return;
+        }
+        let bit = 1u32 << (31 - cur_pfx);
+        let left = c_net;
+        let right = c_net | bit;
+        if (e_net & bit) == 0 {
+            out.push((right, cur_pfx + 1));
+            subtract_ipv4_cidr(left, cur_pfx + 1, e_net, ex_pfx, out);
+        } else {
+            out.push((left, cur_pfx + 1));
+            subtract_ipv4_cidr(right, cur_pfx + 1, e_net, ex_pfx, out);
+        }
+    } else if (c_net & mask(ex_pfx)) != e_net {
+        out.push((c_net, cur_pfx));
+    }
+}
+
+pub fn compute_ipv4_complement_cidrs(excluded: &[(std::net::Ipv4Addr, u8)]) -> Vec<String> {
+    let mut cur: Vec<(u32, u8)> = vec![(0, 0)];
+    for &(ip, raw_pfx) in excluded {
+        let pfx = raw_pfx.min(32);
+        let ex_net = u32::from(ip);
+        let mut next = Vec::new();
+        for (c_net, c_pfx) in cur {
+            subtract_ipv4_cidr(c_net, c_pfx, ex_net, pfx, &mut next);
+        }
+        cur = next;
+    }
+    cur.into_iter()
+        .map(|(n, p)| format!("{}/{p}", std::net::Ipv4Addr::from(n)))
+        .collect()
+}
+
 fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_host = |s: &str| {
         let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return;
+        }
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
             let s_ip = ip.to_string();
             if !out.contains(&s_ip) {
                 out.push(s_ip);
+            }
+        } else if let Ok(addrs) = (trimmed, 443).to_socket_addrs() {
+            for sa in addrs.take(4) {
+                if !is_fake_or_tun_ip(sa.ip()) {
+                    let s_ip = sa.ip().to_string();
+                    if !out.contains(&s_ip) {
+                        out.push(s_ip);
+                    }
+                }
             }
         }
     };
@@ -11992,77 +12431,47 @@ pub fn apply_kill_switch_with_allowed(enable: bool, allowed_ips: &[String]) {
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
+        for idx in 0..16 {
+            let rule_arg = format!("name=Tachyon_KS_Block_{idx}");
+            let _ = Command::new("netsh")
+                .args(["advfirewall", "firewall", "delete", "rule", &rule_arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
         if enable {
-            let _ = Command::new("netsh")
-                .args([
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    "name=Tachyon_KS_Allow_Loopback",
-                    "dir=out",
-                    "action=allow",
-                    "remoteip=127.0.0.0/8,::1",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            let _ = Command::new("netsh")
-                .args([
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    "name=Tachyon_KS_Allow_LAN",
-                    "dir=out",
-                    "action=allow",
-                    "remoteip=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            let _ = Command::new("netsh")
-                .args([
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    "name=Tachyon_KS_Allow_DHCP",
-                    "dir=out",
-                    "action=allow",
-                    "protocol=UDP",
-                    "remoteport=67,68",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            if !allowed_ips.is_empty() {
-                let joined = allowed_ips.join(",");
-                let remote_arg = format!("remoteip={joined}");
+            let mut excluded = vec![
+                (std::net::Ipv4Addr::new(127, 0, 0, 0), 8),
+                (std::net::Ipv4Addr::new(10, 0, 0, 0), 8),
+                (std::net::Ipv4Addr::new(172, 16, 0, 0), 12),
+                (std::net::Ipv4Addr::new(192, 168, 0, 0), 16),
+                (std::net::Ipv4Addr::new(169, 254, 0, 0), 16),
+                (std::net::Ipv4Addr::new(100, 64, 0, 0), 10),
+                (std::net::Ipv4Addr::new(224, 0, 0, 0), 4),
+                (std::net::Ipv4Addr::new(255, 255, 255, 255), 32),
+            ];
+            for ip_str in allowed_ips {
+                if let Ok(IpAddr::V4(v4)) = ip_str.parse::<IpAddr>() {
+                    excluded.push((v4, 32));
+                }
+            }
+            let block_cidrs = compute_ipv4_complement_cidrs(&excluded);
+            for (idx, chunk) in block_cidrs.chunks(40).take(16).enumerate() {
+                let name_arg = format!("name=Tachyon_KS_Block_{idx}");
+                let remote_arg = format!("remoteip={}", chunk.join(","));
                 let _ = Command::new("netsh")
                     .args([
                         "advfirewall",
                         "firewall",
                         "add",
                         "rule",
-                        "name=Tachyon_KS_Allow_Nodes",
+                        &name_arg,
                         "dir=out",
-                        "action=allow",
+                        "action=block",
                         &remote_arg,
                     ])
                     .creation_flags(CREATE_NO_WINDOW)
                     .status();
             }
-            let _ = Command::new("netsh")
-                .args([
-                    "advfirewall",
-                    "firewall",
-                    "add",
-                    "rule",
-                    "name=Tachyon_KS_Block",
-                    "dir=out",
-                    "action=block",
-                    "remoteip=0.0.0.0/0",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
         }
     }
     #[cfg(target_os = "macos")]
@@ -12072,12 +12481,12 @@ pub fn apply_kill_switch_with_allowed(enable: bool, allowed_ips: &[String]) {
                 .args(["-a", "tachyon_ks", "-F", "all"])
                 .status();
         } else {
-            let mut rules = String::from(
-                "pass out quick on lo0 all\n\
-                 pass out quick on utun0 all\n\
-                 pass out quick on utun1 all\n\
-                 pass out quick on utun2 all\n\
-                 pass out quick proto udp from any port {67, 68} to any port {67, 68}\n\
+            let mut rules = String::from("pass out quick on lo0 all\n");
+            for i in 0..16 {
+                rules.push_str(&format!("pass out quick on utun{i} all\n"));
+            }
+            rules.push_str(
+                "pass out quick proto udp from any port {67, 68} to any port {67, 68}\n\
                  pass out quick to { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }\n",
             );
             for ip in allowed_ips {
@@ -12292,6 +12701,209 @@ fn is_tls_cert_error(err: &str) -> bool {
     .any(|pat| lower.contains(pat))
 }
 
+pub fn is_remote_subscription_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    const REMOTE_PREFIXES: &[&str] = &[
+        "http://",
+        "https://",
+        "happ://",
+        "sub://",
+        "ssconf://",
+        "v2raytun://",
+        "incy://",
+        "clash://",
+        "clashmeta://",
+        "mihomo://",
+        "flclash://",
+        "karing://",
+        "sing-box://",
+        "hiddify://",
+        "v2rayn://",
+        "v2rayng://",
+        "shadowrocket://",
+        "streisand://",
+        "nekobox://",
+        "tachyon://import",
+        "tachyon://add",
+        "tachyon://sub",
+    ];
+    REMOTE_PREFIXES.iter().any(|p| low.starts_with(p))
+}
+
+fn load_or_create_device_hwid() -> String {
+    let path = app_data_dir().join("device.hwid");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if (16..=64).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return trimmed.to_string();
+        }
+    }
+    let mut rnd = [0u8; 16];
+    if getrandom::fill(&mut rnd).is_err() {
+        return HardwareIdentity::detect().hwid.clone();
+    }
+    let generated: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = write_private_file(&path, generated.as_bytes());
+    generated
+}
+
+pub fn desktop_device_hwid() -> String {
+    if let Ok(env_hwid) = std::env::var("TACHYON_HWID") {
+        let trimmed = env_hwid.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        load_or_create_device_hwid()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let detected = &HardwareIdentity::detect().hwid;
+        if !detected.trim().is_empty() {
+            detected.clone()
+        } else {
+            load_or_create_device_hwid()
+        }
+    }
+}
+
+fn is_informative_sub_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("403")
+        || low.contains("429")
+        || low.contains("401")
+        || low.contains("404")
+        || low.contains("limit")
+        || low.contains("device")
+        || low.contains("hwid")
+}
+
+fn should_try_http_sub_fallback(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("unsupported url scheme")
+        || low.contains("429")
+        || low.contains("timed out")
+        || low.contains("timeout")
+}
+
+fn parse_subscription_http_response(
+    headers: &[(String, String)],
+    raw_body: &[u8],
+    hwid: &str,
+    user_agent: &str,
+) -> Option<AdaptiveFetchResult> {
+    let text = String::from_utf8_lossy(raw_body);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved_body = resolve_subscription_input(trimmed, Some(hwid), Some(hwid))
+        .unwrap_or_else(|_| trimmed.to_string());
+    let nodes =
+        parse_subscription_payload_with_hwid(&resolved_body, Some(hwid), Some(hwid)).ok()?;
+    let mut metadata = extract_subscription_metadata(&resolved_body, Some(hwid), Some(hwid));
+    let mut user_info = None;
+    for (k, v) in headers {
+        let kl = k.to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match kl.as_str() {
+            "subscription-userinfo" => {
+                metadata
+                    .user_info_raw
+                    .get_or_insert_with(|| val.to_string());
+                user_info = core_runtime::subscription::SubscriptionUserInfo::parse(val);
+            }
+            "profile-title" if metadata.profile_title.is_none() => {
+                metadata.profile_title =
+                    Some(core_config::subscription::decode_metadata_value(val));
+            }
+            "support-url" if metadata.support_url.is_none() => {
+                metadata.support_url = Some(val.to_string());
+            }
+            "profile-web-page-url" if metadata.web_page_url.is_none() => {
+                metadata.web_page_url = Some(val.to_string());
+            }
+            "announce" if metadata.announce.is_none() => {
+                metadata.announce = Some(core_config::subscription::decode_metadata_value(val));
+            }
+            _ => {}
+        }
+    }
+    Some(AdaptiveFetchResult {
+        body: resolved_body,
+        nodes,
+        user_info,
+        user_agent: user_agent.to_string(),
+        metadata,
+    })
+}
+
+async fn fetch_subscription_http_fallback(
+    url: &str,
+    hwid: &str,
+    proxy_port: Option<u16>,
+) -> Option<AdaptiveFetchResult> {
+    for ua in ["Happ/3.0", "v2rayNG/1.9.39"] {
+        let hdrs = [("User-Agent", ua), ("X-HWID", hwid)];
+        match fetch_url(url, "GET", &hdrs, None, proxy_port, Duration::from_secs(12)).await {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                if let Some(parsed) =
+                    parse_subscription_http_response(&resp.headers, &resp.body, hwid, ua)
+                {
+                    return Some(parsed);
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some(loc) = msg.strip_prefix("NON_HTTP_REDIRECT:") {
+                    let unwrapped = resolve_subscription_input(loc.trim(), Some(hwid), Some(hwid))
+                        .unwrap_or_else(|_| loc.trim().to_string());
+                    let u_trim = unwrapped.trim();
+                    let u_low = u_trim.to_ascii_lowercase();
+                    if (u_low.starts_with("http://") || u_low.starts_with("https://"))
+                        && !u_trim.contains('\n')
+                    {
+                        if let Ok(resp2) = fetch_url(
+                            u_trim,
+                            "GET",
+                            &hdrs,
+                            None,
+                            proxy_port,
+                            Duration::from_secs(12),
+                        )
+                        .await
+                            && (200..300).contains(&resp2.status)
+                            && let Some(parsed) = parse_subscription_http_response(
+                                &resp2.headers,
+                                &resp2.body,
+                                hwid,
+                                ua,
+                            )
+                        {
+                            return Some(parsed);
+                        }
+                    } else if let Some(parsed) =
+                        parse_subscription_http_response(&[], u_trim.as_bytes(), hwid, ua)
+                    {
+                        return Some(parsed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 async fn fetch_subscription_attempt_with_tls_fallback(
     url: &str,
     hwid: &str,
@@ -12317,10 +12929,45 @@ async fn fetch_subscription_with_tls_fallback(
     if let Some(px) = proxy_url {
         match fetch_subscription_attempt_with_tls_fallback(url, hwid, Some(px)).await {
             Ok(res) => Ok(res),
-            Err(_) => fetch_subscription_attempt_with_tls_fallback(url, hwid, None).await,
+            Err(first_err) => {
+                if should_try_http_sub_fallback(&first_err)
+                    && let Some(fb) =
+                        fetch_subscription_http_fallback(url, hwid, Some(PROXY_PORT)).await
+                {
+                    return Ok(fb);
+                }
+                match fetch_subscription_attempt_with_tls_fallback(url, hwid, None).await {
+                    Ok(res) => Ok(res),
+                    Err(second_err) => {
+                        if should_try_http_sub_fallback(&second_err)
+                            && let Some(fb) =
+                                fetch_subscription_http_fallback(url, hwid, None).await
+                        {
+                            return Ok(fb);
+                        }
+                        if is_informative_sub_error(&first_err)
+                            && !is_informative_sub_error(&second_err)
+                        {
+                            Err(first_err)
+                        } else {
+                            Err(second_err)
+                        }
+                    }
+                }
+            }
         }
     } else {
-        fetch_subscription_attempt_with_tls_fallback(url, hwid, None).await
+        match fetch_subscription_attempt_with_tls_fallback(url, hwid, None).await {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                if should_try_http_sub_fallback(&err)
+                    && let Some(fb) = fetch_subscription_http_fallback(url, hwid, None).await
+                {
+                    return Ok(fb);
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -14839,5 +15486,169 @@ Endpoint = 198.51.100.1:51820\n";
         assert_eq!(parsed["up"], json!(567));
         assert_eq!(parsed["conns"][0]["host"], json!("example.org"));
         assert_eq!(parsed["conns"][0]["port"], json!("443"));
+    }
+
+    #[test]
+    fn is_remote_subscription_url_recognizes_wrappers_uppercase_and_rejects_multiline() {
+        assert!(is_remote_subscription_url("HTTPS://example.com/sub"));
+        assert!(is_remote_subscription_url(
+            "  sub://aHR0cHM6Ly9leGFtcGxlLmNvbQ==  "
+        ));
+        assert!(is_remote_subscription_url(
+            "V2RAYTUN://import/https://example.com/s"
+        ));
+        assert!(is_remote_subscription_url("incy://crypt1/abc"));
+        assert!(is_remote_subscription_url(
+            "clash://install-config?url=https://a.b"
+        ));
+        assert!(is_remote_subscription_url(
+            "sing-box://import-remote-profile?url=https://a.b"
+        ));
+        assert!(is_remote_subscription_url("hiddify://import/https://a.b"));
+        assert!(!is_remote_subscription_url("vless://uuid@1.2.3.4:443#n"));
+        assert!(!is_remote_subscription_url("https://a.com\nhttps://b.com"));
+    }
+
+    #[test]
+    fn custom_clash_mode_without_rules_passes_core_config_check() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        let mut st = crate::state::PersistedState::default();
+        st.vpn_prefs.route = "desync".to_string();
+        st.vpn_prefs.custom_clash_modes = vec!["stream".to_string()];
+        let opts = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
+        let (cfg, _) = mgr.build_config(&opts).unwrap();
+        let cfg_str = serde_json::to_string(&cfg).unwrap();
+        core_config::check_str(&cfg_str).expect("custom clash_mode must pass check_str");
+    }
+
+    #[test]
+    fn split_ru_fakeip_match_response_keeps_ru_terminal_on_dns_direct() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        let mut st = crate::state::PersistedState::default();
+        st.vpn_prefs.route = "desync".to_string();
+        st.vpn_prefs.mode = "tun".to_string();
+        st.vpn_prefs.fake_ip = true;
+        st.vpn_prefs.dns_route_mode = "split_ru".to_string();
+        st.vpn_prefs.dns_match_response_fallback = true;
+        let opts = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
+        let (cfg, _) = mgr.build_config(&opts).unwrap();
+        core_config::check_str(&serde_json::to_string(&cfg).unwrap())
+            .expect("split_ru + fake_ip + match_response config must pass core_config::check_str");
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert!(
+            dns_rules.iter().any(|r| {
+                r.get("domain_suffix")
+                    .is_some_and(|s| s.to_string().contains(".ru"))
+                    && r.get("action") == Some(&json!("evaluate"))
+                    && r.get("server") == Some(&json!("dns_direct"))
+            }),
+            "must evaluate .ru rule via dns_direct before match_response"
+        );
+        let terminal_ru_idx = dns_rules
+            .iter()
+            .position(|r| {
+                r.get("domain_suffix")
+                    .is_some_and(|s| s.to_string().contains(".ru"))
+                    && r.get("action").is_none()
+                    && r.get("server") == Some(&json!("dns_direct"))
+            })
+            .expect("must have terminal .ru dns_direct rule before fakeip");
+        let fakeip_idx = dns_rules
+            .iter()
+            .position(|r| r.get("server") == Some(&json!("dns-fakeip")))
+            .expect("must have dns-fakeip rule");
+        assert!(
+            terminal_ru_idx < fakeip_idx,
+            "terminal .ru rule ({terminal_ru_idx}) must precede dns-fakeip ({fakeip_idx})"
+        );
+    }
+
+    #[test]
+    fn compute_ipv4_complement_cidrs_excludes_loopback_lan_and_server_ip() {
+        let excluded = vec![
+            (std::net::Ipv4Addr::new(127, 0, 0, 0), 8),
+            (std::net::Ipv4Addr::new(10, 0, 0, 0), 8),
+            (std::net::Ipv4Addr::new(172, 16, 0, 0), 12),
+            (std::net::Ipv4Addr::new(192, 168, 0, 0), 16),
+            (std::net::Ipv4Addr::new(198, 51, 100, 7), 32),
+        ];
+        let cidrs = compute_ipv4_complement_cidrs(&excluded);
+        assert!(!cidrs.is_empty());
+        assert!(!cidrs.iter().any(|c| c == "0.0.0.0/0"));
+        assert!(!cidrs.iter().any(|c| c == "198.51.100.7/32"));
+        assert!(!cidrs.iter().any(|c| c == "127.0.0.0/8"));
+    }
+
+    #[test]
+    fn desync_gen_modes_and_fooling_produce_valid_core_config() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        for (mode, fooling, exp_mode, exp_fool) in [
+            ("faked_split", "ip6_routing", "faked_split", "ip6_routing"),
+            ("first_byte", "past_seq", "first_byte", "past_seq"),
+            ("faked_split", "rand_seq", "faked_split", "rand_seq"),
+            ("first_byte", "tcb_teardown", "first_byte", "tcb_teardown"),
+        ] {
+            let mut st = crate::state::PersistedState::default();
+            st.vpn_prefs.route = "desync".to_string();
+            st.desync_prefs.preset = "custom".to_string();
+            st.desync_prefs.mode = mode.to_string();
+            st.desync_prefs.fooling = fooling.to_string();
+            let opts = ConnectOptions::parse(&st.build_connect_payload(None)).unwrap();
+            let (cfg, _) = mgr.build_config(&opts).unwrap();
+            let desync = cfg["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == "DESYNC")
+                .unwrap();
+            assert_eq!(desync["mode"], json!(exp_mode));
+            assert_eq!(desync["fooling"], json!(exp_fool));
+            let cfg_str = serde_json::to_string(&cfg).unwrap();
+            core_config::check_str(&cfg_str).expect("desync mode/fooling must validate");
+        }
+    }
+
+    #[test]
+    fn merge_log_tail_with_core_err_surfaces_worker_error_without_duplicates() {
+        let err = "Не удалось открыть виртуальный адаптер Wintun (timeout)";
+        let merged_all = merge_log_tail_with_core_err(&[], Some(err), 200, "all");
+        assert!(merged_all.contains("[ERROR] worker: "));
+        assert!(merged_all.contains(err));
+
+        let merged_err = merge_log_tail_with_core_err(&[], Some(err), 200, "error");
+        assert!(merged_err.contains("[ERROR] worker: "));
+        assert!(merged_err.contains(err));
+
+        let existing = vec!["[ERROR] Не удалось открыть виртуальный адаптер Wintun (timeout)"];
+        let dedup = merge_log_tail_with_core_err(&existing, Some(err), 200, "all");
+        assert_eq!(dedup.lines().count(), 1);
+        assert!(!dedup.contains("worker:"));
+
+        let info_lines = vec!["[INFO] core started", "[ERROR] bind failed"];
+        let no_err = merge_log_tail_with_core_err(&info_lines, None, 200, "error");
+        assert_eq!(no_err, "[ERROR] bind failed");
+    }
+
+    #[test]
+    fn collapse_repeated_log_lines_dedupes_netbios_bursts_and_recognizes_warning() {
+        assert_eq!(extract_log_line_rank("[WARNING] test"), Some(3));
+        let lines = vec![
+            "[INFO] core started",
+            "2026-12-08T12:00:01Z [WARNING] inbound tun-in 172.19.0.1:137 -> 172.19.0.3:137 udp failed: rejected by rule",
+            "2026-12-08T12:00:02Z [WARNING] inbound tun-in 172.19.0.1:138 -> 172.19.0.3:138 udp failed: rejected by rule",
+            "2026-12-08T12:00:03Z [WARNING] inbound tun-in 172.19.0.1:137 -> 172.19.0.3:137 udp failed: rejected by rule",
+            "2026-12-08T12:00:04Z [WARNING] inbound tun-in 172.19.0.1:138 -> 172.19.0.3:138 udp failed: rejected by rule",
+            "2026-12-08T12:00:05Z [WARNING] inbound tun-in 172.19.0.1:137 -> 172.19.0.3:137 udp failed: rejected by rule",
+            "[ERROR] connection reset",
+        ];
+        let out_warn = filter_log_lines(&lines, 10, "warn");
+        let warn_lines: Vec<&str> = out_warn.lines().collect();
+        assert_eq!(warn_lines.len(), 3, "got:\n{out_warn}");
+        assert!(warn_lines[0].contains(":138") && warn_lines[0].contains("(×2)"));
+        assert!(warn_lines[1].contains(":137") && warn_lines[1].contains("(×3)"));
+        assert_eq!(warn_lines[2], "[ERROR] connection reset");
+
+        let out_all = filter_log_lines(&lines, 10, "all");
+        assert!(out_all.contains("[INFO] core started"));
     }
 }

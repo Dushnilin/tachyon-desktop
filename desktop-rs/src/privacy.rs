@@ -1,6 +1,56 @@
 //! Модуль приватности и маскирования чувствительных данных для UI и экспортных отчётов.
 
+use regex::Regex;
 use serde_json::Value;
+use std::sync::OnceLock;
+
+const PROXY_URI_SCHEMES: &[&str] = &[
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "ssr://",
+    "hy2://",
+    "hysteria://",
+    "hysteria2://",
+    "tuic://",
+    "wg://",
+    "wireguard://",
+    "awg://",
+    "amneziawg://",
+    "anytls://",
+    "masque://",
+    "naive://",
+    "naive+https://",
+    "naive+quic://",
+    "openconnect://",
+    "mieru://",
+    "trusttunnel://",
+    "snell://",
+    "sudoku://",
+    "socks://",
+    "socks5://",
+    "socks4://",
+    "sub://",
+    "ssconf://",
+    "happ://",
+    "v2raytun://",
+    "incy://",
+    "hiddify://",
+    "clash://",
+    "clashmeta://",
+    "sing-box://",
+    "tewfai://",
+    "tachyon://",
+    "tdns://",
+    "tg://",
+    "mtproto://",
+    "tailscale://",
+    "ssh://",
+    "shadowtls://",
+    "juicity://",
+    "brook://",
+];
 
 const PUBLIC_TEST_HOSTS: &[&str] = &[
     "gstatic.com",
@@ -177,32 +227,88 @@ pub fn mask_token(raw: &str) -> String {
     format!("{head}***{tail}")
 }
 
-/// Маскирует IPv4, bearer/token query-параметры и известные URI секреты в строке лога.
+pub fn extract_proxy_uri_scheme(raw: &str) -> Option<&'static str> {
+    let clean = raw.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ')' | '(' | '"' | '\'' | ']' | '[' | '<' | '>'
+        )
+    });
+    let lower = clean.to_ascii_lowercase();
+    PROXY_URI_SCHEMES
+        .iter()
+        .find(|&&scheme| lower.starts_with(scheme))
+        .map(|&scheme| scheme.trim_end_matches("://"))
+}
+
+pub fn redact_proxy_uri(raw: &str) -> String {
+    if let Some(scheme) = extract_proxy_uri_scheme(raw) {
+        return format!("{scheme}://<redacted>");
+    }
+    mask_url(raw)
+}
+
+fn looks_like_raw_config(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("[interface]")
+        || lower.contains("privatekey")
+        || lower.contains("-----begin ")
+        || lower.contains("presharedkey")
+}
+
+fn redact_inline_uuids(text: &str) -> String {
+    static UUID_RE: OnceLock<Regex> = OnceLock::new();
+    let re = UUID_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+            .expect("valid uuid regex")
+    });
+    re.replace_all(text, "<uuid>").into_owned()
+}
+
+/// Маскирует IP-адреса, bearer/token параметры, UUID и URI секреты в строке лога.
 pub fn redact_log_line(line: &str) -> String {
+    if looks_like_raw_config(line) {
+        return "[REDACTED_CONFIG]".to_string();
+    }
     let mut out = String::with_capacity(line.len());
+    let mut prev_was_bearer = false;
     for (idx, word) in line.split(' ').enumerate() {
         if idx > 0 {
             out.push(' ');
         }
-        if is_public_test_target(word) {
+        let clean = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';' | ')' | '(' | '"' | '\'' | ']' | '[' | '<' | '>'
+            )
+        });
+        if prev_was_bearer && !clean.is_empty() {
+            out.push_str(&word.replace(clean, "****"));
+            prev_was_bearer = false;
+            continue;
+        }
+        prev_was_bearer = false;
+
+        if is_public_test_target(clean) || is_public_test_target(word) {
             out.push_str(word);
             continue;
         }
-        let lower = word.to_ascii_lowercase();
-        if lower.starts_with("vless://")
-            || lower.starts_with("vmess://")
-            || lower.starts_with("trojan://")
-            || lower.starts_with("ss://")
-            || lower.starts_with("hy2://")
-            || lower.starts_with("hysteria2://")
-            || lower.starts_with("tuic://")
-            || lower.starts_with("tdns://")
-        {
-            out.push_str(&mask_url(word));
+        if extract_proxy_uri_scheme(clean).is_some() {
+            out.push_str(&word.replace(clean, &redact_proxy_uri(clean)));
+            continue;
+        }
+        let lower_clean = clean.to_ascii_lowercase();
+        if lower_clean.starts_with("http://") || lower_clean.starts_with("https://") {
+            out.push_str(&word.replace(clean, &mask_url(clean)));
+            continue;
+        }
+        if lower_clean == "bearer" || lower_clean == "bearer:" {
+            prev_was_bearer = true;
+            out.push_str(word);
             continue;
         }
         if let Some((k, v)) = word.split_once('=')
-            && is_sensitive_key(k)
+            && is_sensitive_key(k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
             && !v.is_empty()
         {
             out.push_str(k);
@@ -210,10 +316,10 @@ pub fn redact_log_line(line: &str) -> String {
             out.push_str(&mask_token(v));
             continue;
         }
-        let clean =
-            word.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '"' | '\'' | ']'));
         let clean_no_port = strip_port(clean);
-        if clean_no_port.parse::<std::net::Ipv4Addr>().is_ok()
+        if let Ok(ip) = clean_no_port.parse::<std::net::IpAddr>()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
             && !is_public_test_target(clean_no_port)
         {
             let masked = mask_ip(clean_no_port);
@@ -222,7 +328,7 @@ pub fn redact_log_line(line: &str) -> String {
         }
         out.push_str(word);
     }
-    out
+    redact_inline_uuids(&out)
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -249,10 +355,69 @@ fn is_sensitive_key(key: &str) -> bool {
             | "server"
             | "custom_dns"
             | "trusted_wifi_ssids"
+            | "vless"
+            | "uri"
+            | "uris"
+            | "link"
+            | "links"
+            | "subscription_url"
+            | "resolved_url"
+            | "support_url"
+            | "web_page_url"
+            | "announce"
+            | "handle"
+            | "ip"
+            | "exit_ip"
+            | "public_ip"
+            | "host"
+            | "hostname"
+            | "address"
+            | "override_address"
+            | "dns_overrides"
+            | "dns_corp_domains"
+            | "dns_response_spoof_ips"
+            | "adblock_custom_urls"
+            | "user"
+            | "username"
+            | "login"
+            | "pass"
+            | "passphrase"
+            | "auth_key"
+            | "pre_shared_key"
+            | "peer_public_key"
+            | "client_secret"
+            | "access_token"
+            | "refresh_token"
+            | "cookie"
+            | "authorization"
+            | "pbk"
+            | "sid"
+            | "spx"
+            | "sni"
+            | "peer"
+            | "endpoint"
+            | "endpoints"
     )
 }
 
-/// Рекурсивно очищает чувствительные поля в JSON для безопасного экспорта в Support Bundle.
+fn redact_sensitive_string(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || is_public_test_target(trimmed) {
+        return s.to_string();
+    }
+    if extract_proxy_uri_scheme(trimmed).is_some() {
+        return redact_proxy_uri(trimmed);
+    }
+    if looks_like_raw_config(s) {
+        return "[REDACTED_CONFIG]".to_string();
+    }
+    if s.contains("://") {
+        return mask_url(s);
+    }
+    mask_token(s)
+}
+
+/// Рекурсивно очищает чувствительные поля и значения в JSON для безопасного экспорта в Support Bundle.
 pub fn redact_json_value(val: &mut Value) {
     match val {
         Value::Object(map) => {
@@ -260,24 +425,20 @@ pub fn redact_json_value(val: &mut Value) {
                 if is_sensitive_key(k) {
                     match v {
                         Value::String(s) if !s.is_empty() => {
-                            if !is_public_test_target(s) {
-                                *s = if s.contains("://") {
-                                    mask_url(s)
-                                } else {
-                                    mask_token(s)
-                                };
-                            }
+                            *s = redact_sensitive_string(s);
                         }
                         Value::Array(arr) => {
                             for item in arr.iter_mut() {
-                                if let Value::String(s) = item
-                                    && !s.is_empty()
-                                    && !is_public_test_target(s)
-                                {
-                                    *s = mask_token(s);
+                                if let Value::String(s) = item {
+                                    if !s.is_empty() {
+                                        *s = redact_sensitive_string(s);
+                                    }
+                                } else {
+                                    redact_json_value(item);
                                 }
                             }
                         }
+                        Value::Object(_) => redact_json_value(v),
                         _ => {}
                     }
                 } else {
@@ -288,6 +449,28 @@ pub fn redact_json_value(val: &mut Value) {
         Value::Array(arr) => {
             for item in arr.iter_mut() {
                 redact_json_value(item);
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || is_public_test_target(trimmed) {
+                return;
+            }
+            if extract_proxy_uri_scheme(trimmed).is_some() {
+                *s = redact_proxy_uri(trimmed);
+            } else if looks_like_raw_config(s) {
+                *s = "[REDACTED_CONFIG]".to_string();
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    *s = mask_url(trimmed);
+                } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        *s = mask_ip(trimmed);
+                    }
+                } else {
+                    *s = redact_log_line(s);
+                }
             }
         }
         _ => {}

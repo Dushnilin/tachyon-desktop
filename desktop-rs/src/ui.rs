@@ -222,6 +222,7 @@ pub struct TachyonApp {
     pub oc_pass_input: Entity<InputState>,
     pub oc_cookie_input: Entity<InputState>,
     pub oc_name_input: Entity<InputState>,
+    pub log_search_input_state: Entity<InputState>,
     pub command_palette_query: String,
     pub qr_modal_title: String,
     pub qr_modal_payload: String,
@@ -243,6 +244,8 @@ pub struct TachyonApp {
     pub last_wifi_check: Instant,
     pub last_sub_auto_check: Instant,
     pub pasted_multiline_uri: Option<String>,
+    pub pasted_sub_multiline: Option<String>,
+    pub sub_auto_attempt_at: std::collections::HashMap<String, u64>,
     _input_subscriptions: Vec<Subscription>,
 
     // Live runtime telemetry
@@ -305,6 +308,8 @@ pub struct TachyonApp {
     pub speedtest: SpeedtestStatus,
     pub log_tail: String,
     pub log_filter_level: String,
+    pub log_search_query: String,
+    pub log_hide_noise: bool,
     pub toast: Option<(String, ToastKind, Instant)>,
     pub update_banner: UpdateBanner,
     // Живой RTT через туннель (не затирает прямой пинг узла)
@@ -600,6 +605,13 @@ impl TachyonApp {
         let oc_cookie_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("cookie / token (optional)"));
         let oc_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Corporate VPN"));
+        let log_search_input_state = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "Filter: text, IP, port (-137 exclude)..."
+            } else {
+                "Фильтр: текст, IP, порт (-137 скрыть)..."
+            })
+        });
         let adblock_rules_initial = state.vpn_prefs.adblock_custom_rules.join("\n");
         let adblock_rules_input_state = cx.new(|cx| {
             let mut st = InputState::new(window, cx)
@@ -623,6 +635,16 @@ impl TachyonApp {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(
+                &log_search_input_state,
+                window,
+                |this, state, event, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.log_search_query = state.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &custom_rule_input,
                 window,
@@ -679,7 +701,13 @@ impl TachyonApp {
                 window,
                 |this, state, event, window, cx| match event {
                     InputEvent::Change => {
-                        this.sub_url_input = state.read(cx).value().to_string();
+                        let val = state.read(cx).value().to_string();
+                        if let Some(raw) = &this.pasted_sub_multiline
+                            && val != raw.trim().replace('\n', " ↵ ")
+                        {
+                            this.pasted_sub_multiline = None;
+                        }
+                        this.sub_url_input = val;
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
@@ -1035,6 +1063,7 @@ impl TachyonApp {
             oc_pass_input,
             oc_cookie_input,
             oc_name_input,
+            log_search_input_state,
             command_palette_query: String::new(),
             qr_modal_title: String::new(),
             qr_modal_payload: String::new(),
@@ -1056,6 +1085,8 @@ impl TachyonApp {
             last_wifi_check: Instant::now() - Duration::from_secs(10),
             last_sub_auto_check: Instant::now(),
             pasted_multiline_uri: None,
+            pasted_sub_multiline: None,
+            sub_auto_attempt_at: std::collections::HashMap::new(),
             _input_subscriptions: subs,
             vpn_status: snap.status,
             connect_stage: String::new(),
@@ -1112,6 +1143,8 @@ impl TachyonApp {
             speedtest: SpeedtestStatus::default(),
             log_tail: String::new(),
             log_filter_level: log_filter_init,
+            log_search_query: String::new(),
+            log_hide_noise: false,
             toast: None,
             update_banner: UpdateBanner::default(),
             live_rtt_ms: None,
@@ -1206,9 +1239,14 @@ impl TachyonApp {
 
     pub fn quit_app(&mut self) {
         let v = self.vpn.clone();
-        self.rt.block_on(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(3), v.disconnect()).await;
+        let timed_out = self.rt.block_on(async move {
+            tokio::time::timeout(Duration::from_secs(3), v.disconnect())
+                .await
+                .is_err()
         });
+        if timed_out {
+            crate::vpn::emergency_cleanup_on_panic();
+        }
         crate::vpn::shutdown_linux_helper();
         crate::tray::shutdown();
         std::process::exit(0);
@@ -1284,7 +1322,7 @@ impl TachyonApp {
                         let payload = self.state.build_connect_payload(None);
                         let v_w = self.vpn.clone();
                         self.rt.spawn(async move {
-                            v_w.connect(payload).await;
+                            v_w.reconnect_stalled(payload).await;
                         });
                     }
                     if let Some(st) = doc.get("state").and_then(Value::as_str) {
@@ -1371,6 +1409,9 @@ impl TachyonApp {
                                     .unwrap_or("Ошибка запуска туннеля");
                                 self.last_error = err.to_string();
                                 self.show_error_toast(err.to_string());
+                                if matches!(self.modal, ModalKind::KernelLog) {
+                                    self.refresh_log_async(false);
+                                }
                             }
                             _ => {}
                         }
@@ -3047,21 +3088,44 @@ impl TachyonApp {
             .get("url")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim()
             .to_string();
-        let is_remote_sub =
-            url.starts_with("http://") || url.starts_with("https://") || url.starts_with("happ://");
+        let resolved_url = doc
+            .get("resolvedUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let is_remote_sub = doc
+            .get("isRemoteSub")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| crate::vpn::is_remote_subscription_url(&url));
 
+        let existing_sub_id = if is_remote_sub {
+            self.state
+                .subscriptions
+                .iter()
+                .find(|s| {
+                    let su = s.url.trim();
+                    su == url || (!resolved_url.is_empty() && su == resolved_url)
+                })
+                .map(|s| s.id.clone())
+        } else {
+            None
+        };
+        let was_updating_existing_sub = existing_sub_id.is_some();
         let sub_id = if is_remote_sub {
-            if let Some(existing) = self.state.subscriptions.iter().find(|s| s.url == url) {
-                Some(existing.id.clone())
-            } else {
-                Some(gen_unique_id("sub"))
-            }
+            Some(existing_sub_id.unwrap_or_else(|| gen_unique_id("sub")))
         } else {
             None
         };
 
+        let mut old_sub_nodes: Vec<(String, String, String)> = Vec::new();
         if let Some(sid) = &sub_id {
+            for s in &self.state.servers {
+                if s.sub_id.as_deref() == Some(sid.as_str()) {
+                    old_sub_nodes.push((s.vless.clone(), s.name.clone(), s.id.clone()));
+                }
+            }
             self.state
                 .servers
                 .retain(|s| s.sub_id.as_deref() != Some(sid.as_str()));
@@ -3104,7 +3168,16 @@ impl TachyonApp {
                     .get("memberCount")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
-                let id = gen_unique_id("node");
+                let reused_id = old_sub_nodes
+                    .iter()
+                    .position(|(old_v, _, _)| old_v == vless)
+                    .or_else(|| {
+                        old_sub_nodes
+                            .iter()
+                            .position(|(_, old_n, _)| old_n == &name)
+                    })
+                    .map(|idx| old_sub_nodes.swap_remove(idx).2);
+                let id = reused_id.unwrap_or_else(|| gen_unique_id("node"));
                 if first_added_id.is_none() {
                     first_added_id = Some(id.clone());
                 }
@@ -3126,20 +3199,23 @@ impl TachyonApp {
         }
 
         if let Some(sid) = sub_id {
+            self.sub_auto_attempt_at.remove(&sid);
             let meta = doc
                 .get("meta")
                 .and_then(|m| serde_json::from_value::<SubscriptionMeta>(m.clone()).ok());
+            let just_now_lbl = self.tr("только что", "just now").to_string();
             if let Some(existing) = self.state.subscriptions.iter_mut().find(|s| s.id == sid) {
                 existing.handle = handle.clone();
                 existing.count = imported_count;
                 existing.meta = meta;
+                existing.updated_at = just_now_lbl;
                 existing.last_updated_unix = now_unix_secs();
             } else {
                 self.state.subscriptions.push(SubscriptionItem {
                     id: sid,
                     handle: handle.clone(),
                     url,
-                    updated_at: self.tr("только что", "just now").to_string(),
+                    updated_at: just_now_lbl,
                     count: imported_count,
                     meta,
                     auto_update_hours: 0,
@@ -3148,7 +3224,15 @@ impl TachyonApp {
             }
         }
 
-        if let Some(fid) = first_added_id {
+        let active_still_exists = !self.state.active_id.is_empty()
+            && self
+                .state
+                .servers
+                .iter()
+                .any(|s| s.id == self.state.active_id);
+        if let Some(fid) = first_added_id
+            && (!was_updating_existing_sub || !active_still_exists)
+        {
             self.state.active_id = fid;
             if self.auto_desync_fallback && self.state.vpn_prefs.route == "desync" {
                 self.state.vpn_prefs.route = "all".to_string();
@@ -3357,10 +3441,12 @@ impl TachyonApp {
     }
 
     pub fn submit_node_uri_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_uri = self
-            .pasted_multiline_uri
-            .take()
-            .unwrap_or_else(|| self.node_uri_input_state.read(cx).value().to_string());
+        let raw_uri = self.pasted_multiline_uri.take().unwrap_or_else(|| {
+            self.node_uri_input_state
+                .read(cx)
+                .value()
+                .replace(" ↵ ", "\n")
+        });
         let uri = raw_uri.trim().to_string();
         let name = self
             .node_name_input_state
@@ -3380,7 +3466,13 @@ impl TachyonApp {
     }
 
     pub fn submit_sub_url_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.sub_url_input_state.read(cx).value().trim().to_string();
+        let raw_url = self.pasted_sub_multiline.take().unwrap_or_else(|| {
+            self.sub_url_input_state
+                .read(cx)
+                .value()
+                .replace(" ↵ ", "\n")
+        });
+        let url = raw_url.trim().to_string();
         if !url.is_empty() {
             self.add_single_server_uri(&url, None);
             self.sub_url_input.clear();
@@ -5980,6 +6072,35 @@ impl TachyonApp {
                                                 .child(title)
                                         }),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(2.0))
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_dim)
+                                    .child(match self.state.vpn_prefs.route.as_str() {
+                                        "all" => self.tr(
+                                            "Весь трафик ПК идёт через узел, кроме локальной сети и явных правил «Напрямую».",
+                                            "All PC traffic goes through the node except LAN and explicit Direct rules.",
+                                        ),
+                                        "selective" => self.tr(
+                                            "Через узел идут только включённые списки и свои правила «Через узел», остальное — напрямую.",
+                                            "Only enabled lists and custom Node rules use the tunnel; everything else goes Direct.",
+                                        ),
+                                        "desync" => self.tr(
+                                            "Прямое подключение с пакетной десинхронизацией по выбранным спискам и правилам.",
+                                            "Direct connection with packet desync applied to selected route lists and rules.",
+                                        ),
+                                        "apps" => self.tr(
+                                            "Маршрутизация только для выбранных приложений ПК.",
+                                            "Routes traffic strictly for selected desktop applications.",
+                                        ),
+                                        _ => self.tr(
+                                            "Выберите режим маршрутизации трафика.",
+                                            "Select a traffic routing mode.",
+                                        ),
+                                    }),
                             ),
                     )
                     .child(
@@ -6108,7 +6229,11 @@ impl TachyonApp {
                                                     .text_color(t.accent)
                                                     .child(if self.state.vpn_prefs.mode == "tun" {
                                                         if cfg!(target_os = "windows") {
-                                                            "TUN · Wintun"
+                                                            if crate::vpn::is_elevated() {
+                                                                "TUN · Wintun"
+                                                            } else {
+                                                                "TUN · Wintun (UAC)"
+                                                            }
                                                         } else if cfg!(target_os = "macos") {
                                                             "TUN · utun"
                                                         } else {
@@ -8740,6 +8865,17 @@ impl TachyonApp {
             .flex_col()
             .gap(px(10.0))
             .children(self.render_reload_plan_banner(t, cx))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(2.0))
+                    .text_size(px(10.5))
+                    .text_color(t.text_dim)
+                    .child(self.tr(
+                        "Приоритет: свои правила применяются раньше готовых списков маршрутов.",
+                        "Priority: custom rules are evaluated before built-in route lists.",
+                    )),
+            )
             .child(
                 // Local Network (LAN / Router / NAS) built-in rule card
                 div()
@@ -17055,9 +17191,43 @@ impl TachyonApp {
                                     .flex_shrink_0()
                                     .flex()
                                     .gap(px(8.0))
-                                    .child(div().id("input-sub-url").flex_1().h(px(32.0)).child(
-                                        styled_input(&self.sub_url_input_state, px(32.0), 11.5, t),
-                                    ))
+                                    .child({
+                                        let view_entity = cx.entity().clone();
+                                        let sub_url_entity = self.sub_url_input_state.clone();
+                                        div().id("input-sub-url").flex_1().h(px(32.0)).child(
+                                            styled_input(
+                                                &self.sub_url_input_state,
+                                                px(32.0),
+                                                11.5,
+                                                t,
+                                            )
+                                            .on_paste(move |clip, window, cx| {
+                                                if let Some(raw_text) = clip.text() {
+                                                    let normalized = raw_text.replace('\r', "");
+                                                    if normalized.contains('\n') {
+                                                        let preview = normalized
+                                                            .trim()
+                                                            .replace('\n', " ↵ ");
+                                                        sub_url_entity.update(cx, |s, cx| {
+                                                            s.set_value(
+                                                                preview.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        view_entity.update(cx, |this, cx| {
+                                                            this.pasted_sub_multiline =
+                                                                Some(normalized);
+                                                            this.sub_url_input = preview;
+                                                            cx.notify();
+                                                        });
+                                                        return true;
+                                                    }
+                                                }
+                                                false
+                                            }),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("btn-add-sub-submit")
@@ -17413,9 +17583,14 @@ impl TachyonApp {
                                                                 .text_color(t.accent)
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
+                                                                        let custom = (sub_handle
+                                                                            .trim()
+                                                                            != "Подписка")
+                                                                            .then_some(
+                                                                                sub_handle.as_str(),
+                                                                            );
                                                                         this.add_single_server_uri(
-                                                                            &sub_url,
-                                                                            Some(&sub_handle),
+                                                                            &sub_url, custom,
                                                                         );
                                                                         cx.notify();
                                                                     },
@@ -17692,14 +17867,26 @@ impl TachyonApp {
                                                     .text_size(px(11.0))
                                                     .text_color(t.accent)
                                                     .on_click(cx.listener(|this, _, _, cx| {
+                                                        let filtered: String = this
+                                                            .log_tail
+                                                            .lines()
+                                                            .filter(|line| {
+                                                                matches_log_display_filter(
+                                                                    line,
+                                                                    &this.log_search_query,
+                                                                    this.log_hide_noise,
+                                                                )
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n");
                                                         let text = if this.state.vpn_prefs.privacy_mode {
-                                                            this.log_tail
+                                                            filtered
                                                                 .lines()
                                                                 .map(crate::privacy::redact_log_line)
                                                                 .collect::<Vec<_>>()
                                                                 .join("\n")
                                                         } else {
-                                                            this.log_tail.clone()
+                                                            filtered
                                                         };
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(text),
@@ -17710,6 +17897,21 @@ impl TachyonApp {
                                                         cx.notify();
                                                     }))
                                                     .child(self.tr("Копировать", "Copy")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-open-log-folder")
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.bg_elev)
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_soft)
+                                                    .on_click(cx.listener(|this, _, _, _cx| {
+                                                        this.vpn.open_log_folder();
+                                                    }))
+                                                    .child(self.tr("Папка", "Folder")),
                                             )
                                             .child(
                                                 div()
@@ -17735,6 +17937,53 @@ impl TachyonApp {
                                                     ),
                                             ),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div().id("input-log-search").flex_1().h(px(26.0)).child(
+                                            styled_input(
+                                                &self.log_search_input_state,
+                                                px(26.0),
+                                                10.5,
+                                                t,
+                                            ),
+                                        ),
+                                    )
+                                    .child({
+                                        let active = self.log_hide_noise;
+                                        div()
+                                            .id("btn-log-hide-noise")
+                                            .px(px(8.0))
+                                            .h(px(26.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .bg(if active { t.accent_bg } else { t.bg_elev })
+                                            .border_1()
+                                            .border_color(if active {
+                                                t.accent_border
+                                            } else {
+                                                t.border
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if active { t.accent } else { t.text_dim })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.log_hide_noise = !this.log_hide_noise;
+                                                cx.notify();
+                                            }))
+                                            .child(self.tr(
+                                                "Без шума (137/mDNS)",
+                                                "Hide noise",
+                                            ))
+                                    }),
                             )
                             .child(
                                 div()
@@ -17765,42 +18014,81 @@ impl TachyonApp {
                                     .child(if self.log_tail.trim().is_empty() {
                                         div()
                                             .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
                                             .text_color(t.text_dim)
                                             .child(
                                                 self.tr("Журнал пуст.", "Log is empty.")
                                                     .to_string(),
                                             )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .child(format!(
+                                                        "{}: {}",
+                                                        self.tr("Файл лога", "Log file"),
+                                                        self.vpn.log_path().display()
+                                                    )),
+                                            )
                                             .into_any_element()
                                     } else {
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .children(self.log_tail.lines().map(|line| {
-                                                let col = if line.contains("[ERROR]")
-                                                    || line.contains("[FATAL]")
-                                                {
-                                                    t.red
-                                                } else if line.contains("[WARN]") {
-                                                    t.amber
-                                                } else if line.contains("[DEBUG]") {
-                                                    t.text_dim
-                                                } else {
-                                                    t.text_soft
-                                                };
-                                                let rendered_line =
-                                                    if self.state.vpn_prefs.privacy_mode {
-                                                        crate::privacy::redact_log_line(line)
+                                        let visible_lines: Vec<&str> = self
+                                            .log_tail
+                                            .lines()
+                                            .filter(|line| {
+                                                matches_log_display_filter(
+                                                    line,
+                                                    &self.log_search_query,
+                                                    self.log_hide_noise,
+                                                )
+                                            })
+                                            .collect();
+                                        if visible_lines.is_empty() {
+                                            div()
+                                                .w_full()
+                                                .text_color(t.text_dim)
+                                                .child(
+                                                    self.tr(
+                                                        "Нет строк по текущему фильтру.",
+                                                        "No log lines match the filter.",
+                                                    )
+                                                    .to_string(),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .children(visible_lines.into_iter().map(|line| {
+                                                    let col = if line.contains("[ERROR]")
+                                                        || line.contains("[FATAL]")
+                                                    {
+                                                        t.red
+                                                    } else if line.contains("[WARN]")
+                                                        || line.contains("[WARNING]")
+                                                    {
+                                                        t.amber
+                                                    } else if line.contains("[DEBUG]") {
+                                                        t.text_dim
                                                     } else {
-                                                        line.to_string()
+                                                        t.text_soft
                                                     };
-                                                div()
-                                                    .w_full()
-                                                    .text_color(col)
-                                                    .child(rendered_line)
-                                            }))
-                                            .into_any_element()
+                                                    let rendered_line =
+                                                        if self.state.vpn_prefs.privacy_mode {
+                                                            crate::privacy::redact_log_line(line)
+                                                        } else {
+                                                            line.to_string()
+                                                        };
+                                                    div()
+                                                        .w_full()
+                                                        .text_color(col)
+                                                        .child(rendered_line)
+                                                }))
+                                                .into_any_element()
+                                        }
                                     }),
                                     ),
                             ),
@@ -18112,11 +18400,16 @@ pub(crate) fn matches_proto_filter(uri: &str, is_balancer: bool, filter: &str) -
                 | "FPTN"
                 | "TOR"
                 | "SSH"
+                | "SNELL"
+                | "OPENCONNECT"
+                | "MTPROTO"
+                | "SUDOKU"
+                | "TAILSCALE"
                 | "SOCKS"
                 | "SOCKS5"
                 | "HTTP"
         ),
-        "BALANCER" => is_balancer || p == "BALANCER",
+        "BALANCER" => is_balancer || p == "BALANCER" || p == "CHAIN" || p == "NODE",
         _ => true,
     }
 }
@@ -18247,14 +18540,38 @@ pub(crate) fn reset_desync_udp_quic(d: &mut DesyncPrefs) {
     d.udp_fake_payload = def.udp_fake_payload;
 }
 
+fn matches_log_display_filter(line: &str, query: &str, hide_noise: bool) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if hide_noise
+        && (lower.contains("rejected by rule") || lower.contains("dropped by rule"))
+        && [
+            ":135", ":137", ":138", ":139", ":1900", ":3702", ":5353", ":5355",
+        ]
+        .iter()
+        .any(|port| lower.contains(port))
+    {
+        return false;
+    }
+    for tok in query.split_whitespace() {
+        if let Some(neg) = tok.strip_prefix('-') {
+            if !neg.is_empty() && lower.contains(&neg.to_ascii_lowercase()) {
+                return false;
+            }
+        } else if !lower.contains(&tok.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         adaptive_card_width, balancer_mode_short_label, collect_tunnel_country_codes,
         compare_servers_by_sort, connect_stage_label, decode_text_bytes_smart, format_bytes_human,
-        is_auto_country, is_valid_time_window, mask_secret, parse_custom_rule_entries,
-        parse_duration_secs, parse_picked_paths_output, reset_desync_tcp_tls,
-        reset_desync_udp_quic, select_fastest_node_id,
+        is_auto_country, is_valid_time_window, mask_secret, matches_log_display_filter,
+        parse_custom_rule_entries, parse_duration_secs, parse_picked_paths_output,
+        reset_desync_tcp_tls, reset_desync_udp_quic, select_fastest_node_id,
     };
     use crate::state::{DesyncPrefs, ServerNode, VpnPrefs};
     use crate::vpn::{BalancerMember, BalancerPayload, encode_balancer_uri};
@@ -18573,5 +18890,21 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn test_log_display_filter_positive_negative_and_noise() {
+        let l137 = "[WARNING] inbound tun-in 172.19.0.1:137 -> 172.19.0.3:137 udp failed: rejected by rule";
+        let l_mdns = "[WARNING] inbound tun-in 172.19.0.1:5353 -> 224.0.0.251:5353 udp failed: dropped by rule";
+        let l_err = "[ERROR] outbound vless connection reset by peer 1.2.3.4:443";
+
+        assert!(matches_log_display_filter(l137, "", false));
+        assert!(!matches_log_display_filter(l137, "", true));
+        assert!(!matches_log_display_filter(l_mdns, "", true));
+        assert!(matches_log_display_filter(l_err, "", true));
+
+        assert!(!matches_log_display_filter(l137, "-137", false));
+        assert!(matches_log_display_filter(l_err, "vless 443 -137", false));
+        assert!(!matches_log_display_filter(l_err, "vless 8443", false));
     }
 }

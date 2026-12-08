@@ -22,15 +22,34 @@ pub struct ServerNode {
     pub alive: Option<bool>,
 }
 
+fn deserialize_u64_or_null<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct SubscriptionMeta {
     #[serde(default)]
     pub title: String,
-    #[serde(default, alias = "usedBytes")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_u64_or_null",
+        alias = "usedBytes"
+    )]
     pub used_bytes: u64,
-    #[serde(default, alias = "totalBytes")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_u64_or_null",
+        alias = "totalBytes"
+    )]
     pub total_bytes: u64,
-    #[serde(default, alias = "expireUnix")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_u64_or_null",
+        alias = "expireUnix"
+    )]
     pub expire_unix: u64,
     #[serde(default, alias = "supportUrl")]
     pub support_url: Option<String>,
@@ -3031,5 +3050,24 @@ mod tests {
                 .iter()
                 .any(|x| x["name"] == "openai" && x["action"] == "vpn")
         );
+    }
+
+    #[test]
+    fn subscription_meta_deserializes_null_numeric_fields() {
+        let raw = serde_json::json!({
+            "title": "My Sub",
+            "usedBytes": null,
+            "totalBytes": null,
+            "expireUnix": null,
+            "supportUrl": "https://t.me/support",
+            "announce": "News"
+        });
+        let meta: SubscriptionMeta = serde_json::from_value(raw).unwrap();
+        assert_eq!(meta.title, "My Sub");
+        assert_eq!(meta.used_bytes, 0);
+        assert_eq!(meta.total_bytes, 0);
+        assert_eq!(meta.expire_unix, 0);
+        assert_eq!(meta.support_url.as_deref(), Some("https://t.me/support"));
+        assert_eq!(meta.announce.as_deref(), Some("News"));
     }
 }

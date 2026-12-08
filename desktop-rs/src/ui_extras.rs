@@ -33,6 +33,37 @@ use crate::ui::{
 };
 use crate::vpn::{ReloadPlanPreview, app_data_dir, parse_node_uri};
 
+fn this_has_trusted_ssid(list: &[String], ssid: &str) -> bool {
+    list.iter().any(|s| s.eq_ignore_ascii_case(ssid))
+}
+
+pub(crate) fn parse_openconnect_host_port(raw: &str) -> (String, u16) {
+    let cleaned_hp = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    if let Some(after_bracket) = cleaned_hp.strip_prefix('[')
+        && let Some((h, rest)) = after_bracket.split_once(']')
+    {
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(443);
+        return (h.to_string(), port);
+    }
+    if cleaned_hp.matches(':').count() == 1
+        && let Some((h, p)) = cleaned_hp.split_once(':')
+        && let Ok(pn) = p.parse::<u16>()
+    {
+        return (h.to_string(), pn);
+    }
+    (cleaned_hp.to_string(), 443)
+}
+
 impl TachyonApp {
     pub fn open_qr_modal(&mut self, title: String, payload: String, cx: &mut Context<Self>) {
         match encode_qr_png(&payload, 6) {
@@ -252,7 +283,7 @@ impl TachyonApp {
             let now = now_unix_secs();
             let global_h = self.state.vpn_prefs.sub_auto_update_hours;
             let mut due: Vec<(String, String, String)> = Vec::new();
-            for sub in &mut self.state.subscriptions {
+            for sub in &self.state.subscriptions {
                 let hours = if sub.auto_update_hours > 0 {
                     sub.auto_update_hours
                 } else {
@@ -262,17 +293,26 @@ impl TachyonApp {
                     continue;
                 }
                 let period = u64::from(hours) * 3600;
-                if now.saturating_sub(sub.last_updated_unix) >= period {
-                    sub.last_updated_unix = now;
+                let last_try = self.sub_auto_attempt_at.get(&sub.id).copied().unwrap_or(0);
+                if now.saturating_sub(sub.last_updated_unix) >= period
+                    && now.saturating_sub(last_try) >= 300
+                {
                     due.push((sub.id.clone(), sub.url.clone(), sub.handle.clone()));
                 }
             }
             if !due.is_empty() {
-                self.state.save();
+                for (id, _, _) in &due {
+                    self.sub_auto_attempt_at.insert(id.clone(), now);
+                }
                 let v = self.vpn.clone();
                 self.rt.spawn(async move {
                     for (_id, url, handle) in due {
-                        let payload = json!({ "url": url, "handle": handle }).to_string();
+                        let clean_handle = if handle.trim() == "Подписка" {
+                            ""
+                        } else {
+                            handle.as_str()
+                        };
+                        let payload = json!({ "url": url, "handle": clean_handle }).to_string();
                         v.import_subscription(payload).await;
                     }
                 });
@@ -281,6 +321,16 @@ impl TachyonApp {
     }
 
     pub fn handle_extra_backend_event(&mut self, msg: &str) -> bool {
+        if let Some(ssid_raw) = msg.strip_prefix("wifi:add:") {
+            let ssid = ssid_raw.trim().to_string();
+            if !ssid.is_empty()
+                && !this_has_trusted_ssid(&self.state.vpn_prefs.trusted_wifi_ssids, &ssid)
+            {
+                self.state.vpn_prefs.trusted_wifi_ssids.push(ssid);
+                self.state.save();
+            }
+            return true;
+        }
         if let Some(raw) = msg.strip_prefix("dns2:bench:") {
             self.two_phase_dns_busy = false;
             if let Ok(rep) = serde_json::from_str::<TwoPhaseDnsBenchReport>(raw) {
@@ -464,7 +514,6 @@ impl TachyonApp {
             return true;
         }
         if msg == "log:ws:connected" {
-            self.log_tail.clear();
             return true;
         }
         if let Some(raw) = msg.strip_prefix("log:ws:frame:") {
@@ -484,11 +533,35 @@ impl TachyonApp {
                     _ => true,
                 };
                 if show && !payload.trim().is_empty() {
-                    if !self.log_tail.is_empty() {
-                        self.log_tail.push('\n');
+                    let formatted = format!("[{}] {}", ty.to_uppercase(), payload);
+                    let updated_in_place = if let Some(last_nl) = self.log_tail.rfind('\n') {
+                        let last_line = &self.log_tail[last_nl + 1..];
+                        let (base, cnt) = split_ws_log_repeat_suffix(last_line);
+                        if base == formatted {
+                            let new_line = format!("{formatted} (×{})", cnt + 1);
+                            self.log_tail.truncate(last_nl + 1);
+                            self.log_tail.push_str(&new_line);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if !self.log_tail.is_empty() {
+                        let (base, cnt) = split_ws_log_repeat_suffix(&self.log_tail);
+                        if base == formatted {
+                            self.log_tail = format!("{formatted} (×{})", cnt + 1);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !updated_in_place {
+                        if !self.log_tail.is_empty() {
+                            self.log_tail.push('\n');
+                        }
+                        self.log_tail.push_str(&formatted);
                     }
-                    self.log_tail
-                        .push_str(&format!("[{}] {}", ty.to_uppercase(), payload));
                     const MAX_WS_LOG_BYTES: usize = 200 * 1024;
                     if self.log_tail.len() > MAX_WS_LOG_BYTES {
                         let keep_from = self.log_tail.len() - MAX_WS_LOG_BYTES;
@@ -1696,19 +1769,15 @@ impl TachyonApp {
                                     .cursor_pointer()
                                     .text_size(px(10.5))
                                     .text_color(t.accent)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ssid) = detect_current_wifi_ssid()
-                                            && !this
-                                                .state
-                                                .vpn_prefs
-                                                .trusted_wifi_ssids
-                                                .iter()
-                                                .any(|s| s.eq_ignore_ascii_case(&ssid))
-                                        {
-                                            this.state.vpn_prefs.trusted_wifi_ssids.push(ssid);
-                                            this.state.save();
-                                        }
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, _, _cx| {
+                                        let eq = this.event_queue.clone();
+                                        std::thread::spawn(move || {
+                                            if let Some(ssid) = detect_current_wifi_ssid()
+                                                && let Ok(mut g) = eq.lock()
+                                            {
+                                                g.push(format!("wifi:add:{ssid}"));
+                                            }
+                                        });
                                     }))
                                     .child(self.tr("+ Текущий SSID", "+ Current SSID")),
                             ),
@@ -2140,11 +2209,11 @@ impl TachyonApp {
     }
 
     pub fn open_kernel_log_modal(&mut self) {
+        self.refresh_log_async(false);
         if self.vpn_status == "connected" || self.vpn_status == "connecting" {
             self.vpn.start_logs_ws(&self.log_filter_level);
         } else {
             self.vpn.stop_logs_ws();
-            self.refresh_log_async(false);
         }
     }
 
@@ -3174,19 +3243,7 @@ impl TachyonApp {
             self.show_error_toast(self.tr("Укажите сервер и порт", "Enter server and port"));
             return;
         }
-        let cleaned_hp = srv_raw
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or(&srv_raw);
-        let (host, port) = if let Some((h, p)) = cleaned_hp.rsplit_once(':')
-            && let Ok(pn) = p.parse::<u16>()
-        {
-            (h.to_string(), pn)
-        } else {
-            (cleaned_hp.to_string(), 443u16)
-        };
+        let (host, port) = parse_openconnect_host_port(&srv_raw);
         let user = self.oc_user_input.read(cx).value().trim().to_string();
         let pass = self.oc_pass_input.read(cx).value().trim().to_string();
         let cookie = self.oc_cookie_input.read(cx).value().trim().to_string();
@@ -3261,5 +3318,41 @@ impl TachyonApp {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.modal = ModalKind::None;
         self.show_toast(self.tr("Узел OpenConnect добавлен", "OpenConnect node added"));
+    }
+}
+
+fn split_ws_log_repeat_suffix(line: &str) -> (&str, usize) {
+    if let Some(idx) = line.rfind(" (×")
+        && let Some(rest) = line[idx + " (×".len()..].strip_suffix(')')
+        && let Ok(n) = rest.parse::<usize>()
+        && n >= 2
+    {
+        return (&line[..idx], n);
+    }
+    (line, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_openconnect_host_port;
+
+    #[test]
+    fn parse_openconnect_host_port_handles_ipv6_with_and_without_port() {
+        assert_eq!(
+            parse_openconnect_host_port("[2001:db8::1]"),
+            ("2001:db8::1".to_string(), 443)
+        );
+        assert_eq!(
+            parse_openconnect_host_port("[2001:db8::1]:8443"),
+            ("2001:db8::1".to_string(), 8443)
+        );
+        assert_eq!(
+            parse_openconnect_host_port("https://2001:db8::1/vpn"),
+            ("2001:db8::1".to_string(), 443)
+        );
+        assert_eq!(
+            parse_openconnect_host_port("vpn.example.com:4443"),
+            ("vpn.example.com".to_string(), 4443)
+        );
     }
 }

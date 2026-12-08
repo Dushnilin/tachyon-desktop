@@ -562,6 +562,143 @@ mod tests {
     }
 
     #[test]
+    fn support_bundle_regex_audit_leaks_zero_uris_uuids_or_secrets() {
+        let dir = temp_test_dir("bundle_audit");
+        let mut st = PersistedState::default();
+        st.vpn_prefs.custom_dns = "tdns://secret-dns-token@198.51.100.55/dns".to_string();
+        st.vpn_prefs.balancer_url = "https://www.gstatic.com/generate_204".to_string();
+        st.vpn_prefs.trusted_wifi_ssids = vec!["OfficeSecretWiFi".to_string()];
+        st.vpn_prefs.adblock_custom_urls =
+            vec!["https://private-adlist.example/secret-list.txt".to_string()];
+        st.vpn_prefs.dns_overrides = vec!["corp.internal=198.51.100.88".to_string()];
+        st.subscriptions.push(SubscriptionItem {
+            id: "sub_audit_1".to_string(),
+            url:
+                "https://panel.secret-provider.net/api/v1/sub/deadbeef-1234-5678-9abc-def012345678"
+                    .to_string(),
+            handle: "PrivateHandleKey".to_string(),
+            count: 3,
+            updated_at: "12:00".to_string(),
+            meta: Some(crate::state::SubscriptionMeta {
+                title: "Sub".to_string(),
+                used_bytes: 100,
+                total_bytes: 200,
+                expire_unix: 1900000000,
+                support_url: Some("https://t.me/secret_support_chat".to_string()),
+                web_page_url: Some("https://cabinet.secret-provider.net/user".to_string()),
+                announce: Some("https://announce.secret-provider.net/news".to_string()),
+            }),
+            auto_update_hours: 12,
+            last_updated_unix: 1700000000,
+        });
+        st.servers.extend([
+            ServerNode {
+                id: "n_vless".to_string(),
+                name: "NL Node".to_string(),
+                vless: "vless://11111111-2222-3333-4444-555555555555@198.51.100.10:443?type=xhttp&security=reality&pbk=SecretPublicKey123&sid=aabbccdd#NL".to_string(),
+                ..Default::default()
+            },
+            ServerNode {
+                id: "n_vmess".to_string(),
+                name: "DE VMess".to_string(),
+                vless: "vmess://eyJhZGQiOiIxOTguNTEuMTAwLjExIiwiaWQiOiJhYWFhYWFhYS1iYmJiLWNjY2MtZGRkZC1lZWVlZWVlZWVlZWUifQ==".to_string(),
+                ..Default::default()
+            },
+            ServerNode {
+                id: "n_trojan".to_string(),
+                name: "FI Trojan".to_string(),
+                vless: "trojan://SuperSecretPass@198.51.100.12:443?sni=secret.example#FI".to_string(),
+                ..Default::default()
+            },
+            ServerNode {
+                id: "n_ss".to_string(),
+                name: "SE SS".to_string(),
+                vless: "ss://YWVzLTI1Ni1nY206U2VjcmV0@198.51.100.13:8388#SE".to_string(),
+                ..Default::default()
+            },
+            ServerNode {
+                id: "n_hy2".to_string(),
+                name: "FR Hy2".to_string(),
+                vless: "hy2://Hy2SecretPass@198.51.100.14:443?obfs-password=ObfsSecret#FR".to_string(),
+                ..Default::default()
+            },
+            ServerNode {
+                id: "n_wg".to_string(),
+                name: "CH WG".to_string(),
+                vless: "[Interface]\nPrivateKey = WgSecretPrivKeyBase64=\nAddress = 10.7.0.2/32\n[Peer]\nEndpoint = 198.51.100.15:51820".to_string(),
+                ..Default::default()
+            },
+            ServerNode {
+                id: "n_oc".to_string(),
+                name: "US OC".to_string(),
+                vless: "openconnect://ocuser:OcSecretPass@198.51.100.16:443".to_string(),
+                ..Default::default()
+            },
+        ]);
+
+        let logs = "[INFO] fetch happ://crypt3/SecretHappPayload Authorization: Bearer SuperSecretJwt123\n\
+                    [WARN] dial vless://99999999-8888-7777-6666-555555555555@198.51.100.20:443";
+        let diag = r#"{"exit_ip":"198.51.100.21","sub":"https://panel.secret-provider.net/token"}"#;
+        let (text, _path) = build_support_bundle(
+            &dir,
+            &st,
+            logs,
+            r#"{"token":"FlightSecretToken"}"#,
+            diag,
+            "0.4.22",
+            "0.7.4",
+        )
+        .unwrap();
+
+        let uuid_re = regex::Regex::new(
+            r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+        )
+        .unwrap();
+        let uri_re = regex::Regex::new(
+            r"(?i)(vless|vmess|trojan|ss|hy2|openconnect|happ|tdns)://[^\s\x22]+",
+        )
+        .unwrap();
+        let leaked_uris: Vec<&str> = uri_re
+            .find_iter(&text)
+            .map(|m| m.as_str())
+            .filter(|m| !m.ends_with("://<redacted>"))
+            .collect();
+        let leaked_ip_re = regex::Regex::new(r"198\.51\.100\.\d+").unwrap();
+
+        assert!(!uuid_re.is_match(&text), "UUID leaked in bundle:\n{text}");
+        assert!(
+            leaked_uris.is_empty(),
+            "URI leaked in bundle ({leaked_uris:?}):\n{text}"
+        );
+        assert!(
+            !leaked_ip_re.is_match(&text),
+            "Server IP leaked in bundle:\n{text}"
+        );
+        for secret in [
+            "SecretPublicKey123",
+            "SuperSecretPass",
+            "Hy2SecretPass",
+            "WgSecretPrivKeyBase64",
+            "OcSecretPass",
+            "SuperSecretJwt123",
+            "SecretHappPayload",
+            "FlightSecretToken",
+            "OfficeSecretWiFi",
+            "PrivateHandleKey",
+            "secret-dns-token",
+            "secret-provider.net",
+            "secret_support_chat",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "Secret '{secret}' leaked in bundle:\n{text}"
+            );
+        }
+        assert!(text.contains("https://www.gstatic.com/generate_204"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn transfer_ticket_roundtrip_and_import_merge() {
         let mut src = PersistedState::default();
         src.subscriptions.push(SubscriptionItem {
