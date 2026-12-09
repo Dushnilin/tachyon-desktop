@@ -8350,6 +8350,7 @@ fn is_current_process_elevated() -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn is_elevated() -> bool {
     is_current_process_elevated()
 }
