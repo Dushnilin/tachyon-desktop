@@ -12282,6 +12282,7 @@ pub fn flush_os_dns() {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn subtract_ipv4_cidr(
     cur_net: u32,
     cur_pfx: u8,
@@ -12315,6 +12316,7 @@ fn subtract_ipv4_cidr(
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn compute_ipv4_complement_cidrs(excluded: &[(std::net::Ipv4Addr, u8)]) -> Vec<String> {
     let mut cur: Vec<(u32, u8)> = vec![(0, 0)];
     for &(ip, raw_pfx) in excluded {
