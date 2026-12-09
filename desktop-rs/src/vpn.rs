@@ -1805,6 +1805,8 @@ struct RunningEngine {
     macos_helper: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     linux_helper: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    windows_helper: bool,
     running_config: Value,
     proxy_mode: bool,
     block_only: bool,
@@ -1829,6 +1831,13 @@ impl RunningEngine {
             self.worker_pid = None;
             #[cfg(target_os = "linux")]
             let _ = tokio::task::spawn_blocking(linux_helper::stop_tunnel).await;
+            return;
+        }
+        if self.windows_helper {
+            self.windows_helper = false;
+            self.worker_pid = None;
+            #[cfg(target_os = "windows")]
+            let _ = tokio::task::spawn_blocking(windows_helper::stop_tunnel).await;
             return;
         }
         let child_opt = self.worker.take();
@@ -2483,6 +2492,15 @@ impl VpnManager {
                     let cfg_c = cfg_path.clone();
                     reloaded =
                         tokio::task::spawn_blocking(move || linux_helper::reload_tunnel(&cfg_c))
+                            .await
+                            .unwrap_or(false);
+                }
+            } else if eng.windows_helper {
+                #[cfg(target_os = "windows")]
+                {
+                    let cfg_c = cfg_path.clone();
+                    reloaded =
+                        tokio::task::spawn_blocking(move || windows_helper::reload_tunnel(&cfg_c))
                             .await
                             .unwrap_or(false);
                 }
@@ -5067,6 +5085,16 @@ impl VpnManager {
                             .await
                             .unwrap_or(false);
                         }
+                    } else if eng.windows_helper {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let cfg_c = cfg_path.clone();
+                            reloaded = tokio::task::spawn_blocking(move || {
+                                windows_helper::reload_tunnel(&cfg_c)
+                            })
+                            .await
+                            .unwrap_or(false);
+                        }
                     } else if eng.worker.is_some() || eng.worker_pid.is_some() || eng.macos_helper {
                         let body = json!({ "path": cfg_path.to_string_lossy() }).to_string();
                         if let Ok((status, _)) = clash_api_request(
@@ -5188,6 +5216,7 @@ impl VpnManager {
         let mut started_worker_pid: Option<u32> = None;
         let mut started_macos_helper = false;
         let mut started_linux_helper = false;
+        let mut started_windows_helper = false;
 
         // On Windows/macOS/Linux, opening a TUN adapter (Wintun / utun / /dev/net/tun)
         // requires administrator/root privileges. Note that `core_runtime::inbound::tun::Tun::bind`
@@ -5230,6 +5259,7 @@ impl VpnManager {
                                 started_worker_pid = w.pid;
                                 started_macos_helper = w.macos_helper;
                                 started_linux_helper = w.linux_helper;
+                                started_windows_helper = w.windows_helper;
                             }
                             Err(elev_err) => {
                                 self.emit_vpn(json!({
@@ -5264,6 +5294,7 @@ impl VpnManager {
                                 started_worker_pid = w.pid;
                                 started_macos_helper = w.macos_helper;
                                 started_linux_helper = w.linux_helper;
+                                started_windows_helper = w.windows_helper;
                             }
                             Err(elev_err) => {
                                 self.emit_vpn(json!({
@@ -5310,6 +5341,7 @@ impl VpnManager {
                 worker_pid: started_worker_pid,
                 macos_helper: started_macos_helper,
                 linux_helper: started_linux_helper,
+                windows_helper: started_windows_helper,
                 running_config: cfg_val.clone(),
                 proxy_mode: opts.proxy_mode,
                 block_only: opts.block_only,
@@ -5331,6 +5363,7 @@ impl VpnManager {
                 worker_pid: started_worker_pid,
                 macos_helper: started_macos_helper,
                 linux_helper: started_linux_helper,
+                windows_helper: started_windows_helper,
                 running_config: cfg_val.clone(),
                 proxy_mode: opts.proxy_mode,
                 block_only: opts.block_only,
@@ -7182,12 +7215,18 @@ impl VpnManager {
         {
             let (status, summary) = if is_current_process_elevated() {
                 ("ok", "Запущено от имени администратора")
-            } else if is_running && !running_in_proc {
-                ("ok", "Обычный режим (TUN через привилегированный процесс)")
+            } else if windows_helper::active_mode() == Some("service") {
+                ("ok", "Служба Windows активна (TachyonService, без UAC)")
+            } else if windows_helper::active_mode() == Some("session")
+                || (is_running && !running_in_proc)
+            {
+                ("ok", "Сессионная служба TUN активна (без повторных UAC)")
+            } else if windows_helper::service_status().0 {
+                ("ok", "Служба Windows установлена (TachyonService, без UAC)")
             } else {
                 (
                     "warn",
-                    "Без прав администратора (для TUN потребуется UAC или запуск от администратора)",
+                    "Без прав администратора (установите службу Windows в Настройках или потребуется 1 UAC за сессию)",
                 )
             };
             let priv_step = json!({
@@ -8781,6 +8820,8 @@ struct SpawnedWorker {
     macos_helper: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     linux_helper: bool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    windows_helper: bool,
 }
 
 #[cfg(unix)]
@@ -8816,9 +8857,8 @@ pub fn fix_data_dir_files_ownership(data_dir: &Path) {
     }
 }
 
-#[cfg(unix)]
+#[cfg_attr(not(any(unix, target_os = "windows")), allow(dead_code))]
 fn sanitize_helper_root_config(root: &mut Value, base_dir: &Path) -> Result<(), String> {
-    let base_str = base_dir.to_string_lossy();
     let is_under_base = |raw: &str| -> bool {
         let p = Path::new(raw);
         if p.components()
@@ -8853,12 +8893,13 @@ fn sanitize_helper_root_config(root: &mut Value, base_dir: &Path) -> Result<(), 
             );
         }
         if let Some(cf) = exp.get_mut("cache_file").and_then(Value::as_object_mut) {
+            let safe_cache = base_dir.join("cache.db");
             let keep = cf
                 .get("path")
                 .and_then(Value::as_str)
                 .is_some_and(is_under_base);
             if !keep {
-                cf.insert("path".to_string(), json!(format!("{base_str}/cache.db")));
+                cf.insert("path".to_string(), json!(safe_cache.to_string_lossy()));
             }
         }
     }
@@ -8882,6 +8923,877 @@ fn sanitize_helper_root_config(root: &mut Value, base_dir: &Path) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn load_and_validate_windows_helper_config(cfg_str: &str) -> Result<(Value, PathBuf), String> {
+    use std::ffi::OsStr;
+    let canon = fs::canonicalize(cfg_str)
+        .map_err(|e| format!("Не найден файл конфигурации {cfg_str}: {e}"))?;
+    if canon.file_name() != Some(OsStr::new("config.json")) {
+        return Err("Недопустимое имя файла конфигурации".to_string());
+    }
+    let meta = fs::metadata(&canon)
+        .map_err(|e| format!("Не удалось прочитать метаданные конфига: {e}"))?;
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return Err("Некорректный размер файла конфигурации".to_string());
+    }
+    let raw = fs::read_to_string(&canon).map_err(|e| format!("Ошибка чтения конфигурации: {e}"))?;
+    core_config::check_str(&raw).map_err(|e| format!("Ошибка валидации конфигурации: {e}"))?;
+    let mut root: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Ошибка разбора JSON конфигурации: {e}"))?;
+    let base_dir = canon
+        .parent()
+        .ok_or_else(|| "Некорректный каталог конфигурации".to_string())?
+        .to_path_buf();
+    sanitize_helper_root_config(&mut root, &base_dir)?;
+    let sanitized = serde_json::to_string(&root)
+        .map_err(|e| format!("Ошибка сериализации конфигурации: {e}"))?;
+    core_config::check_str(&sanitized)
+        .map_err(|e| format!("Ошибка валидации конфигурации: {e}"))?;
+    Ok((root, base_dir))
+}
+
+#[cfg(target_os = "windows")]
+mod windows_helper {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use core_runtime::BoxInstance;
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::net::TcpListener;
+
+    pub const SERVICE_NAME: &str = "TachyonService";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct HelperEndpoint {
+        port: u16,
+        token: String,
+        pid: u32,
+        version: String,
+        mode: String,
+    }
+
+    pub fn service_ipc_path() -> PathBuf {
+        let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        PathBuf::from(base).join("Tachyon").join("service-ipc.json")
+    }
+
+    pub fn session_ipc_path() -> PathBuf {
+        super::app_data_dir().join(format!("win-helper-{}.json", std::process::id()))
+    }
+
+    pub fn cleanup_stale_session_files() {
+        let dir = super::app_data_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s
+                .strip_prefix("win-helper-")
+                .and_then(|r| r.strip_suffix(".json"))
+                && let Ok(pid) = rest.parse::<u32>()
+                && !super::is_pid_alive(pid)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn read_endpoint(path: &Path) -> Option<HelperEndpoint> {
+        let raw = fs::read_to_string(path).ok()?;
+        let ep: HelperEndpoint = serde_json::from_str(raw.trim()).ok()?;
+        if ep.port == 0 || ep.token.is_empty() {
+            return None;
+        }
+        Some(ep)
+    }
+
+    fn write_endpoint_atomic(path: &Path, ep: &HelperEndpoint) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string(ep).unwrap_or_default();
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, body.as_bytes())?;
+        if fs::rename(&tmp, path).is_err() {
+            fs::write(path, body.as_bytes())?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
+    }
+
+    fn endpoint_request(
+        ep: &HelperEndpoint,
+        mut req: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        if let Some(obj) = req.as_object_mut() {
+            obj.insert("token".to_string(), json!(ep.token));
+        }
+        let addr: SocketAddr = format!("127.0.0.1:{}", ep.port)
+            .parse()
+            .map_err(|e| format!("Некорректный адрес службы Windows: {e}"))?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|e| format!("Служба Windows не отвечает ({e})"))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let line = format!("{req}\n");
+        stream
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("Ошибка записи в IPC службы Windows: {e}"))?;
+        let _ = stream.flush();
+
+        let mut reader = BufReader::new(stream);
+        let mut resp_line = String::new();
+        reader
+            .by_ref()
+            .take(64 * 1024)
+            .read_line(&mut resp_line)
+            .map_err(|e| format!("Таймаут ответа службы Windows: {e}"))?;
+        serde_json::from_str::<Value>(resp_line.trim())
+            .map_err(|e| format!("Некорректный ответ службы Windows: {e}"))
+    }
+
+    fn ping_endpoint(path: &Path, timeout: Duration) -> Option<(HelperEndpoint, Option<String>)> {
+        let ep = read_endpoint(path)?;
+        let resp = endpoint_request(&ep, json!({ "cmd": "ping" }), timeout).ok()?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            let ver = resp
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| (!ep.version.is_empty()).then(|| ep.version.clone()));
+            Some((ep, ver))
+        } else {
+            None
+        }
+    }
+
+    fn active_endpoint() -> Option<(HelperEndpoint, bool)> {
+        if let Some((ep, _)) = ping_endpoint(&service_ipc_path(), Duration::from_millis(450)) {
+            return Some((ep, true));
+        }
+        if let Some((ep, _)) = ping_endpoint(&session_ipc_path(), Duration::from_millis(450)) {
+            return Some((ep, false));
+        }
+        None
+    }
+
+    pub fn service_status() -> (bool, Option<String>) {
+        if let Some((_, ver)) = ping_endpoint(&service_ipc_path(), Duration::from_millis(450)) {
+            (true, ver)
+        } else {
+            (false, None)
+        }
+    }
+
+    pub fn active_mode() -> Option<&'static str> {
+        match active_endpoint() {
+            Some((_, true)) => Some("service"),
+            Some((_, false)) => Some("session"),
+            None => None,
+        }
+    }
+
+    pub fn ensure_running() -> Result<(), String> {
+        if active_endpoint().is_some() {
+            return Ok(());
+        }
+        let ipc_path = session_ipc_path();
+        let _ = fs::remove_file(&ipc_path);
+
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let params = format!(
+            "--windows-helper --ipc-file \"{}\" --parent-pid {}",
+            super::escape_win_cmd_arg(&ipc_path.to_string_lossy()),
+            std::process::id()
+        );
+        let launched_pid = super::launch_windows_elevated_with_params_sync(&exe, &params, false)?;
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline {
+            if ping_endpoint(&ipc_path, Duration::from_millis(450)).is_some() {
+                return Ok(());
+            }
+            if let Some(pid) = launched_pid
+                && !super::is_pid_alive(pid)
+                && Instant::now() + Duration::from_secs(22) < deadline
+            {
+                return Err("Сессионная служба TUN завершилась при запуске".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        Err("Таймаут запуска сессионной службы Windows".to_string())
+    }
+
+    pub fn start_tunnel(cfg_path: &Path) -> Result<Option<u32>, String> {
+        let Some((ep, _)) = active_endpoint() else {
+            return Err("Привилегированная служба Windows не запущена".to_string());
+        };
+        let resp = endpoint_request(
+            &ep,
+            json!({
+                "cmd": "start",
+                "config_path": cfg_path.to_string_lossy()
+            }),
+            Duration::from_secs(35),
+        )?;
+        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+            let pid = resp
+                .get("pid")
+                .and_then(Value::as_u64)
+                .map(|p| p as u32)
+                .or(Some(ep.pid));
+            Ok(pid)
+        } else {
+            Err(resp
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Не удалось запустить туннель через службу Windows")
+                .to_string())
+        }
+    }
+
+    pub fn reload_tunnel(cfg_path: &Path) -> bool {
+        let Some((ep, _)) = active_endpoint() else {
+            return false;
+        };
+        matches!(
+            endpoint_request(
+                &ep,
+                json!({
+                    "cmd": "reload",
+                    "config_path": cfg_path.to_string_lossy()
+                }),
+                Duration::from_secs(20),
+            ),
+            Ok(doc) if doc.get("ok").and_then(Value::as_bool) == Some(true)
+        )
+    }
+
+    pub fn stop_tunnel() {
+        if let Some((ep, _)) = active_endpoint() {
+            let _ = endpoint_request(&ep, json!({ "cmd": "stop" }), Duration::from_secs(12));
+        }
+    }
+
+    pub fn send_kill_switch(enable: bool, allowed: &[String]) -> bool {
+        let Some((ep, _)) = active_endpoint() else {
+            return false;
+        };
+        matches!(
+            endpoint_request(
+                &ep,
+                json!({
+                    "cmd": "kill_switch",
+                    "enable": enable,
+                    "allowed": allowed
+                }),
+                Duration::from_secs(10),
+            ),
+            Ok(doc) if doc.get("ok").and_then(Value::as_bool) == Some(true)
+        )
+    }
+
+    pub fn shutdown_session_daemon() {
+        let path = session_ipc_path();
+        if let Some(ep) = read_endpoint(&path) {
+            let _ = endpoint_request(&ep, json!({ "cmd": "shutdown" }), Duration::from_secs(6));
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    async fn start_or_reload_from_path(
+        cfg_str: &str,
+        allow_in_place: bool,
+        engine: &Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+    ) -> Result<(), String> {
+        let (root, _base_dir) = super::load_and_validate_windows_helper_config(cfg_str)?;
+
+        if allow_in_place {
+            let mut guard = engine.lock().await;
+            if let Some(bx) = guard.as_mut()
+                && bx.reload_in_place(&root).await.is_ok()
+            {
+                super::flush_os_dns();
+                return Ok(());
+            }
+        }
+
+        let prev = engine.lock().await.take();
+        if let Some(mut old) = prev {
+            old.shutdown_wait().await;
+            super::cleanup_orphaned_wintun_routes();
+        }
+
+        let mut bx = core_runtime::start(&root)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some(msg) = super::detect_passive_tun_error(&root) {
+            bx.shutdown_wait().await;
+            super::cleanup_orphaned_wintun_routes();
+            return Err(msg);
+        }
+        super::flush_os_dns();
+        *engine.lock().await = Some(bx);
+        Ok(())
+    }
+
+    async fn handle_client(
+        stream: tokio::net::TcpStream,
+        expected_token: Arc<String>,
+        is_service: bool,
+        engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+        op_lock: Arc<tokio::sync::Mutex<()>>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+    ) {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = TokioBufReader::new(read_half);
+        let mut line = String::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = Vec::with_capacity(512);
+            loop {
+                let mut byte = [0u8; 1];
+                let n = reader.read(&mut byte).await?;
+                if n == 0 || byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+                if buf.len() > 16 * 1024 {
+                    return Err(std::io::Error::other("request too large"));
+                }
+            }
+            line = String::from_utf8_lossy(&buf).into_owned();
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+
+        let Ok(Ok(())) = read_res else {
+            return;
+        };
+        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+            let _ = write_half
+                .write_all(b"{\"ok\":false,\"error\":\"invalid json\"}\n")
+                .await;
+            return;
+        };
+
+        let req_token = req.get("token").and_then(Value::as_str).unwrap_or("");
+        if !crate::ipc::constant_time_eq(req_token.as_bytes(), expected_token.as_bytes()) {
+            let _ = write_half
+                .write_all(b"{\"ok\":false,\"error\":\"unauthorized\"}\n")
+                .await;
+            return;
+        }
+
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        let mut stop_daemon = false;
+
+        let reply = match cmd {
+            "ping" => {
+                let running = engine.lock().await.is_some();
+                json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "running": running,
+                    "pid": std::process::id(),
+                    "mode": if is_service { "service" } else { "session" }
+                })
+            }
+            "start" | "reload" => {
+                let _op = op_lock.lock().await;
+                let cfg_str = req.get("config_path").and_then(Value::as_str).unwrap_or("");
+                let allow_in_place = cmd == "reload";
+                match start_or_reload_from_path(cfg_str, allow_in_place, &engine).await {
+                    Ok(()) => json!({ "ok": true, "pid": std::process::id() }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            "stop" => {
+                let _op = op_lock.lock().await;
+                let prev = engine.lock().await.take();
+                if let Some(mut bx) = prev {
+                    bx.shutdown_wait().await;
+                }
+                super::apply_kill_switch_with_allowed_local(false, &[]);
+                super::cleanup_orphaned_wintun_routes();
+                super::flush_os_dns();
+                json!({ "ok": true })
+            }
+            "kill_switch" => {
+                let _op = op_lock.lock().await;
+                let enable = req.get("enable").and_then(Value::as_bool).unwrap_or(false);
+                let allowed: Vec<String> = req
+                    .get("allowed")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                super::apply_kill_switch_with_allowed_local(enable, &allowed);
+                json!({ "ok": true })
+            }
+            "shutdown" => {
+                if is_service {
+                    json!({ "ok": false, "error": "service cannot be shut down via IPC" })
+                } else {
+                    let _op = op_lock.lock().await;
+                    let prev = engine.lock().await.take();
+                    if let Some(mut bx) = prev {
+                        bx.shutdown_wait().await;
+                    }
+                    super::apply_kill_switch_with_allowed_local(false, &[]);
+                    super::cleanup_orphaned_wintun_routes();
+                    super::flush_os_dns();
+                    stop_daemon = true;
+                    json!({ "ok": true })
+                }
+            }
+            _ => json!({ "ok": false, "error": "unknown command" }),
+        };
+
+        let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+        let _ = write_half.flush().await;
+        if stop_daemon {
+            let _ = shutdown_tx.send(true);
+        }
+    }
+
+    pub fn run_ipc_server(
+        ipc_path: PathBuf,
+        is_service: bool,
+        parent_pid: Option<u32>,
+        mut external_stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> i32 {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime for Windows helper");
+
+        rt.block_on(async move {
+            let mut rnd = [0u8; 32];
+            if getrandom::fill(&mut rnd).is_err() {
+                return 1;
+            }
+            let token = Arc::new(rnd.iter().map(|b| format!("{b:02x}")).collect::<String>());
+
+            let listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(l) => l,
+                Err(_) => return 1,
+            };
+            let Ok(local_addr) = listener.local_addr() else {
+                return 1;
+            };
+
+            let ep = HelperEndpoint {
+                port: local_addr.port(),
+                token: (*token).clone(),
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                mode: if is_service {
+                    "service".to_string()
+                } else {
+                    "session".to_string()
+                },
+            };
+            if write_endpoint_atomic(&ipc_path, &ep).is_err() {
+                return 1;
+            }
+
+            let engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
+            let op_lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let mut parent_tick = tokio::time::interval(Duration::from_millis(500));
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = external_stop_rx.changed() => {
+                        if *external_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = parent_tick.tick(), if parent_pid.is_some() => {
+                        if let Some(ppid) = parent_pid
+                            && !super::is_pid_alive(ppid)
+                        {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        let (stream, _) = match accept_res {
+                            Ok(pair) => pair,
+                            Err(_) => continue,
+                        };
+                        let tok = Arc::clone(&token);
+                        let eng = Arc::clone(&engine);
+                        let op = Arc::clone(&op_lock);
+                        let stx = shutdown_tx.clone();
+                        tokio::spawn(async move {
+                            handle_client(stream, tok, is_service, eng, op, stx).await;
+                        });
+                    }
+                }
+            }
+
+            let _op = op_lock.lock().await;
+            let prev = engine.lock().await.take();
+            if let Some(mut bx) = prev {
+                bx.shutdown_wait().await;
+            }
+            if !cfg!(test) {
+                super::apply_kill_switch_with_allowed_local(false, &[]);
+                super::cleanup_orphaned_wintun_routes();
+                super::flush_os_dns();
+            }
+            let _ = fs::remove_file(&ipc_path);
+            0
+        })
+    }
+
+    pub fn run_helper_daemon(args: &[String]) -> i32 {
+        let mut ipc_path: Option<PathBuf> = None;
+        let mut parent_pid: Option<u32> = None;
+        let mut i = 0usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--ipc-file" if i + 1 < args.len() => {
+                    ipc_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--parent-pid" if i + 1 < args.len() => {
+                    parent_pid = args[i + 1].trim().parse::<u32>().ok().filter(|&p| p > 0);
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        let Some(ipc_path) = ipc_path else {
+            return 2;
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        run_ipc_server(ipc_path, false, parent_pid, rx)
+    }
+
+    // Windows Service Control Manager (SCM) FFI
+    const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
+    const SERVICE_STOPPED: u32 = 1;
+    const SERVICE_START_PENDING: u32 = 2;
+    const SERVICE_STOP_PENDING: u32 = 3;
+    const SERVICE_RUNNING: u32 = 4;
+    const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
+    const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
+    const SERVICE_CONTROL_STOP: u32 = 1;
+    const SERVICE_CONTROL_INTERROGATE: u32 = 4;
+    const SERVICE_CONTROL_SHUTDOWN: u32 = 5;
+    const NO_ERROR: u32 = 0;
+
+    type ServiceStatusHandle = *mut std::ffi::c_void;
+
+    #[repr(C)]
+    struct ServiceTableEntryW {
+        lp_service_name: *const u16,
+        lp_service_proc: Option<unsafe extern "system" fn(u32, *mut *mut u16)>,
+    }
+
+    #[repr(C)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn StartServiceCtrlDispatcherW(lp_service_start_table: *const ServiceTableEntryW) -> i32;
+        fn RegisterServiceCtrlHandlerExW(
+            lp_service_name: *const u16,
+            lp_handler_proc: unsafe extern "system" fn(
+                u32,
+                u32,
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> u32,
+            lp_context: *mut std::ffi::c_void,
+        ) -> ServiceStatusHandle;
+        fn SetServiceStatus(
+            h_service_status: ServiceStatusHandle,
+            lp_service_status: *const ServiceStatus,
+        ) -> i32;
+    }
+
+    static SVC_STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static SVC_STOP_TX: OnceLock<Mutex<Option<tokio::sync::watch::Sender<bool>>>> = OnceLock::new();
+
+    fn report_service_status(state: u32, exit_code: u32, wait_hint: u32) {
+        let raw = SVC_STATUS_HANDLE.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let controls = if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        };
+        let status = ServiceStatus {
+            dw_service_type: SERVICE_WIN32_OWN_PROCESS,
+            dw_current_state: state,
+            dw_controls_accepted: controls,
+            dw_win32_exit_code: exit_code,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: if state == SERVICE_RUNNING || state == SERVICE_STOPPED {
+                0
+            } else {
+                1
+            },
+            dw_wait_hint: wait_hint,
+        };
+        unsafe {
+            let _ = SetServiceStatus(raw as ServiceStatusHandle, &status);
+        }
+    }
+
+    unsafe extern "system" fn service_ctrl_handler(
+        dw_control: u32,
+        _dw_event_type: u32,
+        _lp_event_data: *mut std::ffi::c_void,
+        _lp_context: *mut std::ffi::c_void,
+    ) -> u32 {
+        match dw_control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                report_service_status(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+                if let Some(lock) = SVC_STOP_TX.get()
+                    && let Ok(guard) = lock.lock()
+                    && let Some(tx) = guard.as_ref()
+                {
+                    let _ = tx.send(true);
+                }
+                NO_ERROR
+            }
+            SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+            _ => NO_ERROR,
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        let name_w: Vec<u16> = SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(
+                name_w.as_ptr(),
+                service_ctrl_handler,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() {
+            return;
+        }
+        SVC_STATUS_HANDLE.store(handle as usize, Ordering::Release);
+        report_service_status(SERVICE_START_PENDING, NO_ERROR, 3000);
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let lock = SVC_STOP_TX.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = lock.lock() {
+            *g = Some(stop_tx);
+        }
+
+        report_service_status(SERVICE_RUNNING, NO_ERROR, 0);
+        let code = run_ipc_server(service_ipc_path(), true, None, stop_rx);
+        let exit_code = if code == 0 { NO_ERROR } else { 1 };
+        report_service_status(SERVICE_STOPPED, exit_code, 0);
+    }
+
+    pub fn run_service_daemon() -> i32 {
+        let name_w: Vec<u16> = SERVICE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let table = [
+            ServiceTableEntryW {
+                lp_service_name: name_w.as_ptr(),
+                lp_service_proc: Some(service_main),
+            },
+            ServiceTableEntryW {
+                lp_service_name: std::ptr::null(),
+                lp_service_proc: None,
+            },
+        ];
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if ok == 0 { 1 } else { 0 }
+    }
+
+    fn run_sc(args: &[&str]) -> bool {
+        Command::new("sc.exe")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    pub fn run_install_service_cli() -> i32 {
+        let Ok(exe) = std::env::current_exe() else {
+            return 1;
+        };
+        let bin_path = format!("\"{}\" --windows-service", exe.display());
+        let _ = run_sc(&["stop", SERVICE_NAME]);
+        for _ in 0..20 {
+            if !service_status().0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = run_sc(&["delete", SERVICE_NAME]);
+        std::thread::sleep(Duration::from_millis(300));
+
+        if !run_sc(&[
+            "create",
+            SERVICE_NAME,
+            "binPath=",
+            &bin_path,
+            "start=",
+            "auto",
+            "DisplayName=",
+            "Tachyon Network Service",
+            "obj=",
+            "LocalSystem",
+        ]) {
+            return 1;
+        }
+        let _ = run_sc(&[
+            "description",
+            SERVICE_NAME,
+            "Tachyon privileged TUN and routing service",
+        ]);
+        let _ = run_sc(&[
+            "failure",
+            SERVICE_NAME,
+            "reset=",
+            "86400",
+            "actions=",
+            "restart/3000/restart/5000/restart/10000",
+        ]);
+        if !run_sc(&["start", SERVICE_NAME]) {
+            return 1;
+        }
+        0
+    }
+
+    pub fn run_uninstall_service_cli() -> i32 {
+        let _ = run_sc(&["stop", SERVICE_NAME]);
+        for _ in 0..20 {
+            if !service_status().0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let ok = run_sc(&["delete", SERVICE_NAME]);
+        let _ = fs::remove_file(service_ipc_path());
+        if ok { 0 } else { 1 }
+    }
+
+    pub fn install_service() -> Result<(), String> {
+        if super::is_current_process_elevated() {
+            if run_install_service_cli() != 0 {
+                return Err("Не удалось установить службу Windows (sc.exe)".to_string());
+            }
+        } else {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            super::launch_windows_elevated_with_params_sync(
+                &exe,
+                "--install-windows-service",
+                true,
+            )?;
+        }
+        for _ in 0..35 {
+            if service_status().0 {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Err("Служба Windows установлена, но не отвечает на IPC".to_string())
+    }
+
+    pub fn uninstall_service() -> Result<(), String> {
+        if super::is_current_process_elevated() {
+            let _ = run_uninstall_service_cli();
+        } else {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            super::launch_windows_elevated_with_params_sync(
+                &exe,
+                "--uninstall-windows-service",
+                true,
+            )?;
+        }
+        let _ = fs::remove_file(service_ipc_path());
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn windows_service_status() -> (bool, Option<String>) {
+    windows_helper::service_status()
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_windows_service() -> Result<(), String> {
+    windows_helper::install_service()
+}
+
+#[cfg(target_os = "windows")]
+pub fn uninstall_windows_service() -> Result<(), String> {
+    windows_helper::uninstall_service()
+}
+
+pub fn shutdown_windows_session_helper() {
+    #[cfg(target_os = "windows")]
+    windows_helper::shutdown_session_daemon();
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_windows_helper_daemon(args: &[String]) -> i32 {
+    windows_helper::run_helper_daemon(args)
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_windows_service_daemon() -> i32 {
+    windows_helper::run_service_daemon()
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_install_windows_service_cli() -> i32 {
+    windows_helper::run_install_service_cli()
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_uninstall_windows_service_cli() -> i32 {
+    windows_helper::run_uninstall_service_cli()
 }
 
 #[cfg(unix)]
@@ -9940,6 +10852,13 @@ pub fn cleanup_stale_state_on_startup() {
     }
     #[cfg(target_os = "linux")]
     linux_helper::cleanup_stale_sockets();
+    #[cfg(target_os = "windows")]
+    {
+        windows_helper::cleanup_stale_session_files();
+        if windows_helper::service_status().0 {
+            windows_helper::stop_tunnel();
+        }
+    }
     if let Some(stale_pid) = read_core_pid_file()
         && is_pid_alive(stale_pid)
     {
@@ -9969,6 +10888,11 @@ pub fn cleanup_stale_state_on_startup() {
 }
 
 pub fn emergency_cleanup_on_panic() {
+    #[cfg(target_os = "windows")]
+    {
+        windows_helper::stop_tunnel();
+        windows_helper::shutdown_session_daemon();
+    }
     let stop_file = app_data_dir().join("config.stop");
     let _ = fs::write(&stop_file, b"1");
     if proxy_points_to_us() {
@@ -9979,39 +10903,56 @@ pub fn emergency_cleanup_on_panic() {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn format_win_worker_params(cfg_path: &str, parent_pid: &str) -> String {
-    let mut escaped = cfg_path.replace('"', "\\\"");
+fn escape_win_cmd_arg(raw: &str) -> String {
+    let mut escaped = raw.replace('"', "\\\"");
     if escaped.ends_with('\\') {
         escaped.push('\\');
     }
+    escaped
+}
+
+#[cfg(test)]
+fn format_win_worker_params(cfg_path: &str, parent_pid: &str) -> String {
+    let escaped = escape_win_cmd_arg(cfg_path);
     format!("--run-core \"{escaped}\" --parent-pid {parent_pid}")
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn format_powershell_runas_params(
+    exe_path: &str,
+    work_dir: Option<&str>,
+    params: &str,
+    wait_exit: bool,
+) -> String {
+    let esc_ps = |s: &str| s.replace('\'', "''");
+    let wd_arg = work_dir
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(" -WorkingDirectory '{}'", esc_ps(d)))
+        .unwrap_or_default();
+    let wait_arg = if wait_exit { " -Wait" } else { "" };
+    format!(
+        "$p = Start-Process -FilePath '{}' -ArgumentList '{}'{wd_arg} -Verb RunAs -WindowStyle Hidden{wait_arg} -PassThru; if ($p) {{ Write-Output $p.Id }} else {{ exit 1 }}",
+        esc_ps(exe_path),
+        esc_ps(params),
+    )
+}
+
+#[cfg(test)]
 fn format_powershell_runas_command(
     exe_path: &str,
     work_dir: Option<&str>,
     cfg_path: &str,
     parent_pid: &str,
 ) -> String {
-    let esc_ps = |s: &str| s.replace('\'', "''");
     let params = format_win_worker_params(cfg_path, parent_pid);
-    let wd_arg = work_dir
-        .filter(|d| !d.is_empty())
-        .map(|d| format!(" -WorkingDirectory '{}'", esc_ps(d)))
-        .unwrap_or_default();
-    format!(
-        "$p = Start-Process -FilePath '{}' -ArgumentList '{}'{wd_arg} -Verb RunAs -WindowStyle Hidden -PassThru; if ($p) {{ Write-Output $p.Id }} else {{ exit 1 }}",
-        esc_ps(exe_path),
-        esc_ps(&params),
-    )
+    format_powershell_runas_params(exe_path, work_dir, &params, false)
 }
 
 #[cfg(target_os = "windows")]
-async fn run_powershell_runas_fallback(
+fn run_powershell_runas_params_sync(
     exe: &Path,
-    cfg_str: &str,
-    parent_pid: &str,
+    params_str: &str,
+    wait_exit: bool,
     primary_win_err: u32,
 ) -> Result<Option<u32>, String> {
     use std::io::Read;
@@ -10022,11 +10963,11 @@ async fn run_powershell_runas_fallback(
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty());
-    let ps_cmd = format_powershell_runas_command(
+    let ps_cmd = format_powershell_runas_params(
         &exe.to_string_lossy(),
         work_dir.as_deref(),
-        cfg_str,
-        parent_pid,
+        params_str,
+        wait_exit,
     );
 
     let mut launcher = Command::new("powershell.exe")
@@ -10057,7 +10998,7 @@ async fn run_powershell_runas_fallback(
                 status_opt = Some(st);
                 break;
             }
-            Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(format!("Ошибка ожидания UAC через PowerShell: {e}")),
         }
     }
@@ -10097,17 +11038,19 @@ async fn run_powershell_runas_fallback(
         .lines()
         .find_map(|l| l.trim().parse::<u32>().ok())
         .filter(|&p| p != 0);
-    Ok(ps_pid.or_else(read_core_pid_file))
+    Ok(ps_pid)
 }
 
 #[cfg(target_os = "windows")]
-async fn launch_windows_elevated_worker(
+fn launch_windows_elevated_with_params_sync(
     exe: &Path,
-    cfg_str: &str,
-    parent_pid: &str,
+    params_str: &str,
+    wait_exit: bool,
 ) -> Result<Option<u32>, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HINSTANCE, HWND};
-    use windows_sys::Win32::System::Threading::GetProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessId, WaitForSingleObject,
+    };
     use windows_sys::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -10161,69 +11104,68 @@ async fn launch_windows_elevated_worker(
         }
     }
 
-    let exe_c = exe.to_path_buf();
-    let cfg_c = cfg_str.to_string();
-    let ppid_c = parent_pid.to_string();
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let co_hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let _com_guard = ComGuard(co_hr == 0 || co_hr == 1);
 
-    std::thread::Builder::new()
-        .name("win-uac-elevate".to_string())
-        .spawn(move || {
-            let co_hr = unsafe {
-                CoInitializeEx(
-                    std::ptr::null(),
-                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
-                )
-            };
-            // S_OK (0) и S_FALSE (1) требуют парного CoUninitialize().
-            let _com_guard = ComGuard(co_hr == 0 || co_hr == 1);
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb_w = to_wide("runas");
+    let file_w = to_wide(&exe.to_string_lossy());
+    let params_w = to_wide(params_str);
+    let dir_w = exe
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| to_wide(&s));
 
-            let to_wide =
-                |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-            let verb_w = to_wide("runas");
-            let file_w = to_wide(&exe_c.to_string_lossy());
-            let params_str = format_win_worker_params(&cfg_c, &ppid_c);
-            let params_w = to_wide(&params_str);
-            let dir_w = exe_c
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .map(|s| to_wide(&s));
+    let mut sei: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
+    sei.cb_size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
+    sei.f_mask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    sei.lp_verb = verb_w.as_ptr();
+    sei.lp_file = file_w.as_ptr();
+    sei.lp_parameters = params_w.as_ptr();
+    sei.lp_directory = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    sei.n_show = SW_HIDE;
 
-            let mut sei: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
-            sei.cb_size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
-            sei.f_mask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-            sei.lp_verb = verb_w.as_ptr();
-            sei.lp_file = file_w.as_ptr();
-            sei.lp_parameters = params_w.as_ptr();
-            sei.lp_directory = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
-            sei.n_show = SW_HIDE;
-
-            let ok = unsafe { ShellExecuteExW(&mut sei) };
-            let res = if ok == 0 {
-                Err(unsafe { GetLastError() })
-            } else {
-                let spawned_pid = if !sei.h_process.is_null() {
-                    let p = unsafe { GetProcessId(sei.h_process) };
-                    unsafe {
-                        let _ = CloseHandle(sei.h_process);
-                    }
-                    (p != 0).then_some(p)
-                } else {
-                    None
-                };
-                Ok(spawned_pid)
-            };
-            let _ = tx.send(res);
-        })
-        .map_err(|e| format!("UAC thread error: {e}"))?;
-
-    match rx.await {
-        Ok(Ok(pid_opt)) => Ok(pid_opt.or_else(read_core_pid_file)),
-        Ok(Err(ERROR_CANCELLED)) => Err("Запрос прав администратора отклонён".to_string()),
-        Ok(Err(win_err)) => run_powershell_runas_fallback(exe, cfg_str, parent_pid, win_err).await,
-        Err(e) => Err(format!("UAC channel error: {e}")),
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 {
+        let win_err = unsafe { GetLastError() };
+        if win_err == ERROR_CANCELLED {
+            return Err("Запрос прав администратора отклонён".to_string());
+        }
+        return run_powershell_runas_params_sync(exe, params_str, wait_exit, win_err);
     }
+
+    let spawned_pid = if !sei.h_process.is_null() {
+        let p = unsafe { GetProcessId(sei.h_process) };
+        if wait_exit {
+            unsafe {
+                let _ = WaitForSingleObject(sei.h_process, 45_000);
+            }
+            let mut code = 0u32;
+            let got = unsafe { GetExitCodeProcess(sei.h_process, &mut code) } != 0;
+            unsafe {
+                let _ = CloseHandle(sei.h_process);
+            }
+            if got && code != 0 {
+                return Err(format!(
+                    "Привилегированная команда завершилась с кодом {code}"
+                ));
+            }
+        } else {
+            unsafe {
+                let _ = CloseHandle(sei.h_process);
+            }
+        }
+        (p != 0).then_some(p)
+    } else {
+        None
+    };
+    Ok(spawned_pid)
 }
 
 async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedWorker, String> {
@@ -10251,6 +11193,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
                     pid,
                     macos_helper: true,
                     linux_helper: false,
+                    windows_helper: false,
                 });
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -10290,6 +11233,7 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
                     pid,
                     macos_helper: false,
                     linux_helper: true,
+                    windows_helper: false,
                 });
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -10298,87 +11242,44 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
         Err("Таймаут запуска ядра через службу Linux".to_string())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
     {
-        if let Some(stale_pid) = read_core_pid_file()
-            && is_pid_alive(stale_pid)
-        {
-            stop_worker_process(None, Some(stale_pid)).await;
-        }
         let _ = fs::remove_file(app_data_dir().join("config.stop"));
         let _ = fs::remove_file(core_pid_path());
         let _ = fs::remove_file(core_err_path());
         let _ = fs::remove_file(core_ready_path());
 
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let cfg_str = cfg_path.to_string_lossy().into_owned();
-        let parent_pid = std::process::id().to_string();
+        let cfg_owned = cfg_path.to_path_buf();
+        let pid = tokio::task::spawn_blocking(move || -> Result<Option<u32>, String> {
+            windows_helper::ensure_running()?;
+            windows_helper::start_tunnel(&cfg_owned)
+        })
+        .await
+        .map_err(|e| format!("Ошибка задачи службы Windows: {e}"))??;
 
-        #[cfg(target_os = "windows")]
-        let (mut child_opt, mut worker_pid): (Option<Child>, Option<u32>) = {
-            let pid = launch_windows_elevated_worker(&exe, &cfg_str, &parent_pid).await?;
-            (None, pid)
-        };
-
-        // Ожидаем до 35 секунд запуска Clash API (установка драйвера и настройка маршрутов могут занять >15 с).
-        let deadline = Instant::now() + Duration::from_secs(35);
-        let launched_at = Instant::now();
-        let mut pid_from_core_file = read_core_pid_file().is_some();
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if let Some(file_pid) = read_core_pid_file() {
-                worker_pid = Some(file_pid);
-                pid_from_core_file = true;
-            }
-            if let Some(err_msg) = read_core_err_file() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = fs::remove_file(core_pid_path());
-                return Err(err_msg);
-            }
-            if let Some(c) = child_opt.as_mut() {
-                if let Ok(Some(code)) = c.try_wait() {
-                    let err_msg = read_core_err_file()
-                        .unwrap_or_else(|| format!("Elevated worker exited with {code}"));
-                    return Err(err_msg);
-                }
-            } else if let Some(pid) = worker_pid
-                && !is_pid_alive(pid)
-                && (pid_from_core_file || launched_at.elapsed() >= Duration::from_secs(3))
+            if let Ok((200, _)) =
+                clash_api_request(API_PORT, secret, "GET", "/connections", None).await
             {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if let Some(file_pid) = read_core_pid_file()
-                    && file_pid != pid
-                    && is_pid_alive(file_pid)
-                {
-                    worker_pid = Some(file_pid);
-                    pid_from_core_file = true;
-                    continue;
-                }
-                let err_msg = read_core_err_file()
-                    .unwrap_or_else(|| format!("Привилегированный процесс {pid} завершился"));
-                let _ = fs::remove_file(core_pid_path());
-                return Err(err_msg);
-            }
-            if core_ready_path().exists()
-                && let Ok((200, _)) =
-                    clash_api_request(API_PORT, secret, "GET", "/connections", None).await
-            {
-                if worker_pid.is_none() {
-                    worker_pid = read_core_pid_file();
-                }
                 return Ok(SpawnedWorker {
-                    child: child_opt,
-                    pid: worker_pid,
+                    child: None,
+                    pid,
                     macos_helper: false,
                     linux_helper: false,
+                    windows_helper: true,
                 });
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
+        let _ = tokio::task::spawn_blocking(windows_helper::stop_tunnel).await;
+        Err("Таймаут запуска ядра через службу Windows".to_string())
+    }
 
-        stop_worker_process(child_opt, worker_pid.or_else(read_core_pid_file)).await;
-        cleanup_orphaned_wintun_routes();
-        Err(read_core_err_file()
-            .unwrap_or_else(|| "Таймаут ожидания запуска привилегированного процесса".to_string()))
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (cfg_path, secret);
+        Err("Привилегированный запуск на этой платформе не поддерживается".to_string())
     }
 }
 
@@ -12379,6 +13280,14 @@ fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<Stri
 }
 
 pub fn apply_kill_switch_with_allowed(enable: bool, allowed_ips: &[String]) {
+    #[cfg(target_os = "windows")]
+    if !is_current_process_elevated() && windows_helper::send_kill_switch(enable, allowed_ips) {
+        return;
+    }
+    apply_kill_switch_with_allowed_local(enable, allowed_ips);
+}
+
+pub fn apply_kill_switch_with_allowed_local(enable: bool, allowed_ips: &[String]) {
     #[cfg(target_os = "linux")]
     {
         let _ = Command::new("nft")
@@ -15652,5 +16561,133 @@ Endpoint = 198.51.100.1:51820\n";
 
         let out_all = filter_log_lines(&lines, 10, "all");
         assert!(out_all.contains("[INFO] core started"));
+    }
+
+    #[test]
+    fn sanitize_helper_root_config_enforces_local_paths_and_loopback() {
+        let dir =
+            std::env::temp_dir().join(format!("tachyon_sanitize_cfg_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let safe_log = dir.join("tachyon-core.log");
+        let traversal = dir.join("..").join("evil.db");
+        let mut root = json!({
+            "log": { "level": "info", "output": safe_log.to_string_lossy() },
+            "inbounds": [
+                { "type": "tun", "interface_name": "tachyon0" },
+                { "type": "mixed", "listen": "0.0.0.0", "listen_port": 7897 },
+                { "type": "mixed", "listen": "192.168.1.50", "listen_port": 7898 }
+            ],
+            "experimental": {
+                "clash_api": { "external_controller": "0.0.0.0:9090" },
+                "cache_file": { "path": traversal.to_string_lossy() }
+            }
+        });
+
+        sanitize_helper_root_config(&mut root, &dir).expect("sanitize must succeed");
+        assert_eq!(
+            root["log"]["output"],
+            json!(safe_log.to_string_lossy().to_string())
+        );
+        assert_eq!(
+            root["experimental"]["clash_api"]["external_controller"],
+            json!(format!("127.0.0.1:{API_PORT}"))
+        );
+        let cache_out = root["experimental"]["cache_file"]["path"].as_str().unwrap();
+        assert!(Path::new(cache_out).starts_with(&dir));
+        assert!(!cache_out.contains(".."));
+        assert_eq!(root["inbounds"][1]["listen"], json!("0.0.0.0"));
+        assert_eq!(root["inbounds"][2]["listen"], json!("127.0.0.1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_helper_ipc_auth_and_service_shutdown_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "tachyon_win_helper_ipc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Session mode: wrong token rejected, ping ok, shutdown stops daemon
+        let session_ipc = dir.join("session-ipc.json");
+        let (_tx1, rx1) = tokio::sync::watch::channel(false);
+        let ipc_c = session_ipc.clone();
+        let h1 = std::thread::spawn(move || {
+            windows_helper::run_ipc_server(ipc_c, false, Some(std::process::id()), rx1)
+        });
+
+        let mut ep1 = None;
+        for _ in 0..40 {
+            if let Ok(raw) = fs::read_to_string(&session_ipc)
+                && let Ok(v) = serde_json::from_str::<Value>(raw.trim())
+            {
+                ep1 = Some(v);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ep1 = ep1.expect("session IPC file should be written");
+        let port1 = ep1["port"].as_u64().unwrap() as u16;
+        let tok1 = ep1["token"].as_str().unwrap().to_string();
+
+        let send_raw = |port: u16, req: &Value| -> Value {
+            use std::io::{BufRead, BufReader, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            writeln!(s, "{req}").unwrap();
+            s.flush().unwrap();
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            serde_json::from_str(line.trim()).unwrap()
+        };
+
+        let unauth = send_raw(port1, &json!({ "cmd": "ping", "token": "bad-token" }));
+        assert_eq!(unauth["ok"], json!(false));
+
+        let ping1 = send_raw(port1, &json!({ "cmd": "ping", "token": tok1 }));
+        assert_eq!(ping1["ok"], json!(true));
+        assert_eq!(ping1["mode"], json!("session"));
+
+        let sd1 = send_raw(port1, &json!({ "cmd": "shutdown", "token": tok1 }));
+        assert_eq!(sd1["ok"], json!(true));
+        assert_eq!(h1.join().unwrap(), 0);
+        assert!(!session_ipc.exists());
+
+        // 2. Service mode: shutdown over IPC is rejected, external stop stops cleanly
+        let svc_ipc = dir.join("service-ipc.json");
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let ipc_c2 = svc_ipc.clone();
+        let h2 =
+            std::thread::spawn(move || windows_helper::run_ipc_server(ipc_c2, true, None, rx2));
+
+        let mut ep2 = None;
+        for _ in 0..40 {
+            if let Ok(raw) = fs::read_to_string(&svc_ipc)
+                && let Ok(v) = serde_json::from_str::<Value>(raw.trim())
+            {
+                ep2 = Some(v);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ep2 = ep2.expect("service IPC file should be written");
+        let port2 = ep2["port"].as_u64().unwrap() as u16;
+        let tok2 = ep2["token"].as_str().unwrap().to_string();
+
+        let ping2 = send_raw(port2, &json!({ "cmd": "ping", "token": tok2 }));
+        assert_eq!(ping2["ok"], json!(true));
+        assert_eq!(ping2["mode"], json!("service"));
+
+        let sd2 = send_raw(port2, &json!({ "cmd": "shutdown", "token": tok2 }));
+        assert_eq!(sd2["ok"], json!(false));
+
+        tx2.send(true).unwrap();
+        assert_eq!(h2.join().unwrap(), 0);
+        assert!(!svc_ipc.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

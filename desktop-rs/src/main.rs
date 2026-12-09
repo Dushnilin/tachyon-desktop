@@ -331,6 +331,22 @@ fn main() {
     if args.len() >= 2 && args[1] == "--linux-helper" {
         std::process::exit(crate::vpn::run_linux_helper_daemon(&args[2..]));
     }
+    #[cfg(target_os = "windows")]
+    if args.len() >= 2 && args[1] == "--windows-service" {
+        std::process::exit(crate::vpn::run_windows_service_daemon());
+    }
+    #[cfg(target_os = "windows")]
+    if args.len() >= 2 && args[1] == "--windows-helper" {
+        std::process::exit(crate::vpn::run_windows_helper_daemon(&args[2..]));
+    }
+    #[cfg(target_os = "windows")]
+    if args.len() >= 2 && args[1] == "--install-windows-service" {
+        std::process::exit(crate::vpn::run_install_windows_service_cli());
+    }
+    #[cfg(target_os = "windows")]
+    if args.len() >= 2 && args[1] == "--uninstall-windows-service" {
+        std::process::exit(crate::vpn::run_uninstall_windows_service_cli());
+    }
     if args.len() >= 2 && (args[1] == "--version" || args[1] == "version" || args[1] == "-v") {
         println!(
             "tachyon-core {}",
@@ -455,6 +471,7 @@ fn main() {
                                     .await;
                                 });
                                 crate::vpn::shutdown_linux_helper();
+                                crate::vpn::shutdown_windows_session_helper();
                                 crate::tray::shutdown();
                                 cx.quit();
                                 return false;
@@ -509,6 +526,7 @@ fn main() {
     rt_exit.block_on(vpn_exit.disconnect());
     crate::ipc::cleanup_control_file_if_owned(&app_data_dir());
     crate::vpn::shutdown_linux_helper();
+    crate::vpn::shutdown_windows_session_helper();
     crate::tray::shutdown();
 }
 

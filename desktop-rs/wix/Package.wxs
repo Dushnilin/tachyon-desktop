@@ -69,6 +69,23 @@
                 Source="$(var.BinaryPath)"
                 KeyPath="yes" />
 
+          <ServiceInstall Id="TachyonServiceInstall"
+                          Name="TachyonService"
+                          DisplayName="Tachyon Network Service"
+                          Description="Tachyon privileged TUN and routing service"
+                          Type="ownProcess"
+                          Start="auto"
+                          Account="LocalSystem"
+                          ErrorControl="normal"
+                          Arguments="--windows-service"
+                          Vital="no" />
+          <ServiceControl Id="TachyonServiceControl"
+                          Name="TachyonService"
+                          Start="install"
+                          Stop="both"
+                          Remove="uninstall"
+                          Wait="yes" />
+
           <!-- Исключения брандмауэра Windows для локальной сети -->
           <fw:FirewallException Id="TachyonFirewallTcp"
                                 Name="Tachyon (TCP)"

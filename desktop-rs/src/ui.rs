@@ -35,6 +35,8 @@ use crate::vpn::{
 };
 #[cfg(target_os = "macos")]
 use crate::vpn::{install_macos_helper, macos_helper_status, uninstall_macos_helper};
+#[cfg(target_os = "windows")]
+use crate::vpn::{install_windows_service, uninstall_windows_service, windows_service_status};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -355,6 +357,10 @@ pub struct TachyonApp {
     pub macos_helper_installed: bool,
     #[cfg(target_os = "macos")]
     pub macos_helper_busy: bool,
+    #[cfg(target_os = "windows")]
+    pub win_service_installed: bool,
+    #[cfg(target_os = "windows")]
+    pub win_service_busy: bool,
 }
 
 impl TachyonApp {
@@ -397,6 +403,8 @@ impl TachyonApp {
         let log_filter_init = state.vpn_prefs.log_level.clone();
         #[cfg(target_os = "macos")]
         let macos_helper_init = macos_helper_status().0;
+        #[cfg(target_os = "windows")]
+        let win_service_init = windows_service_status().0;
         let close_to_tray_flag = Arc::new(AtomicBool::new(state.vpn_prefs.close_to_tray));
 
         let server_search_input = cx.new(|cx| {
@@ -1187,6 +1195,10 @@ impl TachyonApp {
             macos_helper_installed: macos_helper_init,
             #[cfg(target_os = "macos")]
             macos_helper_busy: false,
+            #[cfg(target_os = "windows")]
+            win_service_installed: win_service_init,
+            #[cfg(target_os = "windows")]
+            win_service_busy: false,
         };
 
         // Initial background tasks
@@ -1248,6 +1260,7 @@ impl TachyonApp {
             crate::vpn::emergency_cleanup_on_panic();
         }
         crate::vpn::shutdown_linux_helper();
+        crate::vpn::shutdown_windows_session_helper();
         crate::tray::shutdown();
         std::process::exit(0);
     }
@@ -2142,6 +2155,8 @@ impl TachyonApp {
                 self.show_toast(tmsg.to_string());
             } else if let Some(mh) = msg.strip_prefix("macos_helper:done:") {
                 self.handle_macos_helper_event(mh);
+            } else if let Some(ws) = msg.strip_prefix("win_service:done:") {
+                self.handle_windows_service_event(ws);
             } else if let Some(raw_items) = msg.strip_prefix("conf:import-items:") {
                 if let Ok(items) = serde_json::from_str::<Vec<(String, String)>>(raw_items) {
                     let count = items.len();
@@ -2646,6 +2661,55 @@ impl TachyonApp {
 
     #[cfg(not(target_os = "macos"))]
     fn handle_macos_helper_event(&mut self, _payload: &str) {}
+
+    #[cfg(target_os = "windows")]
+    fn handle_windows_service_event(&mut self, payload: &str) {
+        self.win_service_busy = false;
+        self.win_service_installed = windows_service_status().0;
+        let msg = payload
+            .strip_prefix("1:")
+            .or_else(|| payload.strip_prefix("0:"))
+            .unwrap_or(payload);
+        self.show_toast(msg.to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn handle_windows_service_event(&mut self, _payload: &str) {}
+
+    #[cfg(target_os = "windows")]
+    fn trigger_windows_service_action(&mut self, install: bool) {
+        if self.win_service_busy {
+            return;
+        }
+        self.win_service_busy = true;
+        let eq = self.event_queue.clone();
+        let is_en = self.is_en();
+        let ok_msg = if install {
+            if is_en {
+                "Windows service installed"
+            } else {
+                "Служба Windows установлена"
+            }
+        } else if is_en {
+            "Windows service removed"
+        } else {
+            "Служба Windows удалена"
+        };
+        self.rt.spawn_blocking(move || {
+            let res = if install {
+                install_windows_service()
+            } else {
+                uninstall_windows_service()
+            };
+            let msg = match res {
+                Ok(()) => format!("win_service:done:1:{ok_msg}"),
+                Err(e) => format!("win_service:done:0:{e}"),
+            };
+            if let Ok(mut g) = eq.lock() {
+                g.push(msg);
+            }
+        });
+    }
 
     #[cfg(target_os = "macos")]
     fn trigger_macos_helper_action(&mut self, install: bool) {
@@ -6228,15 +6292,28 @@ impl TachyonApp {
                                                     .text_size(px(10.0))
                                                     .text_color(t.accent)
                                                     .child(if self.state.vpn_prefs.mode == "tun" {
-                                                        if cfg!(target_os = "windows") {
+                                                        #[cfg(target_os = "windows")]
+                                                        {
                                                             if crate::vpn::is_elevated() {
                                                                 "TUN · Wintun"
+                                                            } else if self.win_service_installed {
+                                                                self.tr(
+                                                                    "TUN · Wintun (Служба)",
+                                                                    "TUN · Wintun (Service)",
+                                                                )
                                                             } else {
                                                                 "TUN · Wintun (UAC)"
                                                             }
-                                                        } else if cfg!(target_os = "macos") {
+                                                        }
+                                                        #[cfg(target_os = "macos")]
+                                                        {
                                                             "TUN · utun"
-                                                        } else {
+                                                        }
+                                                        #[cfg(not(any(
+                                                            target_os = "windows",
+                                                            target_os = "macos"
+                                                        )))]
+                                                        {
                                                             "TUN"
                                                         }
                                                     } else {
@@ -14368,6 +14445,7 @@ impl TachyonApp {
                             ),
                     )
                     .children(self.render_macos_helper_row(t, cx))
+                    .children(self.render_windows_service_row(t, cx))
                     .child(self.render_options_ecosystem_panels(t, cx))
                     .child(
                         div()
@@ -14602,6 +14680,105 @@ impl TachyonApp {
 
     #[cfg(not(target_os = "macos"))]
     fn render_macos_helper_row(&self, _t: Theme, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_windows_service_row(&self, t: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let installed = self.win_service_installed;
+        let busy = self.win_service_busy;
+        Some(
+            div()
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(t.bg_elev)
+                .border_1()
+                .border_color(if installed { t.green_border } else { t.border })
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text)
+                                        .child(self.tr(
+                                            "Служба Windows (TachyonService)",
+                                            "Windows Service (TachyonService)",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(if installed { t.green_bg } else { t.bg_card })
+                                        .text_size(px(9.5))
+                                        .text_color(if installed { t.green } else { t.text_dim })
+                                        .child(if busy {
+                                            self.tr("Выполняется...", "Working...")
+                                        } else if installed {
+                                            self.tr("Активна", "Installed")
+                                        } else {
+                                            self.tr("Не установлена", "Not installed")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(t.text_dim)
+                                .child(self.tr(
+                                "Фоновая служба для запуска TUN и маршрутов без запросов UAC",
+                                "Background service to manage TUN and routes without UAC prompts",
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-win-service-action")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(if installed { t.red_bg } else { t.accent_bg })
+                        .border_1()
+                        .border_color(if installed { t.red } else { t.accent_border })
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if installed { t.red } else { t.accent })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_windows_service_action(!installed);
+                            cx.notify();
+                        }))
+                        .child(if installed {
+                            self.tr("Удалить", "Uninstall")
+                        } else {
+                            self.tr("Установить", "Install")
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn render_windows_service_row(&self, _t: Theme, _cx: &mut Context<Self>) -> Option<AnyElement> {
         None
     }
 
