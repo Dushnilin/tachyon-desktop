@@ -289,8 +289,24 @@ pub fn take_pending_uri() -> Option<String> {
     }
 }
 
-fn build_main_window_options(cx: &App) -> WindowOptions {
+fn should_start_minimized(pref_enabled: bool, args: &[String], has_incoming_uri: bool) -> bool {
+    let cli_minimized = args
+        .iter()
+        .skip(1)
+        .any(|a| a == "--minimized" || a == "--start-minimized");
+    if cli_minimized {
+        return true;
+    }
+    if has_incoming_uri {
+        return false;
+    }
+    pref_enabled
+}
+
+fn build_main_window_options(cx: &App, start_minimized: bool) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(1120.0), px(760.0)), cx);
+    let show = !(cfg!(target_os = "windows") && start_minimized);
+    let focus = !start_minimized;
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -302,6 +318,8 @@ fn build_main_window_options(cx: &App) -> WindowOptions {
         app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(460.0), px(500.0))),
         app_id: Some("io.tachyon.desktop".to_string()),
+        show,
+        focus,
         ..Default::default()
     }
 }
@@ -358,7 +376,9 @@ fn main() {
         std::process::exit(code);
     }
 
-    if let Some(uri) = find_incoming_uri_arg(&args) {
+    let incoming_uri = find_incoming_uri_arg(&args);
+    let has_incoming_uri = incoming_uri.is_some();
+    if let Some(uri) = incoming_uri {
         write_pending_uri(&uri);
     }
 
@@ -388,11 +408,16 @@ fn main() {
 
     let event_queue: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     crate::tray::init(event_queue.clone());
-    let initial_hotkey = crate::state::PersistedState::load()
-        .vpn_prefs
-        .global_hotkey_enabled;
-    crate::tray::set_global_hotkey(initial_hotkey);
+    let initial_state = crate::state::PersistedState::load();
+    let start_minimized = should_start_minimized(
+        initial_state.vpn_prefs.start_minimized,
+        &args,
+        has_incoming_uri,
+    );
+    crate::tray::set_global_hotkey(initial_state.vpn_prefs.global_hotkey_enabled);
     crate::tray::set_autostart_state(is_autostart_enabled());
+    crate::tray::update_status(false, initial_state.language.eq_ignore_ascii_case("en"));
+    crate::tray::set_started_hidden(start_minimized);
     let eq_cb = event_queue.clone();
     let vpn = Arc::new(VpnManager::new(Arc::new(move |msg: String| {
         if let Ok(mut guard) = eq_cb.lock() {
@@ -417,23 +442,76 @@ fn main() {
     #[cfg(target_os = "linux")]
     let app_builder = app_builder.with_quit_mode(gpui::QuitMode::Explicit);
 
+    #[cfg(target_os = "linux")]
+    let linux_auto_connect_payload = if start_minimized
+        && initial_state.vpn_prefs.auto_connect
+        && initial_state.active_server().is_some()
+    {
+        Some(initial_state.build_connect_payload(None))
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let linux_update_channel = initial_state.vpn_prefs.update_channel.clone();
+
     app_builder.run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        let opts = build_main_window_options(cx);
 
-        let vpn_win = vpn.clone();
-        let rt_win = rt.clone();
-        let eq_win = event_queue.clone();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let opts = build_main_window_options(cx, start_minimized);
+            let vpn_win = vpn.clone();
+            let rt_win = rt.clone();
+            let eq_win = event_queue.clone();
+            let win_res = gpui_kit::open_window(opts, cx, move |window, cx| {
+                cx.new(|cx| TachyonApp::new(vpn_win, rt_win, eq_win, true, window, cx))
+            });
+            #[cfg(target_os = "macos")]
+            if start_minimized && let Ok(handle) = win_res {
+                let _ = handle.update(cx, |_, window, _| window.minimize_window());
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = win_res;
 
-        let _ = gpui_kit::open_window(opts, cx, move |window, cx| {
-            cx.new(|cx| TachyonApp::new(vpn_win, rt_win, eq_win, true, window, cx))
-        });
+            if !start_minimized {
+                cx.activate(true);
+            }
+        }
 
         #[cfg(target_os = "linux")]
         {
+            if start_minimized {
+                if let Some(payload) = linux_auto_connect_payload {
+                    let v_auto = vpn.clone();
+                    rt.spawn(async move {
+                        v_auto.connect(payload).await;
+                    });
+                }
+                let v_upd = vpn.clone();
+                let upd_ch = linux_update_channel;
+                rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    v_upd.check_github_update_channel(true, &upd_ch).await;
+                });
+            } else {
+                let opts = build_main_window_options(cx, false);
+                let vpn_win = vpn.clone();
+                let rt_win = rt.clone();
+                let eq_win = event_queue.clone();
+                let _ = gpui_kit::open_window(opts, cx, move |window, cx| {
+                    cx.new(|cx| TachyonApp::new(vpn_win, rt_win, eq_win, true, window, cx))
+                });
+                cx.activate(true);
+            }
+
             let vpn_bg = vpn.clone();
             let rt_bg = rt.clone();
             let eq_bg = event_queue.clone();
+            let mut headless_fallback_since = if start_minimized {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             cx.spawn(async move |cx: &mut gpui::AsyncApp| {
                 loop {
                     cx.background_executor()
@@ -441,7 +519,11 @@ fn main() {
                         .await;
                     let keep = cx.update(|cx| {
                         if !cx.windows().is_empty() {
+                            headless_fallback_since = None;
                             return true;
+                        }
+                        if crate::tray::is_supported() {
+                            headless_fallback_since = None;
                         }
                         let mut tray_events = Vec::new();
                         if let Ok(mut guard) = eq_bg.lock() {
@@ -449,6 +531,7 @@ fn main() {
                             for ev in guard.drain(..) {
                                 if ev == "tray:show"
                                     || ev == "tray:toggle-vpn"
+                                    || ev == "tray:toggle-autostart"
                                     || ev == "tray:exit"
                                     || ev.starts_with("vpn:")
                                 {
@@ -489,6 +572,15 @@ fn main() {
                                         v_op.connect(payload).await;
                                     });
                                 }
+                            } else if ev == "tray:toggle-autostart" {
+                                let mut st = crate::state::PersistedState::load();
+                                let next = !st.vpn_prefs.autostart;
+                                st.vpn_prefs.autostart = next;
+                                st.save();
+                                crate::tray::set_autostart_state(next);
+                                std::thread::spawn(move || {
+                                    crate::set_autostart(next);
+                                });
                             } else if ev.starts_with("vpn:") {
                                 let snap = vpn_bg.runtime_snapshot();
                                 let is_en = crate::state::PersistedState::load()
@@ -496,7 +588,8 @@ fn main() {
                                     .eq_ignore_ascii_case("en");
                                 crate::tray::update_status(snap.status == "connected", is_en);
                             } else if ev == "tray:show" && cx.windows().is_empty() {
-                                let opts = build_main_window_options(cx);
+                                headless_fallback_since = None;
+                                let opts = build_main_window_options(cx, false);
                                 let v_reopen = vpn_bg.clone();
                                 let r_reopen = rt_bg.clone();
                                 let e_reopen = eq_bg.clone();
@@ -510,6 +603,24 @@ fn main() {
                                 cx.activate(true);
                             }
                         }
+
+                        if cx.windows().is_empty()
+                            && headless_fallback_since
+                                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(3))
+                            && !crate::tray::is_supported()
+                        {
+                            headless_fallback_since = None;
+                            let opts = build_main_window_options(cx, false);
+                            let v_reopen = vpn_bg.clone();
+                            let r_reopen = rt_bg.clone();
+                            let e_reopen = eq_bg.clone();
+                            let _ = gpui_kit::open_window(opts, cx, move |window, cx| {
+                                cx.new(|cx| {
+                                    TachyonApp::new(v_reopen, r_reopen, e_reopen, false, window, cx)
+                                })
+                            });
+                            cx.activate(true);
+                        }
                         true
                     });
                     if !keep {
@@ -519,8 +630,6 @@ fn main() {
             })
             .detach();
         }
-
-        cx.activate(true);
     });
 
     rt_exit.block_on(vpn_exit.disconnect());
@@ -856,5 +965,40 @@ pub fn is_autostart_enabled() -> bool {
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_start_minimized;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn start_minimized_respects_pref_cli_and_incoming_uri() {
+        assert!(!should_start_minimized(false, &args(&["tachyon"]), false));
+        assert!(should_start_minimized(true, &args(&["tachyon"]), false));
+        assert!(should_start_minimized(
+            false,
+            &args(&["tachyon", "--minimized"]),
+            false
+        ));
+        assert!(should_start_minimized(
+            false,
+            &args(&["tachyon", "--start-minimized"]),
+            false
+        ));
+        assert!(!should_start_minimized(
+            true,
+            &args(&["tachyon", "vless://abc"]),
+            true
+        ));
+        assert!(should_start_minimized(
+            false,
+            &args(&["tachyon", "--minimized", "vless://abc"]),
+            true
+        ));
     }
 }

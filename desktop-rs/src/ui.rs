@@ -1555,6 +1555,12 @@ impl TachyonApp {
                 if let Some(pending) = crate::take_pending_uri() {
                     self.add_single_server_uri(&pending, None);
                 }
+                for handle in cx.windows() {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                }
+                crate::tray::mark_main_window_shown();
                 cx.activate(true);
             } else if msg == "tray:exit" {
                 self.quit_app();
@@ -14308,6 +14314,25 @@ impl TachyonApp {
                         cx.listener(|this, _, _, cx| {
                             this.state.vpn_prefs.minimize_to_tray =
                                 !this.state.vpn_prefs.minimize_to_tray;
+                            this.state.save();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.render_toggle_row(
+                        "opt-start-minimized",
+                        self.tr(
+                            "Запускать свёрнутым в трей",
+                            "Start Minimized to System Tray",
+                        ),
+                        self.tr(
+                            "Не открывать главное окно при запуске программы — сразу скрывать клиент в область уведомлений",
+                            "Hide the main window into the system tray automatically on startup",
+                        ),
+                        p.start_minimized,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.vpn_prefs.start_minimized =
+                                !this.state.vpn_prefs.start_minimized;
                             this.state.save();
                             cx.notify();
                         }),

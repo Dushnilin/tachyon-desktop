@@ -227,6 +227,8 @@ pub struct VpnPrefs {
     #[serde(default)]
     pub minimize_to_tray: bool,
     #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
     pub ipv6_enabled: bool,
     #[serde(default = "default_dns_transport")]
     pub dns_transport: String, // "https" | "h3" | "quic" | "tls" | "udp"
@@ -418,6 +420,7 @@ impl Default for VpnPrefs {
             tcp_multi_path: false,
             close_to_tray: true,
             minimize_to_tray: false,
+            start_minimized: false,
             ipv6_enabled: false,
             dns_transport: default_dns_transport(),
             ntp_enabled: false,
@@ -3069,5 +3072,16 @@ mod tests {
         assert_eq!(meta.expire_unix, 0);
         assert_eq!(meta.support_url.as_deref(), Some("https://t.me/support"));
         assert_eq!(meta.announce.as_deref(), Some("News"));
+    }
+
+    #[test]
+    fn vpn_prefs_start_minimized_defaults_false_and_roundtrips() {
+        assert!(!VpnPrefs::default().start_minimized);
+
+        let without_field: VpnPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!without_field.start_minimized);
+
+        let enabled: VpnPrefs = serde_json::from_str(r#"{"start_minimized": true}"#).unwrap();
+        assert!(enabled.start_minimized);
     }
 }

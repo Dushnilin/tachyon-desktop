@@ -63,6 +63,7 @@ mod imp {
     static AUTOSTART: AtomicBool = AtomicBool::new(false);
     static TRAY_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
     static STARTED: AtomicBool = AtomicBool::new(false);
+    static STARTED_HIDDEN: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -452,16 +453,26 @@ mod imp {
         true
     }
 
+    pub fn set_started_hidden(hidden: bool) {
+        STARTED_HIDDEN.store(hidden, Ordering::Release);
+    }
+
+    pub fn mark_main_window_shown() {
+        STARTED_HIDDEN.store(false, Ordering::Release);
+    }
+
     pub fn show_from_tray() {
-        let hwnd = resolve_main_hwnd();
-        if !hwnd.is_null() {
-            unsafe {
-                if IsIconic(hwnd) != 0 {
-                    let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-                } else {
-                    let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        if !STARTED_HIDDEN.load(Ordering::Acquire) {
+            let hwnd = resolve_main_hwnd();
+            if !hwnd.is_null() {
+                unsafe {
+                    if IsIconic(hwnd) != 0 {
+                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindowAsync(hwnd, SW_SHOW);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
                 }
-                let _ = SetForegroundWindow(hwnd);
             }
         }
         push_event("tray:show");
@@ -991,6 +1002,18 @@ pub fn is_supported() -> bool {
 
 pub fn hide_to_tray() -> bool {
     imp::hide_to_tray()
+}
+
+pub fn set_started_hidden(hidden: bool) {
+    #[cfg(target_os = "windows")]
+    imp::set_started_hidden(hidden);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hidden;
+}
+
+pub fn mark_main_window_shown() {
+    #[cfg(target_os = "windows")]
+    imp::mark_main_window_shown();
 }
 
 #[allow(dead_code)]
