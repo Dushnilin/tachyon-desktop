@@ -962,7 +962,12 @@ impl TachyonApp {
 
         let snap = vpn.runtime_snapshot();
         crate::tray::register_main_window();
-        crate::tray::update_status(snap.status == "connected", is_en);
+        let init_vis = crate::tray::visual_state_from_runtime(
+            &snap.status,
+            !snap.last_error.trim().is_empty(),
+            snap.status == "connecting" || snap.status == "reconnecting",
+        );
+        crate::tray::update_visual_status(init_vis, is_en);
         let ctt_flag = close_to_tray_flag.clone();
         let eq_close = event_queue.clone();
         window.on_window_should_close(cx, move |_window, _cx| {
@@ -2266,11 +2271,17 @@ impl TachyonApp {
             }
         }
 
-        crate::tray::update_status(self.vpn_status == "connected", self.is_en());
+        crate::tray::update_visual_status(self.current_tray_visual_state(), self.is_en());
 
         if needs_notify {
             cx.notify();
         }
+    }
+
+    fn current_tray_visual_state(&self) -> crate::tray::TrayVisualState {
+        let has_error = self.vpn_status == "error" || !self.last_error.trim().is_empty();
+        let has_warning = self.vpn_status == "connecting" || self.vpn_status == "reconnecting";
+        crate::tray::visual_state_from_runtime(&self.vpn_status, has_error, has_warning)
     }
 
     pub fn toggle_connection(&mut self) {
@@ -4220,8 +4231,8 @@ impl TachyonApp {
                                 };
                                 this.state.save();
                                 this.sync_input_placeholders(window, cx);
-                                crate::tray::update_status(
-                                    this.vpn_status == "connected",
+                                crate::tray::update_visual_status(
+                                    this.current_tray_visual_state(),
                                     this.is_en(),
                                 );
                                 cx.notify();
@@ -13906,9 +13917,8 @@ impl TachyonApp {
                                                                     this.sync_input_placeholders(
                                                                         window, cx,
                                                                     );
-                                                                    crate::tray::update_status(
-                                                                        this.vpn_status
-                                                                            == "connected",
+                                                                    crate::tray::update_visual_status(
+                                                                        this.current_tray_visual_state(),
                                                                         this.is_en(),
                                                                     );
                                                                     cx.notify();
@@ -14152,6 +14162,81 @@ impl TachyonApp {
                             cx.notify();
                         }),
                     ))
+                    .when(p.autostart, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .py(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text)
+                                                .child(self.tr("Задержка автозапуска", "Startup Delay")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_dim)
+                                                .child(self.tr(
+                                                    "Пауза после входа в систему перед запуском клиента",
+                                                    "Pause after OS login before starting the client",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children([0u32, 5, 10, 15, 30, 60].into_iter().map(|secs| {
+                                            let active = p.autostart_delay_secs == secs;
+                                            let label = if secs == 0 {
+                                                self.tr("Выкл", "Off").to_string()
+                                            } else {
+                                                format!("{secs}s")
+                                            };
+                                            div()
+                                                .id(("opt-autostart-delay", secs as usize))
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .text_size(px(10.5))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .bg(if active { t.accent_bg } else { t.bg_elev })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    t.accent_border
+                                                } else {
+                                                    t.border
+                                                })
+                                                .text_color(if active { t.accent } else { t.text_soft })
+                                                .hover(|s| s.bg(t.bg_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.vpn_prefs.autostart_delay_secs = secs;
+                                                    this.state.save();
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        })),
+                                ),
+                        )
+                    })
                     .child(self.render_toggle_row(
                         "opt-autoconnect",
                         self.tr("Автоподключение при старте", "Auto-Connect on Launch"),

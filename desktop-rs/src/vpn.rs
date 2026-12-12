@@ -5171,6 +5171,7 @@ impl VpnManager {
                 if was_proxy || proxy_points_to_us() {
                     set_system_proxy(false);
                 }
+                apply_kill_switch(false);
             }
         }
 
@@ -5196,6 +5197,9 @@ impl VpnManager {
             match self.build_config_with_fakeip_override(&opts, suppress_fake_ip) {
                 Ok(res) => res,
                 Err(e) => {
+                    if !opts.block_only {
+                        apply_kill_switch(false);
+                    }
                     self.emit_vpn(json!({ "state": "error", "error": e }));
                     return;
                 }
@@ -5250,6 +5254,7 @@ impl VpnManager {
                                 "state": "error",
                                 "error": err_msg
                             }));
+                            apply_kill_switch(false);
                             return;
                         }
                         self.emit_vpn(json!({ "state": "connecting", "stage": "tun" }));
@@ -5262,6 +5267,7 @@ impl VpnManager {
                                 started_windows_helper = w.windows_helper;
                             }
                             Err(elev_err) => {
+                                apply_kill_switch(false);
                                 self.emit_vpn(json!({
                                     "state": "error",
                                     "error": format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора.")
@@ -5297,6 +5303,7 @@ impl VpnManager {
                                 started_windows_helper = w.windows_helper;
                             }
                             Err(elev_err) => {
+                                apply_kill_switch(false);
                                 self.emit_vpn(json!({
                                     "state": "error",
                                     "error": format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора."),
@@ -5306,6 +5313,9 @@ impl VpnManager {
                             }
                         }
                     } else {
+                        if !opts.block_only {
+                            apply_kill_switch(false);
+                        }
                         self.emit_vpn(json!({
                             "state": "error",
                             "error": format!("Ошибка запуска ядра: {err}"),
@@ -5323,8 +5333,10 @@ impl VpnManager {
                     started_worker_pid = w.pid;
                     started_macos_helper = w.macos_helper;
                     started_linux_helper = w.linux_helper;
+                    started_windows_helper = w.windows_helper;
                 }
                 Err(elev_err) => {
+                    apply_kill_switch(false);
                     self.emit_vpn(json!({
                         "state": "error",
                         "error": format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора.")
@@ -5349,6 +5361,7 @@ impl VpnManager {
                 suppress_fake_ip,
             };
             aborted.stop().await;
+            apply_kill_switch(false);
             cleanup_orphaned_wintun_routes();
             cleanup_orphaned_macos_routes();
             flush_os_dns();
@@ -11185,9 +11198,8 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if core_ready_path().exists()
-                && let Ok((200, _)) =
-                    clash_api_request(API_PORT, secret, "GET", "/connections", None).await
+            if let Ok((200, _)) =
+                clash_api_request(API_PORT, secret, "GET", "/connections", None).await
             {
                 return Ok(SpawnedWorker {
                     child: None,
@@ -13235,6 +13247,35 @@ pub fn compute_ipv4_complement_cidrs(excluded: &[(std::net::Ipv4Addr, u8)]) -> V
         .collect()
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn compute_kill_switch_windows_local_cidrs() -> Vec<String> {
+    compute_ipv4_complement_cidrs(&[
+        (std::net::Ipv4Addr::new(127, 0, 0, 0), 8),
+        (std::net::Ipv4Addr::new(172, 19, 0, 0), 30),
+    ])
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn compute_kill_switch_windows_remote_cidrs(allowed_ips: &[String]) -> Vec<String> {
+    let mut excluded = vec![
+        (std::net::Ipv4Addr::new(127, 0, 0, 0), 8),
+        (std::net::Ipv4Addr::new(10, 0, 0, 0), 8),
+        (std::net::Ipv4Addr::new(172, 16, 0, 0), 12),
+        (std::net::Ipv4Addr::new(192, 168, 0, 0), 16),
+        (std::net::Ipv4Addr::new(169, 254, 0, 0), 16),
+        (std::net::Ipv4Addr::new(100, 64, 0, 0), 10),
+        (std::net::Ipv4Addr::new(198, 18, 0, 0), 15),
+        (std::net::Ipv4Addr::new(224, 0, 0, 0), 4),
+        (std::net::Ipv4Addr::new(255, 255, 255, 255), 32),
+    ];
+    for ip_str in allowed_ips {
+        if let Ok(IpAddr::V4(v4)) = ip_str.parse::<IpAddr>() {
+            excluded.push((v4, 32));
+        }
+    }
+    compute_ipv4_complement_cidrs(&excluded)
+}
+
 fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_host = |s: &str| {
@@ -13243,9 +13284,11 @@ fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<Stri
             return;
         }
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            let s_ip = ip.to_string();
-            if !out.contains(&s_ip) {
-                out.push(s_ip);
+            if !is_fake_or_tun_ip(ip) {
+                let s_ip = ip.to_string();
+                if !out.contains(&s_ip) {
+                    out.push(s_ip);
+                }
             }
         } else if let Ok(addrs) = (trimmed, 443).to_socket_addrs() {
             for sa in addrs.take(4) {
@@ -13259,6 +13302,33 @@ fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<Stri
         }
     };
     push_host(dns_bootstrap);
+    if let Some(dns_servers) = cfg
+        .get("dns")
+        .and_then(|d| d.get("servers"))
+        .and_then(Value::as_array)
+    {
+        for ds in dns_servers {
+            let raw = ds
+                .get("server")
+                .or_else(|| ds.get("address"))
+                .and_then(Value::as_str);
+            if let Some(addr_str) = raw {
+                let trimmed = addr_str.trim();
+                if trimmed == "local" || trimmed == "fakeip" || trimmed.starts_with("rcode://") {
+                    continue;
+                }
+                let host = trimmed
+                    .split_once("://")
+                    .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+                    .unwrap_or(trimmed);
+                let host = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.split_once(']').map(|(ip, _)| ip))
+                    .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
+                push_host(host);
+            }
+        }
+    }
     if let Some(obs) = cfg.get("outbounds").and_then(Value::as_array) {
         for ob in obs {
             if let Some(srv) = ob.get("server").and_then(Value::as_str) {
@@ -13351,22 +13421,11 @@ pub fn apply_kill_switch_with_allowed_local(enable: bool, allowed_ips: &[String]
                 .status();
         }
         if enable {
-            let mut excluded = vec![
-                (std::net::Ipv4Addr::new(127, 0, 0, 0), 8),
-                (std::net::Ipv4Addr::new(10, 0, 0, 0), 8),
-                (std::net::Ipv4Addr::new(172, 16, 0, 0), 12),
-                (std::net::Ipv4Addr::new(192, 168, 0, 0), 16),
-                (std::net::Ipv4Addr::new(169, 254, 0, 0), 16),
-                (std::net::Ipv4Addr::new(100, 64, 0, 0), 10),
-                (std::net::Ipv4Addr::new(224, 0, 0, 0), 4),
-                (std::net::Ipv4Addr::new(255, 255, 255, 255), 32),
-            ];
-            for ip_str in allowed_ips {
-                if let Ok(IpAddr::V4(v4)) = ip_str.parse::<IpAddr>() {
-                    excluded.push((v4, 32));
-                }
-            }
-            let block_cidrs = compute_ipv4_complement_cidrs(&excluded);
+            let local_arg = format!(
+                "localip={}",
+                compute_kill_switch_windows_local_cidrs().join(",")
+            );
+            let block_cidrs = compute_kill_switch_windows_remote_cidrs(allowed_ips);
             for (idx, chunk) in block_cidrs.chunks(40).take(16).enumerate() {
                 let name_arg = format!("name=Tachyon_KS_Block_{idx}");
                 let remote_arg = format!("remoteip={}", chunk.join(","));
@@ -13379,6 +13438,7 @@ pub fn apply_kill_switch_with_allowed_local(enable: bool, allowed_ips: &[String]
                         &name_arg,
                         "dir=out",
                         "action=block",
+                        &local_arg,
                         &remote_arg,
                     ])
                     .creation_flags(CREATE_NO_WINDOW)
@@ -16489,6 +16549,72 @@ Endpoint = 198.51.100.1:51820\n";
         assert!(!cidrs.iter().any(|c| c == "0.0.0.0/0"));
         assert!(!cidrs.iter().any(|c| c == "198.51.100.7/32"));
         assert!(!cidrs.iter().any(|c| c == "127.0.0.0/8"));
+    }
+
+    #[test]
+    fn kill_switch_windows_cidrs_allow_tun_local_fakeip_and_node_ips() {
+        let ipv4_in_cidrs = |ip: std::net::Ipv4Addr, cidrs: &[String]| -> bool {
+            let val = u32::from(ip);
+            cidrs.iter().any(|c| {
+                let Some((net_s, pfx_s)) = c.split_once('/') else {
+                    return false;
+                };
+                let Ok(net) = net_s.parse::<std::net::Ipv4Addr>() else {
+                    return false;
+                };
+                let Ok(pfx) = pfx_s.parse::<u32>() else {
+                    return false;
+                };
+                let mask = if pfx == 0 { 0u32 } else { !0u32 << (32 - pfx) };
+                (val & mask) == (u32::from(net) & mask)
+            })
+        };
+
+        let local_cidrs = compute_kill_switch_windows_local_cidrs();
+        assert!(!local_cidrs.is_empty());
+        assert!(local_cidrs.len() <= 40);
+        assert!(!ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(172, 19, 0, 1),
+            &local_cidrs
+        ));
+        assert!(!ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(127, 0, 0, 1),
+            &local_cidrs
+        ));
+        assert!(ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(192, 168, 1, 10),
+            &local_cidrs
+        ));
+        assert!(ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(10, 0, 0, 5),
+            &local_cidrs
+        ));
+
+        let remote_cidrs = compute_kill_switch_windows_remote_cidrs(&["203.0.113.10".to_string()]);
+        assert!(!ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(198, 18, 0, 1),
+            &remote_cidrs
+        ));
+        assert!(!ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(127, 0, 0, 1),
+            &remote_cidrs
+        ));
+        assert!(!ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(192, 168, 1, 1),
+            &remote_cidrs
+        ));
+        assert!(!ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(203, 0, 113, 10),
+            &remote_cidrs
+        ));
+        assert!(ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(1, 1, 1, 1),
+            &remote_cidrs
+        ));
+        assert!(ipv4_in_cidrs(
+            std::net::Ipv4Addr::new(8, 8, 8, 8),
+            &remote_cidrs
+        ));
     }
 
     #[test]

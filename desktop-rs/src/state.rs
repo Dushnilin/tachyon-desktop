@@ -151,6 +151,8 @@ pub struct VpnPrefs {
     #[serde(default)]
     pub autostart: bool,
     #[serde(default)]
+    pub autostart_delay_secs: u32,
+    #[serde(default)]
     pub auto_connect: bool,
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
@@ -387,6 +389,7 @@ impl Default for VpnPrefs {
             log_level: default_log_level(),
             kill_switch: false,
             autostart: false,
+            autostart_delay_secs: 0,
             auto_connect: false,
             auto_reconnect: true,
             ru_bypass: true,
@@ -3083,5 +3086,16 @@ mod tests {
 
         let enabled: VpnPrefs = serde_json::from_str(r#"{"start_minimized": true}"#).unwrap();
         assert!(enabled.start_minimized);
+    }
+
+    #[test]
+    fn vpn_prefs_autostart_delay_defaults_zero_and_roundtrips() {
+        assert_eq!(VpnPrefs::default().autostart_delay_secs, 0);
+
+        let without_field: VpnPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(without_field.autostart_delay_secs, 0);
+
+        let with_delay: VpnPrefs = serde_json::from_str(r#"{"autostart_delay_secs": 15}"#).unwrap();
+        assert_eq!(with_delay.autostart_delay_secs, 15);
     }
 }

@@ -289,6 +289,56 @@ pub fn take_pending_uri() -> Option<String> {
     }
 }
 
+fn is_autostart_launch(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "--autostart")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn extract_windows_run_exe_path(reg_query_stdout: &str) -> Option<String> {
+    for line in reg_query_stdout.lines() {
+        let after_type = if let Some((_, rest)) = line.split_once("REG_SZ") {
+            rest
+        } else if let Some((_, rest)) = line.split_once("REG_EXPAND_SZ") {
+            rest
+        } else {
+            continue;
+        };
+        let trimmed = after_type.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(quoted) = trimmed.strip_prefix('"') {
+            if let Some(end) = quoted.find('"') {
+                let path = quoted[..end].trim();
+                if !path.is_empty() {
+                    return Some(path.to_string());
+                }
+            }
+        } else if let Some(tok) = trimmed.split_whitespace().next()
+            && !tok.is_empty()
+        {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_windows_startup_approved(reg_query_stdout: &str) -> bool {
+    for line in reg_query_stdout.lines() {
+        let Some((_, rest)) = line.split_once("REG_BINARY") else {
+            continue;
+        };
+        let hex = rest.trim();
+        if hex.len() >= 2
+            && let Ok(first_byte) = u8::from_str_radix(&hex[..2], 16)
+        {
+            return (first_byte & 1) == 0;
+        }
+    }
+    true
+}
+
 fn should_start_minimized(pref_enabled: bool, args: &[String], has_incoming_uri: bool) -> bool {
     let cli_minimized = args
         .iter()
@@ -376,13 +426,24 @@ fn main() {
         std::process::exit(code);
     }
 
+    let autostart_launch = is_autostart_launch(&args);
+    if autostart_launch {
+        let delay = crate::state::PersistedState::load()
+            .vpn_prefs
+            .autostart_delay_secs
+            .min(300);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(delay as u64));
+        }
+    }
+
     let incoming_uri = find_incoming_uri_arg(&args);
     let has_incoming_uri = incoming_uri.is_some();
     if let Some(uri) = incoming_uri {
         write_pending_uri(&uri);
     }
 
-    if !crate::tray::acquire_single_instance_or_focus_existing() {
+    if !crate::tray::acquire_single_instance(!autostart_launch) {
         return;
     }
 
@@ -409,6 +470,8 @@ fn main() {
     let event_queue: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     crate::tray::init(event_queue.clone());
     let initial_state = crate::state::PersistedState::load();
+    #[cfg(target_os = "windows")]
+    repair_windows_autostart_if_needed(initial_state.vpn_prefs.autostart);
     let start_minimized = should_start_minimized(
         initial_state.vpn_prefs.start_minimized,
         &args,
@@ -416,7 +479,10 @@ fn main() {
     );
     crate::tray::set_global_hotkey(initial_state.vpn_prefs.global_hotkey_enabled);
     crate::tray::set_autostart_state(is_autostart_enabled());
-    crate::tray::update_status(false, initial_state.language.eq_ignore_ascii_case("en"));
+    crate::tray::update_visual_status(
+        crate::tray::TrayVisualState::Disconnected,
+        initial_state.language.eq_ignore_ascii_case("en"),
+    );
     crate::tray::set_started_hidden(start_minimized);
     let eq_cb = event_queue.clone();
     let vpn = Arc::new(VpnManager::new(Arc::new(move |msg: String| {
@@ -468,7 +534,7 @@ fn main() {
             });
             #[cfg(target_os = "macos")]
             if start_minimized && let Ok(handle) = win_res {
-                let _ = handle.update(cx, |_, window, _| window.minimize_window());
+                let _ = handle.0.update(cx, |_, window, _| window.minimize_window());
             }
             #[cfg(not(target_os = "macos"))]
             let _ = win_res;
@@ -586,7 +652,12 @@ fn main() {
                                 let is_en = crate::state::PersistedState::load()
                                     .language
                                     .eq_ignore_ascii_case("en");
-                                crate::tray::update_status(snap.status == "connected", is_en);
+                                let vis = crate::tray::visual_state_from_runtime(
+                                    &snap.status,
+                                    !snap.last_error.is_empty(),
+                                    snap.status == "connecting",
+                                );
+                                crate::tray::update_visual_status(vis, is_en);
                             } else if ev == "tray:show" && cx.windows().is_empty() {
                                 headless_fallback_since = None;
                                 let opts = build_main_window_options(cx, false);
@@ -840,7 +911,7 @@ pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
             if enable {
                 let exec_field = escape_desktop_exec(&exe.to_string_lossy());
                 let content = format!(
-                    "[Desktop Entry]\nType=Application\nName=Tachyon\nExec={exec_field}\nIcon=tachyon-desktop\nTerminal=false\nCategories=Network;VPN;\n"
+                    "[Desktop Entry]\nType=Application\nName=Tachyon\nExec={exec_field} --autostart\nIcon=tachyon-desktop\nTerminal=false\nCategories=Network;VPN;\n"
                 );
                 let _ = fs::write(desktop_file, content);
                 let _ = fs::remove_file(legacy_desktop_file);
@@ -871,6 +942,7 @@ pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
     <key>ProgramArguments</key>
     <array>
         <string>{exe_xml}</string>
+        <string>--autostart</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -890,7 +962,7 @@ pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if enable {
-            let val = format!("\"{}\"", exe.display());
+            let val = format!("\"{}\" --autostart", exe.display());
             let _ = Command::new("reg")
                 .args([
                     "add",
@@ -901,6 +973,16 @@ pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
                     "REG_SZ",
                     "/d",
                     &val,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+                    "/v",
+                    "Tachyon",
                     "/f",
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -917,6 +999,60 @@ pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn repair_windows_autostart_if_needed(pref_enabled: bool) {
+    if !pref_enabled {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let approved = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            "/v",
+            "Tachyon",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(a) = approved
+        && a.status.success()
+        && !is_windows_startup_approved(&String::from_utf8_lossy(&a.stdout))
+    {
+        return;
+    }
+
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let out = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Tachyon",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let needs_repair = match out {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            match extract_windows_run_exe_path(&stdout) {
+                Some(path) => {
+                    !std::path::Path::new(&path).exists()
+                        || !path.eq_ignore_ascii_case(&cur_exe.to_string_lossy())
+                        || !stdout.contains("--autostart")
+                }
+                None => true,
+            }
+        }
+        _ => true,
+    };
+    if needs_repair {
+        set_autostart_for_exe(&cur_exe, true);
     }
 }
 
@@ -960,7 +1096,34 @@ pub fn is_autostart_enabled() -> bool {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
-        matches!(out, Ok(o) if o.status.success())
+        let Ok(o) = out else {
+            return false;
+        };
+        if !o.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        let Some(exe_path) = extract_windows_run_exe_path(&stdout) else {
+            return false;
+        };
+        if !std::path::Path::new(&exe_path).exists() {
+            return false;
+        }
+        let approved = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+                "/v",
+                "Tachyon",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(a) = approved
+            && a.status.success()
+        {
+            return is_windows_startup_approved(&String::from_utf8_lossy(&a.stdout));
+        }
+        true
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -970,7 +1133,10 @@ pub fn is_autostart_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::should_start_minimized;
+    use super::{
+        extract_windows_run_exe_path, is_autostart_launch, is_windows_startup_approved,
+        should_start_minimized,
+    };
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -1000,5 +1166,35 @@ mod tests {
             &args(&["tachyon", "--minimized", "vless://abc"]),
             true
         ));
+    }
+
+    #[test]
+    fn autostart_helpers_parse_flags_and_registry_outputs() {
+        assert!(!is_autostart_launch(&args(&["tachyon"])));
+        assert!(is_autostart_launch(&args(&["tachyon", "--autostart"])));
+
+        let quoted = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Tachyon    REG_SZ    \"C:\\Program Files\\Tachyon\\Tachyon.exe\" --autostart\r\n";
+        assert_eq!(
+            extract_windows_run_exe_path(quoted).as_deref(),
+            Some(r"C:\Program Files\Tachyon\Tachyon.exe")
+        );
+
+        let unquoted = "    Tachyon    REG_EXPAND_SZ    C:\\Tachyon\\tachyon.exe\r\n";
+        assert_eq!(
+            extract_windows_run_exe_path(unquoted).as_deref(),
+            Some(r"C:\Tachyon\tachyon.exe")
+        );
+        assert_eq!(extract_windows_run_exe_path(""), None);
+
+        assert!(is_windows_startup_approved(
+            "    Tachyon    REG_BINARY    020000000000000000000000\r\n"
+        ));
+        assert!(is_windows_startup_approved(
+            "    Tachyon    REG_BINARY    060000000000000000000000\r\n"
+        ));
+        assert!(!is_windows_startup_approved(
+            "    Tachyon    REG_BINARY    0300000091E2A7DC01\r\n"
+        ));
+        assert!(is_windows_startup_approved(""));
     }
 }

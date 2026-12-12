@@ -1,0 +1,53 @@
+diff --git a/crates/core-runtime/src/inbound/tun.rs b/crates/core-runtime/src/inbound/tun.rs
+index ead2ead..2ad1f93 100644
+--- a/crates/core-runtime/src/inbound/tun.rs
++++ b/crates/core-runtime/src/inbound/tun.rs
+@@ -5571,7 +5571,7 @@ mod windows_tun {
+     const DIREG_DRV: u32 = 0x0000_0002;
+     const DIF_REMOVE: u32 = 0x0000_0005;
+     const DI_REMOVEDEVICE_GLOBAL: u32 = 0x0000_0001;
+-    const SPOST_NONE: u32 = 0;
++    const SPOST_PATH: u32 = 1;
+ 
+     const KEY_QUERY_VALUE: u32 = 0x0001;
+     const KEY_SET_VALUE: u32 = 0x0002;
+@@ -6011,11 +6011,12 @@ mod windows_tun {
+             std::fs::write(&sys_path, WINTUN_SYS)?;
+ 
+             let inf_wide = to_wide(&inf_path.to_string_lossy());
++            let dir_wide = to_wide(&temp_dir.to_string_lossy());
+             let ok = unsafe {
+                 SetupCopyOEMInfW(
+                     inf_wide.as_ptr(),
+-                    std::ptr::null(),
+-                    SPOST_NONE,
++                    dir_wide.as_ptr(),
++                    SPOST_PATH,
+                     0,
+                     std::ptr::null_mut(),
+                     0,
+@@ -6023,8 +6024,22 @@ mod windows_tun {
+                     std::ptr::null_mut(),
+                 )
+             };
+-            if ok == 0 && !driver_sys.exists() {
+-                return Err(io::Error::last_os_error());
++            if ok == 0 {
++                let copy_err = io::Error::last_os_error();
++                use std::os::windows::process::CommandExt;
++                let pnp_ok = std::process::Command::new("pnputil.exe")
++                    .args(["/add-driver", &inf_path.to_string_lossy(), "/install"])
++                    .creation_flags(CREATE_NO_WINDOW)
++                    .output()
++                    .is_ok_and(|o| o.status.success());
++                if !pnp_ok && !driver_sys.exists() {
++                    return Err(io::Error::new(
++                        copy_err.kind(),
++                        format!(
++                            "SetupCopyOEMInfW failed ({copy_err}) and pnputil /add-driver failed"
++                        ),
++                    ));
++                }
+             }
+             Ok(())
+         })();

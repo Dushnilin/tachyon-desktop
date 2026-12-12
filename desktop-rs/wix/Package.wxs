@@ -168,7 +168,7 @@
                      Key="Software\Microsoft\Windows\CurrentVersion\Run"
                      Name="Tachyon"
                      Type="string"
-                     Value="&quot;[INSTALLFOLDER]Tachyon.exe&quot;"
+                     Value="&quot;[INSTALLFOLDER]Tachyon.exe&quot; --autostart"
                      KeyPath="yes" />
     </Component>
 

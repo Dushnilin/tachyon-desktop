@@ -2,16 +2,69 @@
 
 use std::sync::{Arc, Mutex};
 
+/// Визуальное состояние значка в системном трее.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TrayVisualState {
+    Disconnected = 0,
+    Connected = 1,
+    Warning = 2,
+    Error = 3,
+}
+
+impl TrayVisualState {
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Connected,
+            2 => Self::Warning,
+            3 => Self::Error,
+            _ => Self::Disconnected,
+        }
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", test)),
+        allow(dead_code)
+    )]
+    fn accent_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Disconnected => [0x9C, 0xA3, 0xAF], // серый
+            Self::Connected => [0x38, 0xBD, 0xF8],    // синий
+            Self::Warning => [0xFA, 0xCC, 0x15],      // жёлтый
+            Self::Error => [0xEF, 0x44, 0x44],        // красный
+        }
+    }
+}
+
+pub fn visual_state_from_runtime(
+    status: &str,
+    has_error: bool,
+    has_warning: bool,
+) -> TrayVisualState {
+    if status == "error" || has_error {
+        TrayVisualState::Error
+    } else if status == "connecting" || status == "reconnecting" || has_warning {
+        TrayVisualState::Warning
+    } else if status == "connected" {
+        TrayVisualState::Connected
+    } else {
+        TrayVisualState::Disconnected
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::JoinHandle;
 
+    use super::TrayVisualState;
     use windows_sys::Win32::Foundation::{
         BOOL, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HMODULE, HWND, LPARAM, LRESULT,
         POINT, WPARAM,
     };
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Shell::{
@@ -19,16 +72,17 @@ mod imp {
         Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows, FindWindowW, GW_OWNER,
-        GetCursorPos, GetMessageW, GetWindow, GetWindowTextW, IDI_APPLICATION, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-        MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-        ShowWindowAsync, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-        WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
-        WNDCLASSW, WS_OVERLAPPED,
+        AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+        EnumThreadWindows, FindWindowW, GW_OWNER, GetCursorPos, GetMessageW, GetWindow,
+        GetWindowTextW, HICON, ICONINFO, IDI_APPLICATION, IsIconic, IsWindow, IsWindowVisible,
+        IsZoomed, LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+        SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
+        WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
+        WS_OVERLAPPED,
     };
 
     const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -57,7 +111,13 @@ mod imp {
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
-    static CONNECTED: AtomicBool = AtomicBool::new(false);
+    static VISUAL_STATE: AtomicU8 = AtomicU8::new(0);
+    static STATE_ICONS: [AtomicIsize; 4] = [
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+    ];
     static LANG_EN: AtomicBool = AtomicBool::new(false);
     static HOTKEY_ENABLED: AtomicBool = AtomicBool::new(false);
     static AUTOSTART: AtomicBool = AtomicBool::new(false);
@@ -78,33 +138,112 @@ mod imp {
         }
     }
 
+    fn current_visual_state() -> TrayVisualState {
+        TrayVisualState::from_u8(VISUAL_STATE.load(Ordering::Relaxed))
+    }
+
     fn tooltip_text() -> String {
-        let conn = CONNECTED.load(Ordering::Relaxed);
+        let st = current_visual_state();
         let en = LANG_EN.load(Ordering::Relaxed);
-        match (en, conn) {
-            (true, true) => "Tachyon — Connected".to_string(),
-            (true, false) => "Tachyon — Disconnected".to_string(),
-            (false, true) => "Tachyon — Подключено".to_string(),
-            (false, false) => "Tachyon — Отключено".to_string(),
+        match (en, st) {
+            (true, TrayVisualState::Connected) => "Tachyon — Connected".to_string(),
+            (true, TrayVisualState::Warning) => "Tachyon — Warning / Connecting".to_string(),
+            (true, TrayVisualState::Error) => "Tachyon — Error".to_string(),
+            (true, TrayVisualState::Disconnected) => "Tachyon — Disconnected".to_string(),
+            (false, TrayVisualState::Connected) => "Tachyon — Подключено".to_string(),
+            (false, TrayVisualState::Warning) => {
+                "Tachyon — Предупреждение / Подключение".to_string()
+            }
+            (false, TrayVisualState::Error) => "Tachyon — Сбой / Ошибка".to_string(),
+            (false, TrayVisualState::Disconnected) => "Tachyon — Отключено".to_string(),
         }
     }
 
-    unsafe fn fill_notify_icon_data(hwnd: HWND, include_icon: bool) -> NOTIFYICONDATAW {
+    unsafe fn get_or_create_state_icon(state: TrayVisualState) -> HICON {
+        let slot = &STATE_ICONS[state as usize];
+        let cached = slot.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached as HICON;
+        }
+        const ICON_SIZE: u32 = 32;
+        if let Some(mut rgba) =
+            super::build_tray_rgba_icon(include_bytes!("../assets/AppIcon.png"), state, ICON_SIZE)
+        {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2); // RGBA -> BGRA
+            }
+            let mask = vec![0u8; (ICON_SIZE * (ICON_SIZE / 8)) as usize];
+            let hbm_color = unsafe {
+                CreateBitmap(
+                    ICON_SIZE as i32,
+                    ICON_SIZE as i32,
+                    1,
+                    32,
+                    rgba.as_ptr().cast(),
+                )
+            };
+            let hbm_mask = unsafe {
+                CreateBitmap(
+                    ICON_SIZE as i32,
+                    ICON_SIZE as i32,
+                    1,
+                    1,
+                    mask.as_ptr().cast(),
+                )
+            };
+            if !hbm_color.is_null() && !hbm_mask.is_null() {
+                let info = ICONINFO {
+                    fIcon: 1,
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: hbm_mask,
+                    hbmColor: hbm_color,
+                };
+                let hicon = unsafe { CreateIconIndirect(&info) };
+                unsafe {
+                    let _ = DeleteObject(hbm_color);
+                    let _ = DeleteObject(hbm_mask);
+                }
+                if !hicon.is_null() {
+                    if slot
+                        .compare_exchange(0, hicon as isize, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        unsafe {
+                            let _ = DestroyIcon(hicon);
+                        }
+                        return slot.load(Ordering::Acquire) as HICON;
+                    }
+                    return hicon;
+                }
+            } else {
+                unsafe {
+                    if !hbm_color.is_null() {
+                        let _ = DeleteObject(hbm_color);
+                    }
+                    if !hbm_mask.is_null() {
+                        let _ = DeleteObject(hbm_mask);
+                    }
+                }
+            }
+        }
+        let hinst: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let hicon = unsafe { LoadIconW(hinst, std::ptr::without_provenance::<u16>(1)) };
+        if !hicon.is_null() {
+            hicon
+        } else {
+            unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) }
+        }
+    }
+
+    unsafe fn fill_notify_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = TRAY_ICON_ID;
-        nid.uFlags = NIF_MESSAGE | NIF_TIP;
+        nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
         nid.uCallbackMessage = WM_APP_TRAY;
-        if include_icon {
-            let hinst: HMODULE = unsafe { GetModuleHandleW(std::ptr::null()) };
-            let mut hicon = unsafe { LoadIconW(hinst, std::ptr::without_provenance::<u16>(1)) };
-            if hicon.is_null() {
-                hicon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-            }
-            nid.hIcon = hicon;
-            nid.uFlags |= NIF_ICON;
-        }
+        nid.hIcon = unsafe { get_or_create_state_icon(current_visual_state()) };
         let tip: Vec<u16> = tooltip_text().encode_utf16().collect();
         let copy_len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -113,7 +252,7 @@ mod imp {
     }
 
     unsafe fn add_or_update_tray_icon(hwnd: HWND, add: bool) {
-        let nid = unsafe { fill_notify_icon_data(hwnd, add) };
+        let nid = unsafe { fill_notify_icon_data(hwnd) };
         let msg = if add { NIM_ADD } else { NIM_MODIFY };
         unsafe {
             let _ = Shell_NotifyIconW(msg, &nid);
@@ -135,14 +274,19 @@ mod imp {
         if hmenu.is_null() {
             return;
         }
-        let conn = CONNECTED.load(Ordering::Relaxed);
+        let vis = current_visual_state();
+        let conn = vis == TrayVisualState::Connected;
         let en = LANG_EN.load(Ordering::Relaxed);
 
-        let status_label = to_wide(match (en, conn) {
-            (true, true) => "Status: Connected",
-            (true, false) => "Status: Disconnected",
-            (false, true) => "Статус: Подключено",
-            (false, false) => "Статус: Отключено",
+        let status_label = to_wide(match (en, vis) {
+            (true, TrayVisualState::Connected) => "Status: Connected",
+            (true, TrayVisualState::Warning) => "Status: Warning",
+            (true, TrayVisualState::Error) => "Status: Error",
+            (true, TrayVisualState::Disconnected) => "Status: Disconnected",
+            (false, TrayVisualState::Connected) => "Статус: Подключено",
+            (false, TrayVisualState::Warning) => "Статус: Предупреждение",
+            (false, TrayVisualState::Error) => "Статус: Сбой / Ошибка",
+            (false, TrayVisualState::Disconnected) => "Статус: Отключено",
         });
         let show_label = to_wide(if en {
             "Open Tachyon"
@@ -284,6 +428,12 @@ mod imp {
                 unsafe {
                     let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
                     remove_tray_icon(hwnd);
+                    for slot in &STATE_ICONS {
+                        let raw = slot.swap(0, Ordering::SeqCst);
+                        if raw != 0 {
+                            let _ = DestroyIcon(raw as HICON);
+                        }
+                    }
                     PostQuitMessage(0);
                 }
                 TRAY_HWND.store(0, Ordering::SeqCst);
@@ -478,10 +628,11 @@ mod imp {
         push_event("tray:show");
     }
 
-    pub fn update_status(connected: bool, is_en: bool) {
-        let prev_conn = CONNECTED.swap(connected, Ordering::Relaxed);
+    pub fn update_visual_status(state: TrayVisualState, is_en: bool) {
+        let next = state as u8;
+        let prev_state = VISUAL_STATE.swap(next, Ordering::Relaxed);
         let prev_en = LANG_EN.swap(is_en, Ordering::Relaxed);
-        if prev_conn == connected && prev_en == is_en {
+        if prev_state == next && prev_en == is_en {
             return;
         }
         let hwnd = TRAY_HWND.load(Ordering::SeqCst) as HWND;
@@ -492,7 +643,7 @@ mod imp {
         }
     }
 
-    pub fn acquire_single_instance_or_focus_existing() -> bool {
+    pub fn acquire_single_instance(focus_existing: bool) -> bool {
         unsafe extern "system" {
             fn CreateMutexW(
                 lp_mutex_attributes: *const std::ffi::c_void,
@@ -508,21 +659,23 @@ mod imp {
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe {
                 let _ = CloseHandle(handle);
-                let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
-                let tray_cls = to_wide("TachyonTrayMsgWindow");
-                let tray_hwnd = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
-                if !tray_hwnd.is_null() {
-                    let _ = PostMessageW(tray_hwnd, WM_APP_SHOW_MAIN, 0, 0);
-                } else {
-                    let win_title = to_wide("Tachyon");
-                    let win_hwnd = FindWindowW(std::ptr::null(), win_title.as_ptr());
-                    if !win_hwnd.is_null() {
-                        if IsIconic(win_hwnd) != 0 {
-                            let _ = ShowWindowAsync(win_hwnd, SW_RESTORE);
-                        } else {
-                            let _ = ShowWindowAsync(win_hwnd, SW_SHOW);
+                if focus_existing {
+                    let _ = AllowSetForegroundWindow(0xFFFF_FFFF);
+                    let tray_cls = to_wide("TachyonTrayMsgWindow");
+                    let tray_hwnd = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
+                    if !tray_hwnd.is_null() {
+                        let _ = PostMessageW(tray_hwnd, WM_APP_SHOW_MAIN, 0, 0);
+                    } else {
+                        let win_title = to_wide("Tachyon");
+                        let win_hwnd = FindWindowW(std::ptr::null(), win_title.as_ptr());
+                        if !win_hwnd.is_null() {
+                            if IsIconic(win_hwnd) != 0 {
+                                let _ = ShowWindowAsync(win_hwnd, SW_RESTORE);
+                            } else {
+                                let _ = ShowWindowAsync(win_hwnd, SW_SHOW);
+                            }
+                            let _ = SetForegroundWindow(win_hwnd);
                         }
-                        let _ = SetForegroundWindow(win_hwnd);
                     }
                 }
             }
@@ -568,36 +721,80 @@ mod imp {
     }
 }
 
-/// Готовит ARGB32 (big-endian bytes per pixel для `org.kde.StatusNotifierItem` `IconPixmap`)
-/// размером 64x64 из PNG и при активном подключении добавляет зелёный индикатор статуса.
-#[cfg(any(target_os = "linux", test))]
-pub fn build_tray_argb32_icon(png_bytes: &[u8], connected: bool) -> Option<(i32, i32, Vec<u8>)> {
-    const SIZE: u32 = 64;
+/// Готовит RGBA8 значок размером `size x size` с цветовой тонировкой логотипа и бейджем по состоянию.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub fn build_tray_rgba_icon(
+    png_bytes: &[u8],
+    state: TrayVisualState,
+    size: u32,
+) -> Option<Vec<u8>> {
+    if size == 0 {
+        return None;
+    }
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
     let rgba_src = img.to_rgba8();
     let mut resized =
-        image::imageops::resize(&rgba_src, SIZE, SIZE, image::imageops::FilterType::Triangle);
+        image::imageops::resize(&rgba_src, size, size, image::imageops::FilterType::Triangle);
 
-    if connected {
-        let cx: i32 = 51;
-        let cy: i32 = 51;
-        let outer_r2: i32 = 10 * 10;
-        let inner_r2: i32 = 7 * 7;
-        for y in 40..SIZE {
-            for x in 40..SIZE {
-                let dx = x as i32 - cx;
-                let dy = y as i32 - cy;
-                let d2 = dx * dx + dy * dy;
-                if d2 <= inner_r2 {
-                    resized.put_pixel(x, y, image::Rgba([0x4A, 0xDE, 0x80, 0xFF]));
-                } else if d2 <= outer_r2 {
-                    resized.put_pixel(x, y, image::Rgba([0x0B, 0x0B, 0x0D, 0xFF]));
-                }
+    let [ar, ag, ab] = state.accent_rgb();
+    let tint_mix = match state {
+        TrayVisualState::Disconnected => 0.85f32,
+        TrayVisualState::Connected => 0.72f32,
+        TrayVisualState::Warning => 0.78f32,
+        TrayVisualState::Error => 0.80f32,
+    };
+    for px in resized.pixels_mut() {
+        if px[3] == 0 {
+            continue;
+        }
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        let scale = 0.35 + 0.65 * lum;
+        let tr = (ar as f32) * scale;
+        let tg = (ag as f32) * scale;
+        let tb = (ab as f32) * scale;
+        px[0] = (r * (1.0 - tint_mix) + tr * tint_mix).clamp(0.0, 255.0) as u8;
+        px[1] = (g * (1.0 - tint_mix) + tg * tint_mix).clamp(0.0, 255.0) as u8;
+        px[2] = (b * (1.0 - tint_mix) + tb * tint_mix).clamp(0.0, 255.0) as u8;
+    }
+
+    let cx = ((size as i32) * 3) / 4;
+    let cy = ((size as i32) * 3) / 4;
+    let outer_r = (((size as i32) * 11) / 64).max(4);
+    let inner_r = (((size as i32) * 8) / 64).max(3);
+    let outer_r2 = outer_r * outer_r;
+    let inner_r2 = inner_r * inner_r;
+    let y0 = (cy - outer_r).max(0) as u32;
+    let x0 = (cx - outer_r).max(0) as u32;
+    let y1 = ((cy + outer_r + 1) as u32).min(size);
+    let x1 = ((cx + outer_r + 1) as u32).min(size);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = x as i32 - cx;
+            let dy = y as i32 - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= inner_r2 {
+                resized.put_pixel(x, y, image::Rgba([ar, ag, ab, 0xFF]));
+            } else if d2 <= outer_r2 {
+                resized.put_pixel(x, y, image::Rgba([0x0B, 0x0B, 0x0D, 0xFF]));
             }
         }
     }
 
-    let mut data = resized.into_raw();
+    Some(resized.into_raw())
+}
+
+/// Готовит ARGB32 (big-endian bytes per pixel для `org.kde.StatusNotifierItem` `IconPixmap`)
+/// размером 64x64 для заданного визуального состояния.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_tray_argb32_icon_for_state(
+    png_bytes: &[u8],
+    state: TrayVisualState,
+) -> Option<(i32, i32, Vec<u8>)> {
+    const SIZE: u32 = 64;
+    let mut data = build_tray_rgba_icon(png_bytes, state, SIZE)?;
     for px in data.as_chunks_mut::<4>().0 {
         px.rotate_right(1);
     }
@@ -612,18 +809,19 @@ mod imp {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
+    use super::TrayVisualState;
     use ksni::blocking::TrayMethods;
 
     static LOCK_FILE: OnceLock<fs::File> = OnceLock::new();
     static TRAY_HANDLE: Mutex<Option<ksni::blocking::Handle<LinuxTray>>> = Mutex::new(None);
     static TRAY_READY: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
-    static CONNECTED: AtomicBool = AtomicBool::new(false);
+    static VISUAL_STATE: AtomicU8 = AtomicU8::new(0);
     static LANG_EN: AtomicBool = AtomicBool::new(false);
     static AUTOSTART: AtomicBool = AtomicBool::new(false);
     static IPC_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -638,13 +836,18 @@ mod imp {
         }
     }
 
-    fn cached_icon(connected: bool) -> Vec<ksni::Icon> {
-        static ICON_OFF: OnceLock<Option<ksni::Icon>> = OnceLock::new();
-        static ICON_ON: OnceLock<Option<ksni::Icon>> = OnceLock::new();
-        let slot = if connected { &ICON_ON } else { &ICON_OFF };
-        let built = slot.get_or_init(|| {
-            let (width, height, data) =
-                super::build_tray_argb32_icon(include_bytes!("../assets/AppIcon.png"), connected)?;
+    fn cached_icon(state: TrayVisualState) -> Vec<ksni::Icon> {
+        static ICONS: [OnceLock<Option<ksni::Icon>>; 4] = [
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        ];
+        let built = ICONS[state as usize].get_or_init(|| {
+            let (width, height, data) = super::build_tray_argb32_icon_for_state(
+                include_bytes!("../assets/AppIcon.png"),
+                state,
+            )?;
             Some(ksni::Icon {
                 width,
                 height,
@@ -655,7 +858,7 @@ mod imp {
     }
 
     struct LinuxTray {
-        connected: bool,
+        visual_state: TrayVisualState,
         is_en: bool,
         autostart: bool,
         event_queue: Arc<Mutex<Vec<String>>>,
@@ -671,11 +874,17 @@ mod imp {
         }
 
         fn title(&self) -> String {
-            match (self.connected, self.is_en) {
-                (true, true) => "Tachyon — Connected".to_string(),
-                (true, false) => "Tachyon — Подключено".to_string(),
-                (false, true) => "Tachyon — Disconnected".to_string(),
-                (false, false) => "Tachyon — Отключено".to_string(),
+            match (self.visual_state, self.is_en) {
+                (TrayVisualState::Connected, true) => "Tachyon — Connected".to_string(),
+                (TrayVisualState::Connected, false) => "Tachyon — Подключено".to_string(),
+                (TrayVisualState::Warning, true) => "Tachyon — Warning / Connecting".to_string(),
+                (TrayVisualState::Warning, false) => {
+                    "Tachyon — Предупреждение / Подключение".to_string()
+                }
+                (TrayVisualState::Error, true) => "Tachyon — Error".to_string(),
+                (TrayVisualState::Error, false) => "Tachyon — Сбой / Ошибка".to_string(),
+                (TrayVisualState::Disconnected, true) => "Tachyon — Disconnected".to_string(),
+                (TrayVisualState::Disconnected, false) => "Tachyon — Отключено".to_string(),
             }
         }
 
@@ -684,7 +893,7 @@ mod imp {
         }
 
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            cached_icon(self.connected)
+            cached_icon(self.visual_state)
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
@@ -698,7 +907,8 @@ mod imp {
             } else {
                 "Открыть Tachyon"
             };
-            let toggle_lbl = match (self.connected, self.is_en) {
+            let connected = self.visual_state == TrayVisualState::Connected;
+            let toggle_lbl = match (connected, self.is_en) {
                 (true, true) => "Disconnect",
                 (true, false) => "Отключить",
                 (false, true) => "Connect",
@@ -751,7 +961,7 @@ mod imp {
         }
     }
 
-    pub fn acquire_single_instance_or_focus_existing() -> bool {
+    pub fn acquire_single_instance(focus_existing: bool) -> bool {
         let dir = crate::vpn::app_data_dir();
         let _ = fs::create_dir_all(&dir);
         let lock_path = dir.join("tachyon.lock");
@@ -766,7 +976,8 @@ mod imp {
             if rc != 0 {
                 let err = std::io::Error::last_os_error().raw_os_error();
                 if err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN) {
-                    if let Ok(mut stream) = UnixStream::connect(ipc_socket_path()) {
+                    if focus_existing && let Ok(mut stream) = UnixStream::connect(ipc_socket_path())
+                    {
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                         let _ = stream.write_all(b"show\n");
                         let _ = stream.flush();
@@ -824,17 +1035,19 @@ mod imp {
                         return;
                     }
                     let tray = LinuxTray {
-                        connected: CONNECTED.load(Ordering::Acquire),
+                        visual_state: TrayVisualState::from_u8(
+                            VISUAL_STATE.load(Ordering::Acquire),
+                        ),
                         is_en: LANG_EN.load(Ordering::Acquire),
                         autostart: AUTOSTART.load(Ordering::Acquire),
                         event_queue: eq_tray.clone(),
                     };
                     if let Ok(handle) = tray.assume_sni_available(true).spawn() {
-                        let conn = CONNECTED.load(Ordering::Acquire);
+                        let vis = TrayVisualState::from_u8(VISUAL_STATE.load(Ordering::Acquire));
                         let is_en = LANG_EN.load(Ordering::Acquire);
                         let autostart = AUTOSTART.load(Ordering::Acquire);
                         let _ = handle.update(|st| {
-                            st.connected = conn;
+                            st.visual_state = vis;
                             st.is_en = is_en;
                             st.autostart = autostart;
                         });
@@ -874,15 +1087,15 @@ mod imp {
     #[allow(dead_code)]
     pub fn show_from_tray() {}
 
-    pub fn update_status(connected: bool, is_en: bool) {
-        CONNECTED.store(connected, Ordering::Release);
+    pub fn update_visual_status(state: TrayVisualState, is_en: bool) {
+        VISUAL_STATE.store(state as u8, Ordering::Release);
         LANG_EN.store(is_en, Ordering::Release);
         if let Ok(guard) = TRAY_HANDLE.lock()
             && let Some(handle) = guard.as_ref()
             && !handle.is_closed()
         {
             let _ = handle.update(|st| {
-                st.connected = connected;
+                st.visual_state = state;
                 st.is_en = is_en;
             });
         }
@@ -926,9 +1139,11 @@ mod imp {
 mod imp {
     use std::sync::{Arc, Mutex};
 
+    use super::TrayVisualState;
+
     static LOCK_FILE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
-    pub fn acquire_single_instance_or_focus_existing() -> bool {
+    pub fn acquire_single_instance(_focus_existing: bool) -> bool {
         use std::os::unix::io::AsRawFd;
         let lock_path = crate::vpn::app_data_dir().join("tachyon.lock");
         if let Ok(file) = std::fs::OpenOptions::new()
@@ -963,7 +1178,7 @@ mod imp {
     }
     #[allow(dead_code)]
     pub fn show_from_tray() {}
-    pub fn update_status(_connected: bool, _is_en: bool) {}
+    pub fn update_visual_status(_state: TrayVisualState, _is_en: bool) {}
     pub fn shutdown() {}
     pub fn set_global_hotkey(_enabled: bool) {}
     pub fn set_autostart_state(_enabled: bool) {}
@@ -980,8 +1195,8 @@ pub fn set_global_hotkey(enabled: bool) {
     let _ = enabled;
 }
 
-pub fn acquire_single_instance_or_focus_existing() -> bool {
-    imp::acquire_single_instance_or_focus_existing()
+pub fn acquire_single_instance(focus_existing: bool) -> bool {
+    imp::acquire_single_instance(focus_existing)
 }
 
 pub fn init(event_queue: Arc<Mutex<Vec<String>>>) {
@@ -1021,8 +1236,8 @@ pub fn show_from_tray() {
     imp::show_from_tray();
 }
 
-pub fn update_status(connected: bool, is_en: bool) {
-    imp::update_status(connected, is_en);
+pub fn update_visual_status(state: TrayVisualState, is_en: bool) {
+    imp::update_visual_status(state, is_en);
 }
 
 pub fn shutdown() {
@@ -1034,16 +1249,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_tray_argb32_icon_produces_64x64_argb_with_connected_badge() {
+    fn build_tray_rgba_icon_distinct_colors_and_badge_across_all_states() {
         let png = include_bytes!("../assets/AppIcon.png");
-        let (w_off, h_off, data_off) = build_tray_argb32_icon(png, false).unwrap();
-        let (w_on, h_on, data_on) = build_tray_argb32_icon(png, true).unwrap();
+        let off = build_tray_rgba_icon(png, TrayVisualState::Disconnected, 32).unwrap();
+        let on = build_tray_rgba_icon(png, TrayVisualState::Connected, 32).unwrap();
+        let warn = build_tray_rgba_icon(png, TrayVisualState::Warning, 32).unwrap();
+        let err = build_tray_rgba_icon(png, TrayVisualState::Error, 32).unwrap();
+
+        assert_eq!(off.len(), 32 * 32 * 4);
+        assert_eq!(on.len(), 32 * 32 * 4);
+        assert_eq!(warn.len(), 32 * 32 * 4);
+        assert_eq!(err.len(), 32 * 32 * 4);
+
+        let badge_idx = ((24 * 32) + 24) * 4;
+        assert_eq!(&off[badge_idx..badge_idx + 4], &[0x9C, 0xA3, 0xAF, 0xFF]);
+        assert_eq!(&on[badge_idx..badge_idx + 4], &[0x38, 0xBD, 0xF8, 0xFF]);
+        assert_eq!(&warn[badge_idx..badge_idx + 4], &[0xFA, 0xCC, 0x15, 0xFF]);
+        assert_eq!(&err[badge_idx..badge_idx + 4], &[0xEF, 0x44, 0x44, 0xFF]);
+        assert_ne!(off, on);
+        assert_ne!(on, warn);
+        assert_ne!(warn, err);
+    }
+
+    #[test]
+    fn build_tray_argb32_icon_produces_64x64_argb_with_badge() {
+        let png = include_bytes!("../assets/AppIcon.png");
+        let (w_off, h_off, data_off) =
+            build_tray_argb32_icon_for_state(png, TrayVisualState::Disconnected).unwrap();
+        let (w_on, h_on, data_on) =
+            build_tray_argb32_icon_for_state(png, TrayVisualState::Connected).unwrap();
         assert_eq!((w_off, h_off), (64, 64));
         assert_eq!((w_on, h_on), (64, 64));
         assert_eq!(data_off.len(), 64 * 64 * 4);
         assert_eq!(data_on.len(), 64 * 64 * 4);
-        let idx = ((51 * 64) + 51) * 4;
-        assert_eq!(&data_on[idx..idx + 4], &[0xFF, 0x4A, 0xDE, 0x80]);
+        let idx = ((48 * 64) + 48) * 4;
+        assert_eq!(&data_on[idx..idx + 4], &[0xFF, 0x38, 0xBD, 0xF8]);
         assert_ne!(&data_off[idx..idx + 4], &data_on[idx..idx + 4]);
     }
 }
