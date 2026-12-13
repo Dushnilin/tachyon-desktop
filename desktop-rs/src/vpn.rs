@@ -11237,9 +11237,8 @@ async fn spawn_elevated_worker(cfg_path: &Path, secret: &str) -> Result<SpawnedW
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if core_ready_path().exists()
-                && let Ok((200, _)) =
-                    clash_api_request(API_PORT, secret, "GET", "/connections", None).await
+            if let Ok((200, _)) =
+                clash_api_request(API_PORT, secret, "GET", "/connections", None).await
             {
                 return Ok(SpawnedWorker {
                     child: None,
