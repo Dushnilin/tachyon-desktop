@@ -1,5 +1,4 @@
 diff --git a/crates/core-runtime/src/inbound/tun.rs b/crates/core-runtime/src/inbound/tun.rs
-index ead2ead..2ad1f93 100644
 --- a/crates/core-runtime/src/inbound/tun.rs
 +++ b/crates/core-runtime/src/inbound/tun.rs
 @@ -5571,7 +5571,7 @@ mod windows_tun {
@@ -11,7 +10,7 @@ index ead2ead..2ad1f93 100644
  
      const KEY_QUERY_VALUE: u32 = 0x0001;
      const KEY_SET_VALUE: u32 = 0x0002;
-@@ -6011,11 +6011,12 @@ mod windows_tun {
+@@ -6011,29 +6011,43 @@ mod windows_tun {
              std::fs::write(&sys_path, WINTUN_SYS)?;
  
              let inf_wide = to_wide(&inf_path.to_string_lossy());
@@ -26,14 +25,20 @@ index ead2ead..2ad1f93 100644
                      0,
                      std::ptr::null_mut(),
                      0,
-@@ -6023,8 +6024,22 @@ mod windows_tun {
+                     std::ptr::null_mut(),
                      std::ptr::null_mut(),
                  )
              };
 -            if ok == 0 && !driver_sys.exists() {
--                return Err(io::Error::last_os_error());
 +            if ok == 0 {
-+                let copy_err = io::Error::last_os_error();
+                 let err = io::Error::last_os_error();
+-                let detail = match err.raw_os_error() {
+-                    Some(-536870325) => Some("ERROR_FILE_HASH_NOT_IN_CATALOG (0xE000024B)"),
+-                    Some(-536870353) => Some("ERROR_NO_CATALOG_FOR_OEM_INF (0xE000022F)"),
+-                    Some(5) => Some("ERROR_ACCESS_DENIED"),
+-                    _ => None,
+-                };
+-                if let Some(code_name) = detail {
 +                use std::os::windows::process::CommandExt;
 +                let pnp_ok = std::process::Command::new("pnputil.exe")
 +                    .args(["/add-driver", &inf_path.to_string_lossy(), "/install"])
@@ -41,13 +46,26 @@ index ead2ead..2ad1f93 100644
 +                    .output()
 +                    .is_ok_and(|o| o.status.success());
 +                if !pnp_ok && !driver_sys.exists() {
-+                    return Err(io::Error::new(
-+                        copy_err.kind(),
++                    let detail = match err.raw_os_error() {
++                        Some(-536870325) => Some("ERROR_FILE_HASH_NOT_IN_CATALOG (0xE000024B)"),
++                        Some(-536870353) => Some("ERROR_NO_CATALOG_FOR_OEM_INF (0xE000022F)"),
++                        Some(5) => Some("ERROR_ACCESS_DENIED"),
++                        _ => None,
++                    };
++                    let msg = if let Some(code_name) = detail {
 +                        format!(
-+                            "SetupCopyOEMInfW failed ({copy_err}) and pnputil /add-driver failed"
-+                        ),
-+                    ));
-+                }
++                            "SetupCopyOEMInfW failed ({code_name}: {err}) and pnputil /add-driver failed"
++                        )
++                    } else {
++                        format!("SetupCopyOEMInfW failed ({err}) and pnputil /add-driver failed")
++                    };
+                     return Err(io::Error::new(
+                         err.kind(),
+-                        format!("SetupCopyOEMInfW failed ({code_name}: {err})"),
++                        msg,
+                     ));
+                 }
+-                return Err(err);
              }
              Ok(())
          })();
