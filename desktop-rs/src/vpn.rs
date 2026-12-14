@@ -2364,6 +2364,7 @@ impl VpnManager {
         list
     }
 
+    #[cfg(test)]
     fn missing_or_stub_rulesets(&self, opts: &ConnectOptions) -> Vec<String> {
         Self::needed_community_rulesets(opts)
             .into_iter()
@@ -2374,6 +2375,32 @@ impl VpnManager {
             .collect()
     }
 
+    fn rulesets_needing_background_sync(
+        &self,
+        opts: &ConnectOptions,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut missing_or_stub = Vec::new();
+        let mut expired_real = Vec::new();
+        for can in Self::needed_community_rulesets(opts) {
+            let path = self.ruleset_file_path(&can);
+            if !Self::is_valid_trs_file(&path, true) {
+                missing_or_stub.push(can);
+                continue;
+            }
+            let expired = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .map(|d| d > Duration::from_secs(86400))
+                .unwrap_or(true);
+            if expired {
+                expired_real.push(can);
+            }
+        }
+        (missing_or_stub, expired_real)
+    }
+
+    #[allow(dead_code)]
     pub async fn ensure_community_rulesets(&self, opts: &ConnectOptions, force_refresh: bool) {
         let needed = Self::needed_community_rulesets(opts);
         if needed.is_empty() {
@@ -2429,8 +2456,8 @@ impl VpnManager {
         if opts.block_only {
             return;
         }
-        let missing = self.missing_or_stub_rulesets(opts);
-        if missing.is_empty() {
+        let (missing, expired) = self.rulesets_needing_background_sync(opts);
+        if missing.is_empty() && expired.is_empty() {
             return;
         }
 
@@ -2446,26 +2473,67 @@ impl VpnManager {
                 return;
             }
 
+            let catalog: Option<Arc<Vec<CatalogListEntry>>> =
+                VpnManager::fetch_lists_catalog(Some(PROXY_PORT))
+                    .await
+                    .map(Arc::new);
             let sem = Arc::new(tokio::sync::Semaphore::new(4));
             let mut set = tokio::task::JoinSet::new();
             for can in missing {
                 let permit_fut = sem.clone();
                 let dir = data_dir.clone();
+                let cat_clone = catalog.clone();
                 set.spawn(async move {
                     let _permit = permit_fut.acquire().await.ok();
-                    VpnManager::download_ruleset_to_dir(&dir, &can, Some(PROXY_PORT)).await
+                    let cat_slice = cat_clone.as_deref().map(Vec::as_slice);
+                    let ok = VpnManager::download_ruleset_to_dir_with_catalog(
+                        &dir,
+                        &can,
+                        Some(PROXY_PORT),
+                        cat_slice,
+                    )
+                    .await;
+                    (can, false, ok)
+                });
+            }
+            for can in expired {
+                let permit_fut = sem.clone();
+                let dir = data_dir.clone();
+                let cat_clone = catalog.clone();
+                set.spawn(async move {
+                    let _permit = permit_fut.acquire().await.ok();
+                    let cat_slice = cat_clone.as_deref().map(Vec::as_slice);
+                    let ok = VpnManager::download_ruleset_to_dir_with_catalog(
+                        &dir,
+                        &can,
+                        Some(PROXY_PORT),
+                        cat_slice,
+                    )
+                    .await;
+                    (can, true, ok)
                 });
             }
 
-            let mut downloaded = 0usize;
+            let mut updated_missing = Vec::new();
+            let mut updated_expired = Vec::new();
             while let Some(res) = set.join_next().await {
-                if matches!(res, Ok(true)) {
-                    downloaded += 1;
+                if let Ok((can, was_expired, true)) = res {
+                    if was_expired {
+                        updated_expired.push(can);
+                    } else {
+                        updated_missing.push(can);
+                    }
                 }
             }
-            if downloaded == 0 || connect_gen.load(Ordering::Acquire) != expected_gen {
+            if (updated_missing.is_empty() && updated_expired.is_empty())
+                || connect_gen.load(Ordering::Acquire) != expected_gen
+            {
                 return;
             }
+
+            let had_missing = !updated_missing.is_empty();
+            let all_updated: Vec<String> =
+                updated_missing.into_iter().chain(updated_expired).collect();
 
             let _life = lifecycle_lock.lock().await;
             if connect_gen.load(Ordering::Acquire) != expected_gen {
@@ -2480,42 +2548,67 @@ impl VpnManager {
                 return;
             }
 
-            let cfg_val = eng.running_config.clone();
-            let mut reloaded = false;
-            if let Some(bx) = eng.in_proc.as_mut() {
-                if bx.reload_in_place(&cfg_val).await.is_ok() {
-                    reloaded = true;
+            // First try zero-downtime hot reload per rule-set provider via Clash API.
+            let mut all_providers_reloaded = !all_updated.is_empty();
+            for can in &all_updated {
+                let ep = format!("/providers/rules/rs-{can}");
+                let ok = clash_api_request(API_PORT, &secret, "PUT", &ep, None)
+                    .await
+                    .is_ok_and(|(status, _)| (200..300).contains(&status));
+                if !ok {
+                    all_providers_reloaded = false;
+                    break;
                 }
-            } else if eng.linux_helper {
-                #[cfg(target_os = "linux")]
-                {
-                    let cfg_c = cfg_path.clone();
-                    reloaded =
-                        tokio::task::spawn_blocking(move || linux_helper::reload_tunnel(&cfg_c))
-                            .await
-                            .unwrap_or(false);
-                }
-            } else if eng.windows_helper {
-                #[cfg(target_os = "windows")]
-                {
-                    let cfg_c = cfg_path.clone();
-                    reloaded =
-                        tokio::task::spawn_blocking(move || windows_helper::reload_tunnel(&cfg_c))
-                            .await
-                            .unwrap_or(false);
-                }
-            } else if eng.worker.is_some() || eng.worker_pid.is_some() || eng.macos_helper {
-                let body = json!({ "path": cfg_path.to_string_lossy() }).to_string();
-                if let Ok((status, _)) =
-                    clash_api_request(API_PORT, &secret, "PUT", "/configs?force=true", Some(&body))
+            }
+
+            let mut reloaded = all_providers_reloaded;
+            if !reloaded {
+                let cfg_val = eng.running_config.clone();
+                if let Some(bx) = eng.in_proc.as_mut() {
+                    if bx.reload_in_place(&cfg_val).await.is_ok() {
+                        reloaded = true;
+                    }
+                } else if eng.linux_helper {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let cfg_c = cfg_path.clone();
+                        reloaded = tokio::task::spawn_blocking(move || {
+                            linux_helper::reload_tunnel(&cfg_c)
+                        })
                         .await
-                {
-                    reloaded = (200..300).contains(&status);
+                        .unwrap_or(false);
+                    }
+                } else if eng.windows_helper {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let cfg_c = cfg_path.clone();
+                        reloaded = tokio::task::spawn_blocking(move || {
+                            windows_helper::reload_tunnel(&cfg_c)
+                        })
+                        .await
+                        .unwrap_or(false);
+                    }
+                } else if eng.worker.is_some() || eng.worker_pid.is_some() || eng.macos_helper {
+                    let body = json!({ "path": cfg_path.to_string_lossy() }).to_string();
+                    if let Ok((status, _)) = clash_api_request(
+                        API_PORT,
+                        &secret,
+                        "PUT",
+                        "/configs?force=true",
+                        Some(&body),
+                    )
+                    .await
+                    {
+                        reloaded = (200..300).contains(&status);
+                    }
                 }
             }
 
             if reloaded {
-                let _ = clash_api_request(API_PORT, &secret, "DELETE", "/connections", None).await;
+                if had_missing && !all_providers_reloaded {
+                    let _ =
+                        clash_api_request(API_PORT, &secret, "DELETE", "/connections", None).await;
+                }
                 let _ =
                     clash_api_request(API_PORT, &secret, "POST", "/tachyon/dns/flush", None).await;
                 flush_os_dns();
@@ -5022,10 +5115,6 @@ impl VpnManager {
             })
         };
         if can_hot_reload {
-            self.ensure_community_rulesets(&opts, false).await;
-            if self.connect_gen.load(Ordering::Acquire) != my_gen {
-                return;
-            }
             let _life = self.lifecycle_lock.lock().await;
             if self.connect_gen.load(Ordering::Acquire) != my_gen {
                 return;
@@ -5063,6 +5152,7 @@ impl VpnManager {
                     }));
                     drop(guard);
                     drop(_life);
+                    self.spawn_stub_ruleset_backfill(&opts, my_gen);
                     return;
                 }
 
@@ -5150,9 +5240,7 @@ impl VpnManager {
             }
         }
 
-        self.emit_vpn(json!({ "state": "connecting", "stage": "rulesets" }));
         self.stop_stats_loop();
-        self.ensure_community_rulesets(&opts, false).await;
 
         if self.connect_gen.load(Ordering::Acquire) != my_gen {
             return;
@@ -16020,6 +16108,16 @@ Endpoint = 198.51.100.1:51820\n";
 
         let missing = mgr.missing_or_stub_rulesets(&opts);
         assert_eq!(missing, vec!["gemini".to_string(), "openai".to_string()]);
+
+        let (bg_missing, bg_expired) = mgr.rulesets_needing_background_sync(&opts);
+        assert_eq!(bg_missing, vec!["gemini".to_string(), "openai".to_string()]);
+        assert!(bg_expired.is_empty());
+
+        // Populated non-expired `openai` does not require background sync at startup.
+        fs::write(mgr.ruleset_file_path("openai"), &populated).unwrap();
+        let (bg_missing2, bg_expired2) = mgr.rulesets_needing_background_sync(&opts);
+        assert_eq!(bg_missing2, vec!["gemini".to_string()]);
+        assert!(bg_expired2.is_empty());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

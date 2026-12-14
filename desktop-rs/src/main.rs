@@ -293,7 +293,7 @@ fn is_autostart_launch(args: &[String]) -> bool {
     args.iter().skip(1).any(|a| a == "--autostart")
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(test)]
 fn extract_windows_run_exe_path(reg_query_stdout: &str) -> Option<String> {
     for line in reg_query_stdout.lines() {
         let after_type = if let Some((_, rest)) = line.split_once("REG_SZ") {
@@ -323,7 +323,7 @@ fn extract_windows_run_exe_path(reg_query_stdout: &str) -> Option<String> {
     None
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(test)]
 fn is_windows_startup_approved(reg_query_stdout: &str) -> bool {
     for line in reg_query_stdout.lines() {
         let Some((_, rest)) = line.split_once("REG_BINARY") else {
@@ -387,6 +387,12 @@ fn main() {
     }));
 
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let _ = std::env::set_current_dir(dir);
+    }
     if args.len() >= 3 && args[1] == "--run-core" {
         let ppid = parse_parent_pid(&args[3..]);
         std::process::exit(run_core_worker_mode(&args[2], ppid));
@@ -427,6 +433,13 @@ fn main() {
     }
 
     let autostart_launch = is_autostart_launch(&args);
+    #[cfg(target_os = "windows")]
+    if autostart_launch {
+        log_autostart_event(&format!(
+            "launch args={args:?} cwd={:?}",
+            std::env::current_dir().ok()
+        ));
+    }
     if autostart_launch {
         let delay = crate::state::PersistedState::load()
             .vpn_prefs
@@ -444,6 +457,10 @@ fn main() {
     }
 
     if !crate::tray::acquire_single_instance(!autostart_launch) {
+        #[cfg(target_os = "windows")]
+        if autostart_launch {
+            log_autostart_event("exited: another instance already holds mutex");
+        }
         return;
     }
 
@@ -898,6 +915,418 @@ fn escape_desktop_exec(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+#[cfg(target_os = "windows")]
+fn log_autostart_event(msg: &str) {
+    use std::io::Write;
+    let path = app_data_dir().join("autostart.log");
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() > 32 * 1024
+    {
+        let _ = fs::remove_file(&path);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
+
+fn clean_windows_exe_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn extract_windows_run_exe_from_command(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(quoted) = trimmed.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        let path = quoted[..end].trim();
+        if !path.is_empty() {
+            return Some(path.to_string());
+        }
+        return None;
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_startup_approved_bytes(bytes: &[u8]) -> bool {
+    let Some(&first_byte) = bytes.first() else {
+        return true;
+    };
+    (first_byte & 1) == 0
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_autostart_task_xml(exe_path: &str, working_dir: &str) -> String {
+    let cmd = escape_xml_text(exe_path);
+    let wd = escape_xml_text(working_dir);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>\r\n\
+      <Arguments>--autostart</Arguments>\r\n\
+      <WorkingDirectory>{wd}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+#[cfg(target_os = "windows")]
+mod win_autostart_reg {
+    use core::ffi::c_void;
+
+    const HKEY_CURRENT_USER: isize = -2147483647isize;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_BINARY: u32 = 3;
+    const REG_OPTION_NON_VOLATILE: u32 = 0;
+
+    pub const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    pub const STARTUP_APPROVED_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    pub const VALUE_NAME: &str = "Tachyon";
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegCreateKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn set_sz(subkey: &str, name: &str, value: &str) -> i32 {
+        let sk = to_wide(subkey);
+        let vn = to_wide(name);
+        let vw = to_wide(value);
+        let mut hk: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sk.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hk,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return rc;
+        }
+        let rc2 = unsafe {
+            RegSetValueExW(
+                hk,
+                vn.as_ptr(),
+                0,
+                REG_SZ,
+                vw.as_ptr().cast::<u8>(),
+                (vw.len() * 2) as u32,
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hk);
+        }
+        rc2
+    }
+
+    pub fn set_binary(subkey: &str, name: &str, data: &[u8]) -> i32 {
+        let sk = to_wide(subkey);
+        let vn = to_wide(name);
+        let mut hk: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sk.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hk,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return rc;
+        }
+        let rc2 = unsafe {
+            RegSetValueExW(
+                hk,
+                vn.as_ptr(),
+                0,
+                REG_BINARY,
+                data.as_ptr(),
+                data.len() as u32,
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hk);
+        }
+        rc2
+    }
+
+    pub fn delete_value(subkey: &str, name: &str) {
+        let sk = to_wide(subkey);
+        let vn = to_wide(name);
+        let mut hk: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_WRITE, &mut hk) };
+        if rc == 0 {
+            unsafe {
+                let _ = RegDeleteValueW(hk, vn.as_ptr());
+                let _ = RegCloseKey(hk);
+            }
+        }
+    }
+
+    pub fn query_sz(subkey: &str, name: &str) -> Option<String> {
+        let sk = to_wide(subkey);
+        let vn = to_wide(name);
+        let mut hk: isize = 0;
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_READ, &mut hk) } != 0 {
+            return None;
+        }
+        let mut ty: u32 = 0;
+        let mut len: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hk,
+                vn.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len == 0 || !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
+            unsafe {
+                let _ = RegCloseKey(hk);
+            }
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hk,
+                vn.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hk);
+        }
+        if rc2 != 0 {
+            return None;
+        }
+        let words: Vec<u16> = buf[..(len as usize).min(buf.len())]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&w| w != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&words))
+    }
+
+    pub fn query_binary(subkey: &str, name: &str) -> Option<Vec<u8>> {
+        let sk = to_wide(subkey);
+        let vn = to_wide(name);
+        let mut hk: isize = 0;
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_READ, &mut hk) } != 0 {
+            return None;
+        }
+        let mut ty: u32 = 0;
+        let mut len: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hk,
+                vn.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        if rc != 0 || len == 0 || ty != REG_BINARY {
+            unsafe {
+                let _ = RegCloseKey(hk);
+            }
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hk,
+                vn.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        unsafe {
+            let _ = RegCloseKey(hk);
+        }
+        if rc2 != 0 {
+            return None;
+        }
+        buf.truncate(len as usize);
+        Some(buf)
+    }
+}
+
+#[cfg(target_os = "windows")]
+const AUTOSTART_TASK_NAME: &str = "TachyonAutostart";
+
+#[cfg(target_os = "windows")]
+fn has_windows_autostart_task() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("schtasks")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(target_os = "windows")]
+fn sync_windows_autostart_task(clean_exe: &str, working_dir: &str, enable: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if enable {
+        let xml = build_windows_autostart_task_xml(clean_exe, working_dir);
+        let mut utf16le_bytes = Vec::with_capacity(2 + xml.len() * 2);
+        utf16le_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml.encode_utf16() {
+            utf16le_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let tmp_xml = std::env::temp_dir().join(format!("tachyon_task_{}.xml", std::process::id()));
+        if fs::write(&tmp_xml, &utf16le_bytes).is_ok() {
+            let res = Command::new("schtasks")
+                .args(["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML"])
+                .arg(&tmp_xml)
+                .arg("/F")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let _ = fs::remove_file(&tmp_xml);
+            match res {
+                Ok(o) if !o.status.success() => log_autostart_event(&format!(
+                    "schtasks /Create failed status={:?} stderr={}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stderr).trim()
+                )),
+                Err(e) => log_autostart_event(&format!("schtasks /Create spawn error: {e}")),
+                _ => {}
+            }
+        }
+    } else {
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
 pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
     #[cfg(target_os = "linux")]
     {
@@ -959,45 +1388,32 @@ pub fn set_autostart_for_exe(exe: &std::path::Path, enable: bool) {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if enable {
-            let val = format!("\"{}\" --autostart", exe.display());
-            let _ = Command::new("reg")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "Tachyon",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &val,
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
-            let _ = Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
-                    "/v",
-                    "Tachyon",
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            let clean = clean_windows_exe_path(exe);
+            let working_dir = exe.parent().map(clean_windows_exe_path).unwrap_or_default();
+            let val = format!("\"{clean}\" --autostart");
+            let rc_run = win_autostart_reg::set_sz(
+                win_autostart_reg::RUN_SUBKEY,
+                win_autostart_reg::VALUE_NAME,
+                &val,
+            );
+            // Explicitly approve the entry in StartupApproved (Windows 10/11 reads byte 0 == 0x02).
+            let approved_bytes = [0x02u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let rc_app = win_autostart_reg::set_binary(
+                win_autostart_reg::STARTUP_APPROVED_SUBKEY,
+                win_autostart_reg::VALUE_NAME,
+                &approved_bytes,
+            );
+            if rc_run != 0 || rc_app != 0 {
+                log_autostart_event(&format!("registry set rc_run={rc_run} rc_app={rc_app}"));
+            }
+            sync_windows_autostart_task(&clean, &working_dir, true);
         } else {
-            let _ = Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "Tachyon",
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            win_autostart_reg::delete_value(
+                win_autostart_reg::RUN_SUBKEY,
+                win_autostart_reg::VALUE_NAME,
+            );
+            sync_windows_autostart_task("", "", false);
         }
     }
 }
@@ -1007,20 +1423,10 @@ fn repair_windows_autostart_if_needed(pref_enabled: bool) {
     if !pref_enabled {
         return;
     }
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let approved = Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
-            "/v",
-            "Tachyon",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    if let Ok(a) = approved
-        && a.status.success()
-        && !is_windows_startup_approved(&String::from_utf8_lossy(&a.stdout))
+    if let Some(app_bytes) = win_autostart_reg::query_binary(
+        win_autostart_reg::STARTUP_APPROVED_SUBKEY,
+        win_autostart_reg::VALUE_NAME,
+    ) && !is_windows_startup_approved_bytes(&app_bytes)
     {
         return;
     }
@@ -1028,31 +1434,29 @@ fn repair_windows_autostart_if_needed(pref_enabled: bool) {
     let Ok(cur_exe) = std::env::current_exe() else {
         return;
     };
-    let out = Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "Tachyon",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let needs_repair = match out {
-        Ok(o) if o.status.success() => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            match extract_windows_run_exe_path(&stdout) {
-                Some(path) => {
-                    !std::path::Path::new(&path).exists()
-                        || !path.eq_ignore_ascii_case(&cur_exe.to_string_lossy())
-                        || !stdout.contains("--autostart")
-                }
-                None => true,
+    let clean_cur = clean_windows_exe_path(&cur_exe);
+    let run_needs_repair = match win_autostart_reg::query_sz(
+        win_autostart_reg::RUN_SUBKEY,
+        win_autostart_reg::VALUE_NAME,
+    ) {
+        Some(cmd) => match extract_windows_run_exe_from_command(&cmd) {
+            Some(path) => {
+                !std::path::Path::new(&path).exists()
+                    || !path.eq_ignore_ascii_case(&clean_cur)
+                    || !cmd.contains("--autostart")
             }
-        }
-        _ => true,
+            None => true,
+        },
+        None => true,
     };
-    if needs_repair {
+    if run_needs_repair {
         set_autostart_for_exe(&cur_exe, true);
+    } else if !has_windows_autostart_task() {
+        let working_dir = cur_exe
+            .parent()
+            .map(clean_windows_exe_path)
+            .unwrap_or_default();
+        sync_windows_autostart_task(&clean_cur, &working_dir, true);
     }
 }
 
@@ -1085,45 +1489,20 @@ pub fn is_autostart_enabled() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "Tachyon",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let Ok(o) = out else {
-            return false;
-        };
-        if !o.status.success() {
-            return false;
-        }
-        let stdout = String::from_utf8_lossy(&o.stdout);
-        let Some(exe_path) = extract_windows_run_exe_path(&stdout) else {
-            return false;
-        };
-        if !std::path::Path::new(&exe_path).exists() {
-            return false;
-        }
-        let approved = Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
-                "/v",
-                "Tachyon",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Ok(a) = approved
-            && a.status.success()
+        if let Some(app_bytes) = win_autostart_reg::query_binary(
+            win_autostart_reg::STARTUP_APPROVED_SUBKEY,
+            win_autostart_reg::VALUE_NAME,
+        ) && !is_windows_startup_approved_bytes(&app_bytes)
         {
-            return is_windows_startup_approved(&String::from_utf8_lossy(&a.stdout));
+            return false;
         }
-        true
+        let run_ok = win_autostart_reg::query_sz(
+            win_autostart_reg::RUN_SUBKEY,
+            win_autostart_reg::VALUE_NAME,
+        )
+        .and_then(|cmd| extract_windows_run_exe_from_command(&cmd))
+        .is_some_and(|exe_path| std::path::Path::new(&exe_path).exists());
+        run_ok || has_windows_autostart_task()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -1134,8 +1513,9 @@ pub fn is_autostart_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_windows_run_exe_path, is_autostart_launch, is_windows_startup_approved,
-        should_start_minimized,
+        build_windows_autostart_task_xml, clean_windows_exe_path,
+        extract_windows_run_exe_from_command, extract_windows_run_exe_path, is_autostart_launch,
+        is_windows_startup_approved, is_windows_startup_approved_bytes, should_start_minimized,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1178,6 +1558,13 @@ mod tests {
             extract_windows_run_exe_path(quoted).as_deref(),
             Some(r"C:\Program Files\Tachyon\Tachyon.exe")
         );
+        assert_eq!(
+            extract_windows_run_exe_from_command(
+                "\"C:\\Program Files\\Tachyon\\Tachyon.exe\" --autostart"
+            )
+            .as_deref(),
+            Some(r"C:\Program Files\Tachyon\Tachyon.exe")
+        );
 
         let unquoted = "    Tachyon    REG_EXPAND_SZ    C:\\Tachyon\\tachyon.exe\r\n";
         assert_eq!(
@@ -1196,5 +1583,35 @@ mod tests {
             "    Tachyon    REG_BINARY    0300000091E2A7DC01\r\n"
         ));
         assert!(is_windows_startup_approved(""));
+
+        assert!(is_windows_startup_approved_bytes(&[0x02, 0, 0, 0]));
+        assert!(is_windows_startup_approved_bytes(&[0x06, 0, 0, 0]));
+        assert!(!is_windows_startup_approved_bytes(&[0x01, 0, 0, 0]));
+        assert!(!is_windows_startup_approved_bytes(&[0x03, 0, 0, 0]));
+        assert!(is_windows_startup_approved_bytes(&[]));
+
+        assert_eq!(
+            clean_windows_exe_path(std::path::Path::new(
+                r"\\?\C:\Program Files\Tachyon\Tachyon.exe"
+            )),
+            r"C:\Program Files\Tachyon\Tachyon.exe"
+        );
+        assert_eq!(
+            clean_windows_exe_path(std::path::Path::new(r"\\?\UNC\srv\share\Tachyon.exe")),
+            r"\\srv\share\Tachyon.exe"
+        );
+
+        let xml = build_windows_autostart_task_xml(
+            r"C:\Program Files\Tachyon & Co\Tachyon.exe",
+            r"C:\Program Files\Tachyon & Co",
+        );
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("C:\\Program Files\\Tachyon &amp; Co\\Tachyon.exe"));
+        assert!(xml.contains("<Arguments>--autostart</Arguments>"));
+        assert!(
+            xml.contains(
+                "<WorkingDirectory>C:\\Program Files\\Tachyon &amp; Co</WorkingDirectory>"
+            )
+        );
     }
 }
