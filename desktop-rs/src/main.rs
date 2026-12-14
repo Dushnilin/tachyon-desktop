@@ -161,6 +161,8 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
                 let msg = format!("{e:#}");
                 eprintln!("run-core: {msg}");
                 let _ = fs::write(&err_file, &msg);
+                #[cfg(unix)]
+                crate::vpn::fix_data_dir_files_ownership(&data_dir_fix);
                 return 1;
             }
         };
@@ -174,6 +176,8 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
             eprintln!("run-core: {msg}");
             let _ = fs::write(&err_file, &msg);
             bx.shutdown_wait().await;
+            #[cfg(unix)]
+            crate::vpn::fix_data_dir_files_ownership(&data_dir_fix);
             return 1;
         }
         let _ = fs::write(&ready_file_async, "ok");
@@ -220,6 +224,8 @@ fn run_core_worker_mode(cfg_path: &str, parent_pid: Option<u32>) -> i32 {
         }
 
         bx.shutdown_wait().await;
+        #[cfg(unix)]
+        crate::vpn::fix_data_dir_files_ownership(&data_dir_fix);
         flush_os_dns();
         0
     });

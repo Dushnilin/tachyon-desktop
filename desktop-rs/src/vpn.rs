@@ -5321,6 +5321,10 @@ impl VpnManager {
 
         if try_in_proc_first {
             self.emit_vpn(json!({ "state": "connecting", "stage": "core" }));
+            #[cfg(unix)]
+            if !already_elevated {
+                reclaim_unwritable_runtime_files_for_user(&app_data_dir());
+            }
             match core_runtime::start(&cfg_val).await {
                 Ok(mut bx) => {
                     let passive_tun_err = if !opts.proxy_mode && !opts.block_only {
@@ -8926,6 +8930,24 @@ struct SpawnedWorker {
     windows_helper: bool,
 }
 
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn is_core_runtime_owned_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "core.pid" | "core.err" | "config.stop" | "tachyon-core.log" | "cache.db"
+    ) || name.starts_with("cache.db.")
+        || name.starts_with("cache.db-")
+        || name.starts_with("tachyon-core.log.")
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn is_ephemeral_lock_or_marker_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "cache.db.lock" | "core.pid" | "core.err" | "config.stop"
+    )
+}
+
 #[cfg(unix)]
 pub fn fix_data_dir_files_ownership(data_dir: &Path) {
     use std::ffi::CString;
@@ -8940,21 +8962,109 @@ pub fn fix_data_dir_files_ownership(data_dir: &Path) {
     if unsafe { libc::stat(c_dir.as_ptr(), &mut st) } != 0 || st.st_uid == 0 {
         return;
     }
-    for name in [
-        "core.pid",
-        "core.err",
-        "tachyon-core.log",
-        "cache.db",
-        "cache.db-wal",
-        "cache.db-shm",
-    ] {
-        let p = data_dir.join(name);
-        if p.exists()
-            && let Ok(c_file) = CString::new(p.as_os_str().as_bytes())
-        {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_core_runtime_owned_filename(name_str) {
+            continue;
+        }
+        let p = entry.path();
+        if let Ok(c_file) = CString::new(p.as_os_str().as_bytes()) {
             unsafe {
                 let _ = libc::chown(c_file.as_ptr(), st.st_uid, st.st_gid);
             }
+        }
+    }
+}
+
+/// Self-heal leftover root-owned runtime/cache files in a user-owned data directory
+/// before starting `tachyon-core` in unprivileged mode (e.g. after upgrading from a
+/// release where the TUN helper left `cache.db.lock`, `.ephemeral`, or `.volatile`
+/// owned by root).
+#[cfg(unix)]
+fn reclaim_unwritable_runtime_files_for_user(data_dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let my_uid = unsafe { libc::geteuid() };
+    if my_uid == 0 {
+        return;
+    }
+    let Ok(dir_meta) = fs::metadata(data_dir) else {
+        return;
+    };
+    if dir_meta.uid() != my_uid {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return;
+    };
+    let pid = std::process::id();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_core_runtime_owned_filename(name_str) {
+            continue;
+        }
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.uid() == my_uid {
+            continue;
+        }
+        let needs_reclaim = fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .err()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        if !needs_reclaim {
+            continue;
+        }
+        if is_ephemeral_lock_or_marker_filename(name_str) {
+            let _ = fs::remove_file(&p);
+            continue;
+        }
+        match fs::read(&p) {
+            Ok(bytes) => {
+                let tmp = data_dir.join(format!(".reclaim-{pid}-{name_str}"));
+                let _ = fs::remove_file(&tmp);
+                let write_ok = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+                    .is_ok();
+                if write_ok {
+                    if fs::rename(&tmp, &p).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let _ = fs::remove_file(&p);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -9950,7 +10060,7 @@ mod macos_helper {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -9959,6 +10069,8 @@ mod macos_helper {
     use serde_json::{Value, json};
     use tokio::io::{AsyncWriteExt, BufReader as TokioBufReader};
     use tokio::net::UnixListener;
+
+    type HelperEngine = Arc<tokio::sync::Mutex<Option<(BoxInstance, PathBuf)>>>;
 
     pub const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/io.tachyon.desktop.helper";
     pub const HELPER_PLIST: &str = "/Library/LaunchDaemons/io.tachyon.desktop.helper.plist";
@@ -10150,8 +10262,7 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
                     let _ = libc::chmod(c_sock.as_ptr(), 0o666);
                 }
             }
-            let engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>> =
-                Arc::new(tokio::sync::Mutex::new(None));
+            let engine: HelperEngine = Arc::new(tokio::sync::Mutex::new(None));
             let op_lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
             let mut sigterm =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -10167,8 +10278,9 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
                     } => {
                         let _op = op_lock.lock().await;
                         let prev = engine.lock().await.take();
-                        if let Some(mut bx) = prev {
+                        if let Some((mut bx, base_dir)) = prev {
                             bx.shutdown_wait().await;
+                            super::fix_data_dir_files_ownership(&base_dir);
                         }
                         super::flush_os_dns();
                         let _ = fs::remove_file(HELPER_SOCK);
@@ -10260,7 +10372,7 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
 
     async fn handle_client(
         stream: tokio::net::UnixStream,
-        engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+        engine: HelperEngine,
         op_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> bool {
         let peer_auth = verify_peer_identity(stream.as_raw_fd());
@@ -10327,8 +10439,9 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
                 Ok(_) => {
                     let _op = op_lock.lock().await;
                     let prev = engine.lock().await.take();
-                    if let Some(mut bx) = prev {
+                    if let Some((mut bx, base_dir)) = prev {
                         bx.shutdown_wait().await;
+                        super::fix_data_dir_files_ownership(&base_dir);
                     }
                     super::flush_os_dns();
                     json!({ "ok": true })
@@ -10353,8 +10466,9 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
                 Ok(_) => {
                     let _op = op_lock.lock().await;
                     let prev = engine.lock().await.take();
-                    if let Some(mut bx) = prev {
+                    if let Some((mut bx, base_dir)) = prev {
                         bx.shutdown_wait().await;
+                        super::fix_data_dir_files_ownership(&base_dir);
                     }
                     super::flush_os_dns();
                     let _ = fs::remove_file(HELPER_PLIST);
@@ -10375,23 +10489,30 @@ rm -f '{HELPER_PLIST}' '{HELPER_BIN}' '{HELPER_SOCK}'"
     async fn start_from_path(
         cfg_str: &str,
         peer_uid: u32,
-        engine: &Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+        engine: &HelperEngine,
     ) -> Result<(), String> {
-        let (root, _base_dir) = super::load_and_validate_helper_config(cfg_str, peer_uid)?;
+        let (root, base_dir) = super::load_and_validate_helper_config(cfg_str, peer_uid)?;
 
         let prev = engine.lock().await.take();
-        if let Some(mut old) = prev {
+        if let Some((mut old, old_dir)) = prev {
             old.shutdown_wait().await;
+            super::fix_data_dir_files_ownership(&old_dir);
         }
 
-        let mut bx = core_runtime::start(&root)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
+        let mut bx = match core_runtime::start(&root).await {
+            Ok(bx) => bx,
+            Err(e) => {
+                super::fix_data_dir_files_ownership(&base_dir);
+                return Err(format!("{e:#}"));
+            }
+        };
+        super::fix_data_dir_files_ownership(&base_dir);
         if let Some(msg) = super::detect_passive_tun_error(&root) {
             bx.shutdown_wait().await;
+            super::fix_data_dir_files_ownership(&base_dir);
             return Err(msg);
         }
-        *engine.lock().await = Some(bx);
+        *engine.lock().await = Some((bx, base_dir));
         Ok(())
     }
 }
@@ -10470,6 +10591,8 @@ mod linux_helper {
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
     use tokio::net::UnixListener;
+
+    type HelperEngine = Arc<tokio::sync::Mutex<Option<(BoxInstance, PathBuf)>>>;
 
     pub fn helper_socket_path() -> PathBuf {
         super::app_data_dir().join(format!("linux-helper-{}.sock", std::process::id()))
@@ -10663,15 +10786,16 @@ mod linux_helper {
         cfg_str: &str,
         peer_uid: u32,
         allow_in_place: bool,
-        engine: &Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+        engine: &HelperEngine,
     ) -> Result<(), String> {
         let (root, base_dir) = super::load_and_validate_helper_config(cfg_str, peer_uid)?;
 
         if allow_in_place {
             let mut guard = engine.lock().await;
-            if let Some(bx) = guard.as_mut()
+            if let Some((bx, prev_dir)) = guard.as_mut()
                 && bx.reload_in_place(&root).await.is_ok()
             {
+                *prev_dir = base_dir.clone();
                 super::fix_data_dir_files_ownership(&base_dir);
                 super::flush_os_dns();
                 return Ok(());
@@ -10679,20 +10803,26 @@ mod linux_helper {
         }
 
         let prev = engine.lock().await.take();
-        if let Some(mut old) = prev {
+        if let Some((mut old, old_dir)) = prev {
             old.shutdown_wait().await;
+            super::fix_data_dir_files_ownership(&old_dir);
         }
 
-        let mut bx = core_runtime::start(&root)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
+        let mut bx = match core_runtime::start(&root).await {
+            Ok(bx) => bx,
+            Err(e) => {
+                super::fix_data_dir_files_ownership(&base_dir);
+                return Err(format!("{e:#}"));
+            }
+        };
         super::fix_data_dir_files_ownership(&base_dir);
         if let Some(msg) = super::detect_passive_tun_error(&root) {
             bx.shutdown_wait().await;
+            super::fix_data_dir_files_ownership(&base_dir);
             return Err(msg);
         }
         super::flush_os_dns();
-        *engine.lock().await = Some(bx);
+        *engine.lock().await = Some((bx, base_dir));
         Ok(())
     }
 
@@ -10700,7 +10830,7 @@ mod linux_helper {
         stream: tokio::net::UnixStream,
         owner_uid: u32,
         parent_pid: u32,
-        engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>>,
+        engine: HelperEngine,
         op_lock: Arc<tokio::sync::Mutex<()>>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
     ) {
@@ -10772,8 +10902,9 @@ mod linux_helper {
                 Ok(_) => {
                     let _op = op_lock.lock().await;
                     let prev = engine.lock().await.take();
-                    if let Some(mut bx) = prev {
+                    if let Some((mut bx, base_dir)) = prev {
                         bx.shutdown_wait().await;
+                        super::fix_data_dir_files_ownership(&base_dir);
                     }
                     super::flush_os_dns();
                     json!({ "ok": true })
@@ -10784,8 +10915,9 @@ mod linux_helper {
                 Ok(_) => {
                     let _op = op_lock.lock().await;
                     let prev = engine.lock().await.take();
-                    if let Some(mut bx) = prev {
+                    if let Some((mut bx, base_dir)) = prev {
                         bx.shutdown_wait().await;
+                        super::fix_data_dir_files_ownership(&base_dir);
                     }
                     super::flush_os_dns();
                     stop_daemon = true;
@@ -10847,8 +10979,7 @@ mod linux_helper {
                 }
             }
 
-            let engine: Arc<tokio::sync::Mutex<Option<BoxInstance>>> =
-                Arc::new(tokio::sync::Mutex::new(None));
+            let engine: HelperEngine = Arc::new(tokio::sync::Mutex::new(None));
             let op_lock: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
             let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
             let mut sigterm =
@@ -10900,8 +11031,9 @@ mod linux_helper {
 
             let _op = op_lock.lock().await;
             let prev = engine.lock().await.take();
-            if let Some(mut bx) = prev {
+            if let Some((mut bx, base_dir)) = prev {
                 bx.shutdown_wait().await;
+                super::fix_data_dir_files_ownership(&base_dir);
             }
             super::flush_os_dns();
             let _ = fs::remove_file(&parsed.socket_path);
@@ -16913,5 +17045,38 @@ Endpoint = 198.51.100.1:51820\n";
         assert_eq!(h2.join().unwrap(), 0);
         assert!(!svc_ipc.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_runtime_owned_filename_covers_cache_lock_and_sidecars() {
+        for name in [
+            "core.pid",
+            "core.err",
+            "config.stop",
+            "tachyon-core.log",
+            "tachyon-core.log.1",
+            "cache.db",
+            "cache.db.lock",
+            "cache.db.ephemeral",
+            "cache.db.volatile",
+            "cache.db.tmp",
+            "cache.db-wal",
+            "cache.db-shm",
+        ] {
+            assert!(
+                is_core_runtime_owned_filename(name),
+                "expected {name} to be reclaimed/chowned after privileged TUN session"
+            );
+        }
+        for other in ["config.json", "state.json", "rulesets", "cache.db_backup"] {
+            assert!(
+                !is_core_runtime_owned_filename(other),
+                "did not expect {other} to match core runtime ownership filter"
+            );
+        }
+        assert!(is_ephemeral_lock_or_marker_filename("cache.db.lock"));
+        assert!(!is_ephemeral_lock_or_marker_filename("cache.db"));
+        assert!(!is_ephemeral_lock_or_marker_filename("cache.db.ephemeral"));
+        assert!(!is_ephemeral_lock_or_marker_filename("cache.db.volatile"));
     }
 }
