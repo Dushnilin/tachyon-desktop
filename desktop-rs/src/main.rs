@@ -933,6 +933,7 @@ fn log_autostart_event(msg: &str) {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn clean_windows_exe_path(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
@@ -944,6 +945,7 @@ fn clean_windows_exe_path(path: &std::path::Path) -> String {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn extract_windows_run_exe_from_command(cmd: &str) -> Option<String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
