@@ -141,15 +141,33 @@ impl Default for RecoveryPolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoveryEvent {
-    UserConnect { generation: u64, policy: RecoveryPolicy },
-    UserDisconnect { generation: u64 },
-    ProbeReported { generation: u64, result: ProbeResult },
+    UserConnect {
+        generation: u64,
+        policy: RecoveryPolicy,
+    },
+    UserDisconnect {
+        generation: u64,
+    },
+    ProbeReported {
+        generation: u64,
+        result: ProbeResult,
+    },
     /// Local `/traffic` telemetry tick; must NEVER overwrite recovery/warning state.
-    TrafficStatsTick { generation: u64 },
+    TrafficStatsTick {
+        generation: u64,
+    },
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    NetworkChanged { snapshot: NetworkSnapshot, wake: bool },
-    StartCompleted { generation: u64, outcome: StartOutcome },
-    BackoffElapsed { generation: u64 },
+    NetworkChanged {
+        snapshot: NetworkSnapshot,
+        wake: bool,
+    },
+    StartCompleted {
+        generation: u64,
+        outcome: StartOutcome,
+    },
+    BackoffElapsed {
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,9 +176,17 @@ pub enum RecoveryAction {
     CancelTimers,
     ProbeNow,
     ProbeDnsOnly,
-    RestartCurrent { expected_gen: u64 },
-    ScheduleBackoff { generation: u64, attempt: usize, delay: Duration },
-    CheckLocalService { expected_gen: u64 },
+    RestartCurrent {
+        expected_gen: u64,
+    },
+    ScheduleBackoff {
+        generation: u64,
+        attempt: usize,
+        delay: Duration,
+    },
+    CheckLocalService {
+        expected_gen: u64,
+    },
 }
 
 /// Atomically reserves the next generation for a delayed recovery task ONLY if
@@ -314,7 +340,10 @@ impl RecoveryMachine {
                 RecoveryAction::None
             }
 
-            RecoveryEvent::StartCompleted { generation, outcome } => {
+            RecoveryEvent::StartCompleted {
+                generation,
+                outcome,
+            } => {
                 if !self.user_wants_connected || generation != self.generation {
                     return RecoveryAction::None;
                 }
@@ -530,7 +559,13 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn snap(iface: Option<&str>, gw: Option<Ipv4Addr>, ip: Option<Ipv4Addr>, dns: Option<Ipv4Addr>, avail: bool) -> NetworkSnapshot {
+    fn snap(
+        iface: Option<&str>,
+        gw: Option<Ipv4Addr>,
+        ip: Option<Ipv4Addr>,
+        dns: Option<Ipv4Addr>,
+        avail: bool,
+    ) -> NetworkSnapshot {
         NetworkSnapshot {
             interface: iface.map(str::to_string),
             gateways: gw.map(std::net::IpAddr::V4).into_iter().collect(),
@@ -542,7 +577,10 @@ mod tests {
 
     fn connected_machine(policy: RecoveryPolicy) -> RecoveryMachine {
         let mut m = RecoveryMachine::default();
-        m.handle(RecoveryEvent::UserConnect { generation: 1, policy });
+        m.handle(RecoveryEvent::UserConnect {
+            generation: 1,
+            policy,
+        });
         m.handle(RecoveryEvent::StartCompleted {
             generation: 1,
             outcome: StartOutcome::Started,
@@ -688,7 +726,13 @@ mod tests {
         );
 
         // Own utun interface update normalized out -> does not trigger restart loop
-        let own_utun = snap(Some("utun5"), None, Some(Ipv4Addr::new(172, 19, 0, 1)), None, true);
+        let own_utun = snap(
+            Some("utun5"),
+            None,
+            Some(Ipv4Addr::new(172, 19, 0, 1)),
+            None,
+            true,
+        );
         assert_eq!(own_utun.normalized().interface, None);
     }
 
@@ -762,7 +806,9 @@ mod tests {
         let new_gen = connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
         assert_eq!(new_gen, 2);
         assert_eq!(
-            m.handle(RecoveryEvent::UserDisconnect { generation: new_gen }),
+            m.handle(RecoveryEvent::UserDisconnect {
+                generation: new_gen
+            }),
             RecoveryAction::CancelTimers
         );
         assert_eq!(m.state, RecoveryState::Disconnected);
@@ -890,7 +936,10 @@ mod tests {
         let outcome = classify_start_error("Отменено пользователем (отказ UAC)");
         assert!(matches!(outcome, StartOutcome::PermanentError(_)));
         assert_eq!(
-            m.handle(RecoveryEvent::StartCompleted { generation: 1, outcome }),
+            m.handle(RecoveryEvent::StartCompleted {
+                generation: 1,
+                outcome
+            }),
             RecoveryAction::CancelTimers
         );
         assert!(matches!(m.state, RecoveryState::Failed { .. }));

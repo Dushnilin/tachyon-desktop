@@ -101,7 +101,12 @@ mod imp {
     unsafe extern "system" {
         fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> BOOL;
         fn UnregisterHotKey(hWnd: HWND, id: i32) -> BOOL;
-        fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const std::ffi::c_void) -> usize;
+        fn SetTimer(
+            hWnd: HWND,
+            nIDEvent: usize,
+            uElapse: u32,
+            lpTimerFunc: *const std::ffi::c_void,
+        ) -> usize;
         fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     }
 

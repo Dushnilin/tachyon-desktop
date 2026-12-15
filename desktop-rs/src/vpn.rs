@@ -1900,7 +1900,8 @@ pub struct VpnManager {
     last_connect_opts: Arc<Mutex<Option<String>>>,
     runtime_state: Arc<Mutex<VpnRuntimeSnapshot>>,
     connect_gen: Arc<AtomicU64>,
-    recovery_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::recovery::RecoveryEvent>>>>,
+    recovery_tx:
+        Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::recovery::RecoveryEvent>>>>,
     recovery_probe_targets: Arc<Mutex<(bool, Vec<String>, bool)>>,
     send_js: Arc<dyn Fn(String) + Send + Sync>,
 }
@@ -5388,7 +5389,12 @@ impl VpnManager {
                         .unwrap_or_else(|e| e.into_inner()) =
                         (has_node, extra_tags.clone(), opts.kill_switch);
                     if prev_has_node != has_node {
-                        self.start_stats_loop(has_node, extra_tags.clone(), my_gen, opts.kill_switch);
+                        self.start_stats_loop(
+                            has_node,
+                            extra_tags.clone(),
+                            my_gen,
+                            opts.kill_switch,
+                        );
                     }
                     self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
                         generation: my_gen,
@@ -5633,7 +5639,9 @@ impl VpnManager {
                             }
                             Err(elev_err) => {
                                 apply_kill_switch(false);
-                                let err_msg = format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора.");
+                                let err_msg = format!(
+                                    "Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора."
+                                );
                                 self.push_recovery_event(
                                     crate::recovery::RecoveryEvent::StartCompleted {
                                         generation: my_gen,
@@ -5815,7 +5823,9 @@ impl VpnManager {
 
     pub async fn disconnect(&self) {
         let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.push_recovery_event(crate::recovery::RecoveryEvent::UserDisconnect { generation: my_gen });
+        self.push_recovery_event(crate::recovery::RecoveryEvent::UserDisconnect {
+            generation: my_gen,
+        });
         self.stop_stats_loop();
         self.stop_logs_ws();
         let _life = self.lifecycle_lock.lock().await;
@@ -8730,10 +8740,7 @@ fn build_windows_self_update_script(exe_q: &str, old_q: &str, staged_q: &str) ->
     )
 }
 
-async fn probe_outbound_tag_delay(
-    secret: &str,
-    tag: &str,
-) -> Result<Option<u64>, ()> {
+async fn probe_outbound_tag_delay(secret: &str, tag: &str) -> Result<Option<u64>, ()> {
     let urls = [
         "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
         "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
@@ -8753,11 +8760,7 @@ async fn probe_outbound_tag_delay(
             }
         }
     }
-    if api_reachable {
-        Ok(None)
-    } else {
-        Err(())
-    }
+    if api_reachable { Ok(None) } else { Err(()) }
 }
 
 async fn probe_tunnel_health(
@@ -17481,6 +17484,8 @@ Endpoint = 198.51.100.1:51820\n";
         assert!(script.contains("Copy-Item -LiteralPath"));
         assert!(script.contains("Unblock-File -LiteralPath"));
         assert!(script.contains("icacls.exe 'C:\\Program Files\\Tachyon\\Tachyon.exe' /reset /Q"));
-        assert!(!script.contains("Move-Item -LiteralPath 'C:\\Users\\u\\AppData\\Roaming\\Tachyon\\tachyon.update.exe'"));
+        assert!(!script.contains(
+            "Move-Item -LiteralPath 'C:\\Users\\u\\AppData\\Roaming\\Tachyon\\tachyon.update.exe'"
+        ));
     }
 }

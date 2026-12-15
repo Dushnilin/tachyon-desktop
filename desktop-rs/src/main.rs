@@ -572,9 +572,7 @@ fn main() {
                     }
                 }
                 Err(err) => {
-                    log_autostart_event(&format!(
-                        "open_window failed (will retry): {err:#}"
-                    ));
+                    log_autostart_event(&format!("open_window failed (will retry): {err:#}"));
                     let vpn_retry = vpn.clone();
                     let rt_retry = rt.clone();
                     let eq_retry = event_queue.clone();

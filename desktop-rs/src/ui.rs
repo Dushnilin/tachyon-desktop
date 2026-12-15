@@ -1359,10 +1359,8 @@ impl TachyonApp {
                             .get("userDisconnected")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        if matches!(
-                            rst,
-                            "reconnecting" | "waiting_for_network" | "backoff"
-                        ) && self.vpn_status == "disconnected"
+                        if matches!(rst, "reconnecting" | "waiting_for_network" | "backoff")
+                            && self.vpn_status == "disconnected"
                         {
                             self.vpn_status = "connecting".to_string();
                         }
@@ -2320,17 +2318,14 @@ impl TachyonApp {
         let is_en = self.is_en();
         match self.recovery_state.as_str() {
             "waiting_for_network" => Some(
-                crate::recovery::RecoveryState::WaitingForNetwork
-                    .localized_label(is_en, false),
+                crate::recovery::RecoveryState::WaitingForNetwork.localized_label(is_en, false),
             ),
-            "checking_tunnel" => Some(
-                crate::recovery::RecoveryState::CheckingTunnel
-                    .localized_label(is_en, false),
-            ),
-            "reconnecting" => Some(
-                crate::recovery::RecoveryState::Reconnecting
-                    .localized_label(is_en, false),
-            ),
+            "checking_tunnel" => {
+                Some(crate::recovery::RecoveryState::CheckingTunnel.localized_label(is_en, false))
+            }
+            "reconnecting" => {
+                Some(crate::recovery::RecoveryState::Reconnecting.localized_label(is_en, false))
+            }
             "backoff" => Some(
                 crate::recovery::RecoveryState::Backoff {
                     attempt: 0,
@@ -2344,10 +2339,9 @@ impl TachyonApp {
                 }
                 .localized_label(is_en, false),
             ),
-            "disconnected" if self.user_disconnected => Some(
-                crate::recovery::RecoveryState::Disconnected
-                    .localized_label(is_en, true),
-            ),
+            "disconnected" if self.user_disconnected => {
+                Some(crate::recovery::RecoveryState::Disconnected.localized_label(is_en, true))
+            }
             _ => None,
         }
     }

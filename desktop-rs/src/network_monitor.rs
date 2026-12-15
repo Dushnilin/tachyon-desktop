@@ -296,7 +296,13 @@ pub fn spawn_macos_network_monitor(
                                 if line.contains("notification") || line.contains("State:/Network/")
                                 {
                                     let snap = collect_macos_network_snapshot();
-                                    if sc_tx.send(NetworkEvent { snapshot: snap, wake: false }).is_err() {
+                                    if sc_tx
+                                        .send(NetworkEvent {
+                                            snapshot: snap,
+                                            wake: false,
+                                        })
+                                        .is_err()
+                                    {
                                         let _ = child.kill();
                                         return;
                                     }
@@ -327,9 +333,7 @@ pub fn spawn_macos_network_monitor(
                     break;
                 }
                 let now_wall = std::time::SystemTime::now();
-                let wall_delta = now_wall
-                    .duration_since(last_wall)
-                    .unwrap_or_default();
+                let wall_delta = now_wall.duration_since(last_wall).unwrap_or_default();
                 last_wall = now_wall;
                 let woke_from_sleep = wall_delta >= Duration::from_secs(10);
                 let cur_snap = tokio::task::spawn_blocking(collect_macos_network_snapshot)
@@ -406,7 +410,10 @@ mod tests {
         };
         let norm = raw.normalized();
         assert_eq!(norm.interface, None);
-        assert_eq!(norm.local_ips, vec![ip4(192, 168, 1, 10), ip4(192, 168, 1, 50)]);
+        assert_eq!(
+            norm.local_ips,
+            vec![ip4(192, 168, 1, 10), ip4(192, 168, 1, 50)]
+        );
         assert_eq!(norm.dns_servers, vec![ip4(9, 9, 9, 9), ip4(1, 1, 1, 1)]);
     }
 
@@ -421,10 +428,16 @@ mod tests {
         };
 
         // BSSID change with identical external route & DNS -> NoChange
-        assert_eq!(diff_snapshots(Some(&base), &base, false), NetworkChangeKind::NoChange);
+        assert_eq!(
+            diff_snapshots(Some(&base), &base, false),
+            NetworkChangeKind::NoChange
+        );
 
         // Wake with identical IP & gateway -> WakeVerify
-        assert_eq!(diff_snapshots(Some(&base), &base, true), NetworkChangeKind::WakeVerify);
+        assert_eq!(
+            diff_snapshots(Some(&base), &base, true),
+            NetworkChangeKind::WakeVerify
+        );
 
         // DNS-only change -> DnsOnlyChanged (no TUN restart)
         let mut dns_changed = base.clone();
@@ -445,8 +458,14 @@ mod tests {
 
         // IPv6-only gateway loss -> RouteLost, then return -> RouteRestored
         let offline = NetworkSnapshot::default();
-        assert_eq!(diff_snapshots(Some(&base), &offline, false), NetworkChangeKind::RouteLost);
-        assert_eq!(diff_snapshots(Some(&offline), &offline, true), NetworkChangeKind::NoChange);
+        assert_eq!(
+            diff_snapshots(Some(&base), &offline, false),
+            NetworkChangeKind::RouteLost
+        );
+        assert_eq!(
+            diff_snapshots(Some(&offline), &offline, true),
+            NetworkChangeKind::NoChange
+        );
         let v6_back = NetworkSnapshot {
             interface: Some("en0".to_string()),
             gateways: vec![IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))],
@@ -473,8 +492,20 @@ mod tests {
         let mut snap2 = snap1.clone();
         snap2.gateways = vec![ip4(172, 20, 10, 1)];
 
-        deb.push(1000, NetworkEvent { snapshot: snap1, wake: true });
-        deb.push(1600, NetworkEvent { snapshot: snap2.clone(), wake: false });
+        deb.push(
+            1000,
+            NetworkEvent {
+                snapshot: snap1,
+                wake: true,
+            },
+        );
+        deb.push(
+            1600,
+            NetworkEvent {
+                snapshot: snap2.clone(),
+                wake: false,
+            },
+        );
         assert_eq!(deb.next_deadline_ms(), Some(3100));
         assert!(deb.poll_ready(3099).is_none());
         let merged = deb.poll_ready(3100).expect("coalesced event");
