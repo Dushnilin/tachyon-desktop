@@ -14506,11 +14506,86 @@ async fn fetch_subscription_attempt_with_tls_fallback(
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn fetch_vps_feed(url: &str) -> Result<AdaptiveFetchResult, String> {
+    let url = url.to_owned();
+    let error = "VPS: HTTPS subscription unavailable or invalid";
+    let ip = crate::vps::managed_ip(&url).ok_or(error)?.to_string();
+    let data = tokio::task::spawn_blocking(move || crate::vps::download(&url))
+        .await
+        .map_err(|_| error)?
+        .map_err(|_| error)?;
+    let feed = parse_subscription_http_response(&[], &data, "", "Tachyon").ok_or(error)?;
+    if feed.nodes.is_empty()
+        || feed
+            .nodes
+            .iter()
+            .any(|node| node.get("server").and_then(Value::as_str) != Some(ip.as_str()))
+    {
+        return Err(error.into());
+    }
+    Ok(feed)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn run_vps_wizard(en: bool) -> String {
+    use crate::vps::{Failure, Outcome};
+    let error = |ru: &str, english: &str| format!("vps:error:{}", if en { english } else { ru });
+    match tokio::task::spawn_blocking(move || crate::vps::wizard(en)).await {
+        Ok(Ok(Outcome::Done)) => "vps:done".into(),
+        Ok(Err(Failure::Cancel)) => "vps:cancel".into(),
+        Ok(Err(Failure::Address)) => error(
+            "Нужен логин@публичный-IPv4:порт",
+            "Expected user@public-IPv4:port",
+        ),
+        Ok(Err(Failure::Ssh)) => error(
+            "SSH: проверьте адрес, ключ сервера и авторизацию",
+            "SSH: check address, host key and credentials",
+        ),
+        Ok(Err(Failure::Server)) => error(
+            "Проверьте ОС, права sudo, порты и состояние VPS",
+            "Check OS, sudo permissions, ports and VPS status",
+        ),
+        Ok(Ok(Outcome::Import {
+            url,
+            previous,
+            backup,
+        })) => {
+            let Ok(feed) = fetch_vps_feed(&url).await else {
+                return error(
+                    "Не удалось проверить HTTPS. Повторите импорт с VPS.",
+                    "HTTPS check failed. Retry import from VPS.",
+                );
+            };
+            let handle = if backup {
+                "VPS · Hysteria2"
+            } else {
+                "VPS · Tachyon"
+            };
+            let servers = build_subscription_servers_list(&feed.nodes, handle);
+            if servers.is_empty() {
+                return error("Нет поддерживаемых узлов", "No supported nodes");
+            }
+            let payload = json!({"handle":handle, "url":url, "previous":previous,
+                "isRemoteSub":true, "servers":servers});
+            format!("vps:import:{payload}")
+        }
+        _ => error(
+            "Ошибка мастера VPS или неожиданный ответ",
+            "VPS wizard failed or unexpected reply",
+        ),
+    }
+}
+
 async fn fetch_subscription_with_tls_fallback(
     url: &str,
     hwid: &str,
     proxy_url: Option<&str>,
 ) -> Result<AdaptiveFetchResult, String> {
+    #[cfg(target_os = "macos")]
+    if crate::vps::managed_ip(url).is_some() {
+        return fetch_vps_feed(url).await;
+    }
     if let Some(px) = proxy_url {
         match fetch_subscription_attempt_with_tls_fallback(url, hwid, Some(px)).await {
             Ok(res) => Ok(res),

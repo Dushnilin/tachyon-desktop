@@ -18,6 +18,8 @@ mod tray;
 mod ui;
 mod ui_extras;
 mod vpn;
+#[cfg(target_os = "macos")]
+mod vps;
 
 use std::fs;
 #[cfg(target_os = "windows")]
