@@ -1052,7 +1052,7 @@ fn escape_xml_text(s: &str) -> String {
     out
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 fn current_windows_user_id() -> Option<String> {
     let user = std::env::var("USERNAME")
         .ok()
