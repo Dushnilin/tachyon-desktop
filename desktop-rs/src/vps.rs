@@ -8,14 +8,18 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "vps_admin.rs"]
+mod admin;
 const INSTALLER: &str = include_str!("../assets/vps/deploy.sh");
 const ASKPASS: &str = include_str!("../assets/vps/askpass.applescript");
 const DIALOG: &str = include_str!("../assets/vps/dialog.applescript");
 
 pub enum Outcome {
     Done,
+    Qr(String),
     Import {
         url: String,
+        anchor: String,
         previous: Option<String>,
         backup: bool,
     },
@@ -23,6 +27,7 @@ pub enum Outcome {
 #[derive(Debug, PartialEq)]
 pub enum Failure {
     Cancel,
+    NoBackup,
     Address,
     Local,
     Ssh,
@@ -219,7 +224,7 @@ impl Session {
         .stderr(Stdio::null());
         c
     }
-    fn run(&self, action: Action) -> Result<Reply> {
+    fn execute(&self, action: Action, script: &str) -> Result<Vec<u8>> {
         let mut child = self
             .ssh()
             .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=120"])
@@ -233,7 +238,7 @@ impl Session {
             .stdin
             .take()
             .ok_or(Failure::Local)?
-            .write_all(INSTALLER.as_bytes());
+            .write_all(script.as_bytes());
         let out = child.wait_with_output().map_err(|_| Failure::Ssh)?;
         if out.status.code() == Some(255) {
             return Err(Failure::Ssh);
@@ -241,7 +246,10 @@ impl Session {
         if write.is_err() || !out.status.success() {
             return Err(Failure::Server);
         }
-        let reply = Reply::parse(self.host.ip, &out.stdout)?;
+        Ok(out.stdout)
+    }
+    fn run(&self, action: Action) -> Result<Reply> {
+        let reply = Reply::parse(self.host.ip, &self.execute(action, INSTALLER)?)?;
         reply.validate(action)?;
         Ok(reply)
     }
@@ -305,21 +313,19 @@ fn dialog(en: bool, prompt: &str, items: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-pub fn wizard(en: bool) -> Result<Outcome> {
+pub fn wizard(en: bool, root: PathBuf) -> Result<Outcome> {
     let tr = |ru: &'static str, english: &'static str| if en { english } else { ru };
-    let input = dialog(
-        en,
-        tr(
-            "Проверить VPS по SSH. Введите логин@IPv4:порт (root или sudo без пароля). Сверьте ключ при первом входе. Пароль не сохраняется.",
-            "Check via SSH: user@IPv4:port (root or passwordless sudo). Verify the first host key. Passwords are not stored.",
-        ),
-        &["root@"],
-    )?;
+    fs::create_dir_all(&root).map_err(|_| Failure::Local)?;
+    let Some((input, title)) = admin::pick(en, &root)? else {
+        return Ok(Outcome::Done);
+    };
     let host = Host::parse(&input)?;
     let ip = host.ip;
     let s = Session::open(host, en)?;
     let done = tr("Завершить", "Done");
-    let reply = match s.run(Action::Status)?.status.as_str() {
+    let checked = s.run(Action::Status)?;
+    admin::remember(&root, &input, &title, &checked.status)?;
+    let reply = match checked.status.as_str() {
         "ready" => {
             let install = tr("Установить Tachyon", "Install Tachyon");
             let text = tr(
@@ -329,7 +335,9 @@ pub fn wizard(en: bool) -> Result<Outcome> {
             if dialog(en, &format!("{ip} · {text}"), &[done, install])? != install {
                 return Ok(Outcome::Done);
             }
-            s.run(Action::Install)?
+            let installed = s.run(Action::Install)?;
+            admin::remember(&root, &input, &title, &installed.status)?;
+            installed
         }
         status @ ("healthy" | "unhealthy") => {
             let links = tr("Импорт подписки", "Import subscription");
@@ -349,11 +357,15 @@ pub fn wizard(en: bool) -> Result<Outcome> {
                     "Service or subscription check failed",
                 )
             };
+            let more = tr("Гости, QR, трафик и ядро", "Guests, QR, traffic and core");
             let choice = dialog(
                 en,
                 &format!("{ip} · {summary}"),
-                &[done, links, restart, rotate],
+                &[done, links, more, restart, rotate],
             )?;
+            if choice == more {
+                return admin::manage(&s, &root);
+            }
             if choice == restart {
                 let confirm = tr("Перезапустить", "Restart");
                 let warning = tr(
@@ -378,6 +390,7 @@ pub fn wizard(en: bool) -> Result<Outcome> {
                 }
                 let r = s.run(Action::Rotate)?;
                 return Ok(Outcome::Import {
+                    anchor: r.backup.ok_or(Failure::Reply)?,
                     url: r.primary.ok_or(Failure::Reply)?,
                     previous: Some(r.previous.ok_or(Failure::Reply)?),
                     backup: false,
@@ -400,19 +413,42 @@ pub fn wizard(en: bool) -> Result<Outcome> {
     if choice == done {
         return Ok(Outcome::Done);
     }
+    let anchor = reply.backup.clone().ok_or(Failure::Reply)?;
     let url = if choice == backup {
         reply.backup
     } else {
         reply.primary
     };
     Ok(Outcome::Import {
+        anchor,
         url: url.ok_or(Failure::Reply)?,
         previous: None,
         backup: choice == backup,
     })
 }
 
-// Match the exact endpoint shape so subsequent refreshes also fail closed.
+// Sidecar index: no raw links in filenames or contents. The owner's backup
+// URL is stable across primary rotation; do not identify a VPS just by IP.
+pub fn bind(root: &std::path::Path, url_hash: &str, id: &str) -> Result<()> {
+    if !valid_hash(id) || !valid_hash(url_hash) {
+        return Err(Failure::Reply);
+    }
+    admin::save(&root.join(format!("{url_hash}.binding")), id)
+}
+
+fn valid_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn binding(root: &std::path::Path, url_hash: &str) -> Option<String> {
+    if !valid_hash(url_hash) {
+        return None;
+    }
+    fs::read_to_string(root.join(format!("{url_hash}.binding")))
+        .ok()
+        .filter(|id| valid_hash(id))
+}
+
 pub fn managed_ip(url: &str) -> Option<Ipv4Addr> {
     let (ip, token) = url.strip_prefix("https://")?.split_once("/sub/")?;
     if token.len() != 48
@@ -483,6 +519,27 @@ mod tests {
         assert_eq!(h.port, 2222);
         assert!(Action::Install.remote(&h).starts_with("sudo -n -- "));
     }
+    #[test]
+    fn rotation_from_another_device_retains_role_binding() {
+        let s = Session::open(Host::parse("8.8.4.4").unwrap(), false).unwrap();
+        let path = s.dir.join("bindings");
+        fs::create_dir(&path).unwrap();
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let backup = "c".repeat(64);
+        assert_eq!(binding(&path, &old), None);
+        bind(&path, &old, &old).unwrap();
+        bind(&path, &new, &old).unwrap();
+        bind(&path, &backup, &backup).unwrap();
+        assert_eq!(binding(&path, &old), binding(&path, &new));
+        assert_ne!(binding(&path, &backup), binding(&path, &new));
+        assert!(bind(&path, "../outside", &old).is_err());
+        for key in [old, new, backup] {
+            fs::remove_file(path.join(format!("{key}.binding"))).unwrap()
+        }
+        fs::remove_dir(path).unwrap()
+    }
+
     #[test]
     fn strict_url() {
         let url = format!("https://8.8.4.4/sub/{}", "a".repeat(48));

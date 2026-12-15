@@ -14506,6 +14506,18 @@ async fn fetch_subscription_attempt_with_tls_fallback(
     }
 }
 
+pub fn managed_binding(url: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if crate::vps::managed_ip(url).is_some() {
+        return crate::vps::binding(
+            &app_data_dir().join("vps"),
+            &VpnManager::sha256_hex(url.as_bytes()),
+        );
+    }
+    let _ = url;
+    None
+}
+
 #[cfg(target_os = "macos")]
 async fn fetch_vps_feed(url: &str) -> Result<AdaptiveFetchResult, String> {
     let url = url.to_owned();
@@ -14531,12 +14543,19 @@ async fn fetch_vps_feed(url: &str) -> Result<AdaptiveFetchResult, String> {
 pub async fn run_vps_wizard(en: bool) -> String {
     use crate::vps::{Failure, Outcome};
     let error = |ru: &str, english: &str| format!("vps:error:{}", if en { english } else { ru });
-    match tokio::task::spawn_blocking(move || crate::vps::wizard(en)).await {
+    match tokio::task::spawn_blocking(move || crate::vps::wizard(en, app_data_dir().join("vps")))
+        .await
+    {
+        Ok(Ok(Outcome::Qr(url))) => format!("vps:qr:{url}"),
+        Ok(Err(Failure::NoBackup)) => error(
+            "Сначала сохраните список гостей на исходном VPS",
+            "Back up the guest list from the source VPS first",
+        ),
         Ok(Ok(Outcome::Done)) => "vps:done".into(),
         Ok(Err(Failure::Cancel)) => "vps:cancel".into(),
         Ok(Err(Failure::Address)) => error(
-            "Нужен логин@публичный-IPv4:порт",
-            "Expected user@public-IPv4:port",
+            "Проверьте адрес VPS или имя гостя (оно должно быть уникальным)",
+            "Check the VPS address or guest name (must be unique)",
         ),
         Ok(Err(Failure::Ssh)) => error(
             "SSH: проверьте адрес, ключ сервера и авторизацию",
@@ -14548,6 +14567,7 @@ pub async fn run_vps_wizard(en: bool) -> String {
         ),
         Ok(Ok(Outcome::Import {
             url,
+            anchor,
             previous,
             backup,
         })) => {
@@ -14566,6 +14586,20 @@ pub async fn run_vps_wizard(en: bool) -> String {
             if servers.is_empty() {
                 return error("Нет поддерживаемых узлов", "No supported nodes");
             }
+            let binding =
+                VpnManager::sha256_hex(format!("tachyon-v1:{backup}:{anchor}").as_bytes());
+            if crate::vps::bind(
+                &app_data_dir().join("vps"),
+                &VpnManager::sha256_hex(url.as_bytes()),
+                &binding,
+            )
+            .is_err()
+            {
+                return error(
+                    "Не удалось сохранить привязку VPS",
+                    "Could not save VPS binding",
+                );
+            }
             let payload = json!({"handle":handle, "url":url, "previous":previous,
                 "isRemoteSub":true, "servers":servers});
             format!("vps:import:{payload}")
@@ -14583,7 +14617,7 @@ async fn fetch_subscription_with_tls_fallback(
     proxy_url: Option<&str>,
 ) -> Result<AdaptiveFetchResult, String> {
     #[cfg(target_os = "macos")]
-    if crate::vps::managed_ip(url).is_some() {
+    if managed_binding(url).is_some() {
         return fetch_vps_feed(url).await;
     }
     if let Some(px) = proxy_url {

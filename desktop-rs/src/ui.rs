@@ -1566,7 +1566,13 @@ impl TachyonApp {
                 }
             } else if let Some(result) = msg.strip_prefix("vps:") {
                 self.vps_busy = false;
-                if let Some(body) = result.strip_prefix("import:") {
+                if let Some(url) = result.strip_prefix("qr:") {
+                    self.open_qr_modal(
+                        self.tr("Гостевая подписка", "Guest subscription").into(),
+                        url.into(),
+                        cx,
+                    );
+                } else if let Some(body) = result.strip_prefix("import:") {
                     self.apply_subscription_result(body, true);
                 } else if let Some(error) = result.strip_prefix("error:") {
                     self.show_error_toast(error.to_owned());
@@ -3272,6 +3278,16 @@ impl TachyonApp {
                         .subscriptions
                         .iter()
                         .find(|s| managed && previous == Some(s.url.trim()))
+                })
+                .or_else(|| {
+                    if !managed {
+                        return None;
+                    }
+                    let id = crate::vpn::managed_binding(&url)?;
+                    self.state
+                        .subscriptions
+                        .iter()
+                        .find(|s| crate::vpn::managed_binding(s.url.trim()).as_ref() == Some(&id))
                 })
                 .map(|s| s.id.clone())
         } else {
