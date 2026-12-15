@@ -559,7 +559,7 @@ fn main() {
                 cx.new(|cx| TachyonApp::new(vpn_win, rt_win, eq_win, true, window, cx))
             });
             #[cfg(target_os = "macos")]
-            if start_minimized && let Ok(handle) = win_res {
+            if start_minimized && let Ok(ref handle) = win_res {
                 let _ = handle.0.update(cx, |_, window, _| window.minimize_window());
             }
             #[cfg(target_os = "windows")]
