@@ -801,8 +801,8 @@ pub struct ConnectOptions {
     pub ntp_enabled: bool,
     pub ntp_server: String,
     pub kill_switch: bool,
-    #[allow(dead_code)]
     pub auto_reconnect: bool,
+    pub smart_failover_enabled: bool,
     pub dns_desync_doh_dot: bool,
     pub dns_strip_svcb_hints: bool,
     pub dns_overrides: Vec<String>,
@@ -863,6 +863,7 @@ impl ConnectOptions {
                 ntp_server: "time.cloudflare.com".to_string(),
                 kill_switch: false,
                 auto_reconnect: true,
+                smart_failover_enabled: true,
                 dns_desync_doh_dot: false,
                 dns_strip_svcb_hints: false,
                 dns_overrides: Vec::new(),
@@ -1397,6 +1398,10 @@ impl ConnectOptions {
             .get("autoReconnect")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let smart_failover_enabled = root
+            .get("smartFailoverEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let dns_desync_doh_dot = root
             .get("dnsDesyncDohDot")
             .and_then(Value::as_bool)
@@ -1523,6 +1528,7 @@ impl ConnectOptions {
             ntp_server,
             kill_switch,
             auto_reconnect,
+            smart_failover_enabled,
             dns_desync_doh_dot,
             dns_strip_svcb_hints,
             dns_overrides,
@@ -1894,6 +1900,8 @@ pub struct VpnManager {
     last_connect_opts: Arc<Mutex<Option<String>>>,
     runtime_state: Arc<Mutex<VpnRuntimeSnapshot>>,
     connect_gen: Arc<AtomicU64>,
+    recovery_tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::recovery::RecoveryEvent>>>>,
+    recovery_probe_targets: Arc<Mutex<(bool, Vec<String>, bool)>>,
     send_js: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -1956,8 +1964,209 @@ impl VpnManager {
             last_connect_opts: Arc::new(Mutex::new(None)),
             runtime_state: Arc::new(Mutex::new(VpnRuntimeSnapshot::default())),
             connect_gen: Arc::new(AtomicU64::new(0)),
+            recovery_tx: Arc::new(Mutex::new(None)),
+            recovery_probe_targets: Arc::new(Mutex::new((false, Vec::new(), false))),
             send_js,
         }
+    }
+
+    pub fn push_recovery_event(&self, ev: crate::recovery::RecoveryEvent) {
+        if let Ok(guard) = self.recovery_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.send(ev);
+        }
+    }
+
+    /// Starts the single long-lived recovery coordinator task owned by `VpnManager`.
+    /// Completely decoupled from `start_stats_loop` so temporary TUN/start failures
+    /// still retry with exponential backoff (`2, 5, 10, 30, 60s`).
+    pub fn start_recovery_daemon(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        let mut slot = self.recovery_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::recovery::RecoveryEvent>();
+        *slot = Some(tx.clone());
+        drop(slot);
+
+        #[cfg(target_os = "macos")]
+        {
+            let (net_tx, mut net_rx) =
+                tokio::sync::mpsc::unbounded_channel::<crate::network_monitor::NetworkEvent>();
+            let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let tx_net = tx.clone();
+            rt.spawn(async move {
+                let _keep_stop = _stop_tx;
+                crate::network_monitor::spawn_macos_network_monitor(net_tx, stop_rx);
+                while let Some(ev) = net_rx.recv().await {
+                    if tx_net
+                        .send(crate::recovery::RecoveryEvent::NetworkChanged {
+                            snapshot: ev.snapshot,
+                            wake: ev.wake,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let vpn = Arc::clone(self);
+        let tx_self = tx;
+        rt.spawn(async move {
+            let mut machine = crate::recovery::RecoveryMachine::default();
+            let mut backoff_active: Option<u64> = None;
+            let backoff_timer = tokio::time::sleep(Duration::from_secs(86_400));
+            tokio::pin!(backoff_timer);
+
+            let emit_recovery_ui = |v: &VpnManager, m: &crate::recovery::RecoveryMachine| {
+                let delay_secs = match m.state {
+                    crate::recovery::RecoveryState::Backoff { delay_secs, .. } => delay_secs,
+                    _ => 0,
+                };
+                v.emit(format!(
+                    "vpn:{}",
+                    json!({
+                        "recoveryState": m.state.as_wire_str(),
+                        "recoveryDelaySecs": delay_secs,
+                        "recoveryReason": m.last_reason.clone().unwrap_or_default(),
+                        "watchdogWarning": m.warning_active,
+                        "userDisconnected": m.user_disconnected
+                    })
+                ));
+            };
+
+            loop {
+                let next_ev = tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                    _ = &mut backoff_timer, if backoff_active.is_some() => {
+                        let expected_gen = backoff_active.take().unwrap_or(0);
+                        backoff_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86_400));
+                        crate::recovery::RecoveryEvent::BackoffElapsed { generation: expected_gen }
+                    }
+                };
+
+                let prev_state = machine.state.clone();
+                let prev_warn = machine.warning_active;
+                let action = machine.handle(next_ev);
+
+                if machine.state != prev_state || machine.warning_active != prev_warn {
+                    emit_recovery_ui(&vpn, &machine);
+                }
+
+                match action {
+                    crate::recovery::RecoveryAction::None => {}
+                    crate::recovery::RecoveryAction::CancelTimers => {
+                        backoff_active = None;
+                        backoff_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_secs(86_400));
+                    }
+                    crate::recovery::RecoveryAction::ScheduleBackoff {
+                        generation,
+                        delay,
+                        ..
+                    } => {
+                        backoff_active = Some(generation);
+                        backoff_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + delay);
+                    }
+                    crate::recovery::RecoveryAction::ProbeDnsOnly => {
+                        let secret = vpn.secret.clone();
+                        tokio::spawn(async move {
+                            let _ = clash_api_request(
+                                API_PORT,
+                                &secret,
+                                "GET",
+                                "/dns/query?name=cloudflare.com&type=A",
+                                None,
+                            )
+                            .await;
+                        });
+                    }
+                    crate::recovery::RecoveryAction::ProbeNow => {
+                        let current_gen = machine.generation;
+                        let secret = vpn.secret.clone();
+                        let (has_primary, extra_tags, kill_switch) = vpn
+                            .recovery_probe_targets
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or((false, Vec::new(), false));
+                        let tx_p = tx_self.clone();
+                        tokio::spawn(async move {
+                            let res = probe_tunnel_health(&secret, has_primary, &extra_tags, kill_switch).await;
+                            let _ = tx_p.send(crate::recovery::RecoveryEvent::ProbeReported {
+                                generation: current_gen,
+                                result: res,
+                            });
+                        });
+                    }
+                    crate::recovery::RecoveryAction::CheckLocalService { expected_gen } => {
+                        let v_chk = Arc::clone(&vpn);
+                        let tx_chk = tx_self.clone();
+                        tokio::spawn(async move {
+                            if v_chk.is_running().await {
+                                let (has_primary, extra_tags, kill_switch) = v_chk
+                                    .recovery_probe_targets
+                                    .lock()
+                                    .map(|g| g.clone())
+                                    .unwrap_or((false, Vec::new(), false));
+                                let res = probe_tunnel_health(
+                                    &v_chk.secret,
+                                    has_primary,
+                                    &extra_tags,
+                                    kill_switch,
+                                )
+                                .await;
+                                let _ = tx_chk.send(crate::recovery::RecoveryEvent::ProbeReported {
+                                    generation: expected_gen,
+                                    result: res,
+                                });
+                            } else {
+                                let _ = tx_chk.send(crate::recovery::RecoveryEvent::StartCompleted {
+                                    generation: expected_gen,
+                                    outcome: crate::recovery::StartOutcome::TransientError(
+                                        "Локальный процесс ядра недоступен".to_string(),
+                                    ),
+                                });
+                            }
+                        });
+                    }
+                    crate::recovery::RecoveryAction::RestartCurrent { expected_gen } => {
+                        let Some(reserved_gen) = crate::recovery::reserve_recovery_generation(
+                            &vpn.connect_gen,
+                            expected_gen,
+                        ) else {
+                            // Superseded by manual disconnect or a newer user connect.
+                            machine.recovery_in_flight = false;
+                            continue;
+                        };
+                        machine.generation = reserved_gen;
+                        let opts_opt = vpn
+                            .last_connect_opts
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if let Some(opts_json) = opts_opt {
+                            let v_rec = Arc::clone(&vpn);
+                            tokio::spawn(async move {
+                                v_rec
+                                    .connect_with_reserved_gen(opts_json, true, reserved_gen)
+                                    .await;
+                            });
+                        } else {
+                            machine.recovery_in_flight = false;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub fn emit(&self, msg: impl Into<String>) {
@@ -5082,15 +5291,36 @@ impl VpnManager {
     }
 
     pub async fn connect(&self, options_json: String) {
-        self.connect_internal(options_json, false).await;
-    }
-
-    pub async fn reconnect_stalled(&self, options_json: String) {
-        self.connect_internal(options_json, true).await;
-    }
-
-    async fn connect_internal(&self, options_json: String, force_restart: bool) {
         let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(opts) = ConnectOptions::parse(&options_json) {
+            let policy = crate::recovery::RecoveryPolicy {
+                auto_reconnect: opts.auto_reconnect,
+                smart_failover_enabled: opts.smart_failover_enabled,
+                kill_switch: opts.kill_switch,
+                core_balancer_active: opts.vless.starts_with(BALANCER_URI_PREFIX),
+            };
+            self.push_recovery_event(crate::recovery::RecoveryEvent::UserConnect {
+                generation: my_gen,
+                policy,
+            });
+        }
+        self.connect_with_reserved_gen(options_json, false, my_gen)
+            .await;
+    }
+
+    #[allow(dead_code)]
+    pub async fn reconnect_stalled(&self, options_json: String) {
+        let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.connect_with_reserved_gen(options_json, true, my_gen)
+            .await;
+    }
+
+    async fn connect_with_reserved_gen(
+        &self,
+        options_json: String,
+        force_restart: bool,
+        my_gen: u64,
+    ) {
         let opts = match ConnectOptions::parse(&options_json) {
             Ok(o) => {
                 *self
@@ -5100,10 +5330,20 @@ impl VpnManager {
                 o
             }
             Err(e) => {
+                self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                    generation: my_gen,
+                    outcome: crate::recovery::StartOutcome::PermanentError(e.clone()),
+                });
                 self.emit_vpn(json!({ "state": "error", "error": e }));
                 return;
             }
         };
+        let extra_tags: Vec<String> = opts
+            .extra_nodes
+            .iter()
+            .map(|n| n.tag.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
 
         let cfg_path = self.data_dir.join("config.json");
 
@@ -5142,9 +5382,18 @@ impl VpnManager {
                     let prev_has_node = eng.has_node;
                     eng.running_config = cfg_val;
                     eng.has_node = has_node;
+                    *self
+                        .recovery_probe_targets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        (has_node, extra_tags.clone(), opts.kill_switch);
                     if prev_has_node != has_node {
-                        self.start_stats_loop(has_node);
+                        self.start_stats_loop(has_node, extra_tags.clone(), my_gen, opts.kill_switch);
                     }
+                    self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                        generation: my_gen,
+                        outcome: crate::recovery::StartOutcome::Started,
+                    });
                     self.emit_vpn(json!({
                         "state": "switched",
                         "reloadMode": "noop",
@@ -5222,10 +5471,24 @@ impl VpnManager {
                         let prev_has_node = eng.has_node;
                         eng.running_config = cfg_val;
                         eng.has_node = has_node;
+                        *self
+                            .recovery_probe_targets
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            (has_node, extra_tags.clone(), opts.kill_switch);
                         flush_os_dns();
                         if prev_has_node != has_node {
-                            self.start_stats_loop(has_node);
+                            self.start_stats_loop(
+                                has_node,
+                                extra_tags.clone(),
+                                my_gen,
+                                opts.kill_switch,
+                            );
                         }
+                        self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                            generation: my_gen,
+                            outcome: crate::recovery::StartOutcome::Started,
+                        });
                         self.emit_vpn(json!({
                             "state": "switched",
                             "reloadMode": plan.mode,
@@ -5288,6 +5551,10 @@ impl VpnManager {
                     if !opts.block_only {
                         apply_kill_switch(false);
                     }
+                    self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                        generation: my_gen,
+                        outcome: crate::recovery::StartOutcome::PermanentError(e.clone()),
+                    });
                     self.emit_vpn(json!({ "state": "error", "error": e }));
                     return;
                 }
@@ -5342,6 +5609,12 @@ impl VpnManager {
                             );
                             #[cfg(not(target_os = "windows"))]
                             let err_msg = tun_err;
+                            self.push_recovery_event(
+                                crate::recovery::RecoveryEvent::StartCompleted {
+                                    generation: my_gen,
+                                    outcome: crate::recovery::classify_start_error(&err_msg),
+                                },
+                            );
                             self.emit_vpn(json!({
                                 "state": "error",
                                 "error": err_msg
@@ -5360,9 +5633,16 @@ impl VpnManager {
                             }
                             Err(elev_err) => {
                                 apply_kill_switch(false);
+                                let err_msg = format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора.");
+                                self.push_recovery_event(
+                                    crate::recovery::RecoveryEvent::StartCompleted {
+                                        generation: my_gen,
+                                        outcome: crate::recovery::classify_start_error(&elev_err),
+                                    },
+                                );
                                 self.emit_vpn(json!({
                                     "state": "error",
-                                    "error": format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора.")
+                                    "error": err_msg
                                 }));
                                 return;
                             }
@@ -5396,6 +5676,12 @@ impl VpnManager {
                             }
                             Err(elev_err) => {
                                 apply_kill_switch(false);
+                                self.push_recovery_event(
+                                    crate::recovery::RecoveryEvent::StartCompleted {
+                                        generation: my_gen,
+                                        outcome: crate::recovery::classify_start_error(&elev_err),
+                                    },
+                                );
                                 self.emit_vpn(json!({
                                     "state": "error",
                                     "error": format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора."),
@@ -5408,9 +5694,14 @@ impl VpnManager {
                         if !opts.block_only {
                             apply_kill_switch(false);
                         }
+                        let err_msg = format!("Ошибка запуска ядра: {err}");
+                        self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                            generation: my_gen,
+                            outcome: crate::recovery::classify_start_error(&err_str),
+                        });
                         self.emit_vpn(json!({
                             "state": "error",
-                            "error": format!("Ошибка запуска ядра: {err}"),
+                            "error": err_msg,
                             "details": err_str
                         }));
                         return;
@@ -5429,6 +5720,10 @@ impl VpnManager {
                 }
                 Err(elev_err) => {
                     apply_kill_switch(false);
+                    self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                        generation: my_gen,
+                        outcome: crate::recovery::classify_start_error(&elev_err),
+                    });
                     self.emit_vpn(json!({
                         "state": "error",
                         "error": format!("Не удалось поднять TUN-интерфейс ({elev_err}). Вы можете переключиться в режим «Системный прокси» или выдать права администратора.")
@@ -5492,9 +5787,22 @@ impl VpnManager {
         }
 
         if opts.block_only {
+            self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                generation: my_gen,
+                outcome: crate::recovery::StartOutcome::Started,
+            });
             self.emit_vpn(json!({ "state": "blocking" }));
         } else {
-            self.start_stats_loop(has_node);
+            *self
+                .recovery_probe_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                (has_node, extra_tags.clone(), opts.kill_switch);
+            self.start_stats_loop(has_node, extra_tags, my_gen, opts.kill_switch);
+            self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
+                generation: my_gen,
+                outcome: crate::recovery::StartOutcome::Started,
+            });
             self.emit_vpn(json!({
                 "state": "connected",
                 "mode": if opts.proxy_mode { "proxy" } else { "tun" },
@@ -5506,7 +5814,8 @@ impl VpnManager {
     }
 
     pub async fn disconnect(&self) {
-        self.connect_gen.fetch_add(1, Ordering::AcqRel);
+        let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.push_recovery_event(crate::recovery::RecoveryEvent::UserDisconnect { generation: my_gen });
         self.stop_stats_loop();
         self.stop_logs_ws();
         let _life = self.lifecycle_lock.lock().await;
@@ -5634,7 +5943,13 @@ impl VpnManager {
         }
     }
 
-    fn start_stats_loop(&self, has_node: bool) {
+    fn start_stats_loop(
+        &self,
+        has_node: bool,
+        extra_tags: Vec<String>,
+        run_gen: u64,
+        kill_switch: bool,
+    ) {
         self.stop_stats_loop();
         let (tx, rx) = tokio::sync::watch::channel(false);
         *self.stats_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -5645,6 +5960,7 @@ impl VpnManager {
         let secret = self.secret.clone();
         let send_js = self.send_js.clone();
         let live_totals = self.live_totals.clone();
+        let recovery_tx_slot = self.recovery_tx.clone();
         let cached_balancer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
 
         let mut rx_traffic = rx.clone();
@@ -5652,8 +5968,11 @@ impl VpnManager {
         let send_js_traffic = send_js.clone();
         let totals_traffic = live_totals.clone();
         let bal_traffic = cached_balancer.clone();
+        let rec_traffic = recovery_tx_slot.clone();
 
         // WS /traffic: поток скорости rx/tx без поллинга /connections.
+        // Намеренно не отправляет `"state": "connected"`, чтобы телеметрия не сбрасывала
+        // состояние проверки или восстановления туннеля.
         tokio::spawn(async move {
             loop {
                 if *rx_traffic.borrow() {
@@ -5676,7 +5995,6 @@ impl VpnManager {
                                         let down_total = totals_traffic.0.load(Ordering::Relaxed);
                                         let up_total = totals_traffic.1.load(Ordering::Relaxed);
                                         let mut msg = json!({
-                                            "state": "connected",
                                             "down": down_rate,
                                             "up": up_rate,
                                             "totalDown": down_total,
@@ -5694,6 +6012,15 @@ impl VpnManager {
                                         }
                                         if *rx_traffic.borrow() {
                                             break;
+                                        }
+                                        if let Ok(g) = rec_traffic.lock()
+                                            && let Some(ref rtx) = *g
+                                        {
+                                            let _ = rtx.send(
+                                                crate::recovery::RecoveryEvent::TrafficStatsTick {
+                                                    generation: run_gen,
+                                                },
+                                            );
                                         }
                                         (send_js_traffic)(format!("vpn:{msg}"));
                                     }
@@ -5799,39 +6126,30 @@ impl VpnManager {
         let mut rx_delay = rx;
         let secret_delay = secret;
         let send_js_delay = send_js;
+        let rec_delay = recovery_tx_slot;
         tokio::spawn(async move {
-            let mut stall_strikes: u8 = 0;
             loop {
                 if *rx_delay.borrow() {
                     break;
                 }
-                let ping_opt = if has_node {
-                    tokio::select! {
-                        _ = rx_delay.changed() => break,
-                        p = probe_proxy_delay(&secret_delay) => p,
-                    }
-                } else {
-                    tokio::select! {
-                        _ = rx_delay.changed() => break,
-                        ms = tcp_connect_ms("1.1.1.1", 443, 2500) => if ms > 0 { Some(ms as u64) } else { None },
-                    }
+                let probe = tokio::select! {
+                    _ = rx_delay.changed() => break,
+                    res = probe_tunnel_health(&secret_delay, has_node, &extra_tags, kill_switch) => res,
                 };
                 if *rx_delay.borrow() {
                     break;
                 }
-                if let Some(p) = ping_opt {
-                    stall_strikes = 0;
-                    let msg = json!({ "state": "connected", "ping": p });
+                if let crate::recovery::ProbeResult::Healthy { latency_ms } = probe {
+                    let msg = json!({ "ping": latency_ms });
                     (send_js_delay)(format!("vpn:{msg}"));
-                } else if has_node {
-                    stall_strikes = stall_strikes.saturating_add(1);
-                    if stall_strikes >= 2 {
-                        stall_strikes = 0;
-                        (send_js_delay)(format!(
-                            "vpn:{}",
-                            json!({ "state": "connected", "watchdogStalled": true })
-                        ));
-                    }
+                }
+                if let Ok(g) = rec_delay.lock()
+                    && let Some(ref rtx) = *g
+                {
+                    let _ = rtx.send(crate::recovery::RecoveryEvent::ProbeReported {
+                        generation: run_gen,
+                        result: probe,
+                    });
                 }
                 tokio::select! {
                     _ = rx_delay.changed() => break,
@@ -8220,18 +8538,7 @@ fn apply_self_binary_update(
             let exe_q = exe_path.to_string_lossy().replace('\'', "''");
             let old_q = old_path.to_string_lossy().replace('\'', "''");
             let staged_q = staged.to_string_lossy().replace('\'', "''");
-            let inner_cmd = format!(
-                "$ErrorActionPreference='Stop'; \
-                try {{ \
-                    Move-Item -LiteralPath '{exe_q}' -Destination '{old_q}' -Force; \
-                    Move-Item -LiteralPath '{staged_q}' -Destination '{exe_q}' -Force \
-                }} catch {{ \
-                    if (-not (Test-Path -LiteralPath '{exe_q}') -and (Test-Path -LiteralPath '{old_q}')) {{ \
-                        Move-Item -LiteralPath '{old_q}' -Destination '{exe_q}' -Force \
-                    }}; \
-                    exit 1 \
-                }}"
-            );
+            let inner_cmd = build_windows_self_update_script(&exe_q, &old_q, &staged_q);
             let utf16: Vec<u8> = inner_cmd
                 .encode_utf16()
                 .flat_map(|c| c.to_le_bytes())
@@ -8404,23 +8711,107 @@ fn schedule_relaunch_and_exit(target_exe: &Path) {
     std::process::exit(0);
 }
 
-async fn probe_proxy_delay(secret: &str) -> Option<u64> {
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_self_update_script(exe_q: &str, old_q: &str, staged_q: &str) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; \
+        try {{ \
+            Move-Item -LiteralPath '{exe_q}' -Destination '{old_q}' -Force; \
+            Copy-Item -LiteralPath '{staged_q}' -Destination '{exe_q}' -Force; \
+            try {{ Unblock-File -LiteralPath '{exe_q}' -ErrorAction SilentlyContinue }} catch {{}}; \
+            & icacls.exe '{exe_q}' /reset /Q | Out-Null; \
+            Remove-Item -LiteralPath '{staged_q}' -Force -ErrorAction SilentlyContinue \
+        }} catch {{ \
+            if (-not (Test-Path -LiteralPath '{exe_q}') -and (Test-Path -LiteralPath '{old_q}')) {{ \
+                Move-Item -LiteralPath '{old_q}' -Destination '{exe_q}' -Force \
+            }}; \
+            exit 1 \
+        }}"
+    )
+}
+
+async fn probe_outbound_tag_delay(
+    secret: &str,
+    tag: &str,
+) -> Result<Option<u64>, ()> {
     let urls = [
         "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
         "https%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204",
-        "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
     ];
+    let enc_tag = core_config::subscription::percent_encode_component(tag);
+    let mut api_reachable = false;
     for u in urls {
-        let path = format!("/proxies/PROXY/delay?timeout=5000&url={u}");
-        if let Ok((200, body)) = clash_api_request(API_PORT, secret, "GET", &path, None).await
-            && let Ok(doc) = serde_json::from_str::<Value>(&body)
-            && let Some(d) = doc.get("delay").and_then(Value::as_u64)
-            && d > 0
-        {
-            return Some(d);
+        let path = format!("/proxies/{enc_tag}/delay?timeout=4000&url={u}");
+        if let Ok((status, body)) = clash_api_request(API_PORT, secret, "GET", &path, None).await {
+            api_reachable = true;
+            if status == 200
+                && let Ok(doc) = serde_json::from_str::<Value>(&body)
+                && let Some(d) = doc.get("delay").and_then(Value::as_u64)
+                && d > 0
+            {
+                return Ok(Some(d));
+            }
         }
     }
-    None
+    if api_reachable {
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
+async fn probe_tunnel_health(
+    secret: &str,
+    has_primary: bool,
+    extra_tags: &[String],
+    kill_switch: bool,
+) -> crate::recovery::ProbeResult {
+    let mut targets: Vec<&str> = Vec::new();
+    if has_primary {
+        targets.push("PROXY");
+    }
+    for tag in extra_tags {
+        if !tag.is_empty() && !targets.contains(&tag.as_str()) {
+            targets.push(tag.as_str());
+        }
+    }
+
+    if targets.is_empty() {
+        if kill_switch {
+            return crate::recovery::ProbeResult::Inconclusive;
+        }
+        let ms = tcp_connect_ms("1.1.1.1", 443, 2500).await;
+        return if ms > 0 {
+            crate::recovery::ProbeResult::Healthy {
+                latency_ms: ms as u64,
+            }
+        } else {
+            crate::recovery::ProbeResult::NoRoute
+        };
+    }
+
+    let mut any_api_reachable = false;
+    for tag in targets {
+        match probe_outbound_tag_delay(secret, tag).await {
+            Ok(Some(ms)) => return crate::recovery::ProbeResult::Healthy { latency_ms: ms },
+            Ok(None) => {
+                any_api_reachable = true;
+            }
+            Err(()) => {}
+        }
+    }
+
+    if !any_api_reachable {
+        crate::recovery::ProbeResult::LocalApiUnavailable
+    } else {
+        crate::recovery::ProbeResult::OutboundFailed
+    }
+}
+
+async fn probe_proxy_delay(secret: &str) -> Option<u64> {
+    probe_outbound_tag_delay(secret, "PROXY")
+        .await
+        .unwrap_or_default()
 }
 
 fn is_current_process_elevated() -> bool {
@@ -17078,5 +17469,18 @@ Endpoint = 198.51.100.1:51820\n";
         assert!(!is_ephemeral_lock_or_marker_filename("cache.db"));
         assert!(!is_ephemeral_lock_or_marker_filename("cache.db.ephemeral"));
         assert!(!is_ephemeral_lock_or_marker_filename("cache.db.volatile"));
+    }
+
+    #[test]
+    fn windows_self_update_script_copies_and_resets_program_files_acls() {
+        let script = build_windows_self_update_script(
+            r"C:\Program Files\Tachyon\Tachyon.exe",
+            r"C:\Program Files\Tachyon\Tachyon.exe.old",
+            r"C:\Users\u\AppData\Roaming\Tachyon\tachyon.update.exe",
+        );
+        assert!(script.contains("Copy-Item -LiteralPath"));
+        assert!(script.contains("Unblock-File -LiteralPath"));
+        assert!(script.contains("icacls.exe 'C:\\Program Files\\Tachyon\\Tachyon.exe' /reset /Q"));
+        assert!(!script.contains("Move-Item -LiteralPath 'C:\\Users\\u\\AppData\\Roaming\\Tachyon\\tachyon.update.exe'"));
     }
 }

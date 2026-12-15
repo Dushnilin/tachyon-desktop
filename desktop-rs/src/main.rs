@@ -7,9 +7,11 @@ mod desync_gen;
 mod http;
 mod icons;
 mod ipc;
+mod network_monitor;
 mod network_utils;
 mod privacy;
 mod qr;
+mod recovery;
 mod state;
 mod theme;
 mod tray;
@@ -494,7 +496,7 @@ fn main() {
     crate::tray::init(event_queue.clone());
     let initial_state = crate::state::PersistedState::load();
     #[cfg(target_os = "windows")]
-    repair_windows_autostart_if_needed(initial_state.vpn_prefs.autostart);
+    repair_windows_autostart_if_needed(initial_state.vpn_prefs.autostart || is_autostart_enabled());
     let start_minimized = should_start_minimized(
         initial_state.vpn_prefs.start_minimized,
         &args,
@@ -513,6 +515,7 @@ fn main() {
             guard.push(msg);
         }
     })));
+    vpn.start_recovery_daemon(rt.handle());
     {
         let vpn_ipc = vpn.clone();
         rt.spawn(async move {
@@ -528,7 +531,7 @@ fn main() {
     let rt_exit = rt.clone();
 
     let app_builder = gpui_kit::application().with_assets(TachyonAssetSource);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let app_builder = app_builder.with_quit_mode(gpui::QuitMode::Explicit);
 
     #[cfg(target_os = "linux")]
@@ -559,10 +562,65 @@ fn main() {
             if start_minimized && let Ok(handle) = win_res {
                 let _ = handle.0.update(cx, |_, window, _| window.minimize_window());
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            match &win_res {
+                Ok(_) => {
+                    if autostart_launch {
+                        log_autostart_event(&format!(
+                            "open_window ok start_minimized={start_minimized}"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    log_autostart_event(&format!(
+                        "open_window failed (will retry): {err:#}"
+                    ));
+                    let vpn_retry = vpn.clone();
+                    let rt_retry = rt.clone();
+                    let eq_retry = event_queue.clone();
+                    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+                        for delay_s in [1u64, 2, 4, 8, 15, 30] {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_secs(delay_s))
+                                .await;
+                            let done = cx.update(|cx| {
+                                if !cx.windows().is_empty() {
+                                    return true;
+                                }
+                                let opts = build_main_window_options(cx, start_minimized);
+                                let v = vpn_retry.clone();
+                                let r = rt_retry.clone();
+                                let e = eq_retry.clone();
+                                match gpui_kit::open_window(opts, cx, move |window, cx| {
+                                    cx.new(|cx| TachyonApp::new(v, r, e, true, window, cx))
+                                }) {
+                                    Ok(_) => {
+                                        log_autostart_event("open_window retry succeeded");
+                                        if !start_minimized {
+                                            cx.activate(true);
+                                        }
+                                        true
+                                    }
+                                    Err(err) => {
+                                        log_autostart_event(&format!(
+                                            "open_window retry failed after {delay_s}s: {err:#}"
+                                        ));
+                                        false
+                                    }
+                                }
+                            });
+                            if done {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let _ = win_res;
 
-            if !start_minimized {
+            if !start_minimized && win_res.is_ok() {
                 cx.activate(true);
             }
         }
@@ -997,19 +1055,46 @@ fn escape_xml_text(s: &str) -> String {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn build_windows_autostart_task_xml(exe_path: &str, working_dir: &str) -> String {
+fn current_windows_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match domain {
+        Some(dom) => Some(format!("{dom}\\{user}")),
+        None => Some(user),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_autostart_task_xml(
+    exe_path: &str,
+    working_dir: &str,
+    user_id: Option<&str>,
+) -> String {
     let cmd = escape_xml_text(exe_path);
     let wd = escape_xml_text(working_dir);
+    let uid_block = user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| format!("      <UserId>{}</UserId>\r\n", escape_xml_text(u)))
+        .unwrap_or_default();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
   <Triggers>\r\n\
     <LogonTrigger>\r\n\
       <Enabled>true</Enabled>\r\n\
+{uid_block}\
     </LogonTrigger>\r\n\
   </Triggers>\r\n\
   <Principals>\r\n\
     <Principal id=\"Author\">\r\n\
+{uid_block}\
       <LogonType>InteractiveToken</LogonType>\r\n\
       <RunLevel>LeastPrivilege</RunLevel>\r\n\
     </Principal>\r\n\
@@ -1302,7 +1387,8 @@ fn sync_windows_autostart_task(clean_exe: &str, working_dir: &str, enable: bool)
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if enable {
-        let xml = build_windows_autostart_task_xml(clean_exe, working_dir);
+        let user_id = current_windows_user_id();
+        let xml = build_windows_autostart_task_xml(clean_exe, working_dir, user_id.as_deref());
         let mut utf16le_bytes = Vec::with_capacity(2 + xml.len() * 2);
         utf16le_bytes.extend_from_slice(&[0xFF, 0xFE]);
         for u in xml.encode_utf16() {
@@ -1457,7 +1543,12 @@ fn repair_windows_autostart_if_needed(pref_enabled: bool) {
         },
         None => true,
     };
-    if run_needs_repair {
+    let approved_missing = win_autostart_reg::query_binary(
+        win_autostart_reg::STARTUP_APPROVED_SUBKEY,
+        win_autostart_reg::VALUE_NAME,
+    )
+    .is_none();
+    if run_needs_repair || approved_missing {
         set_autostart_for_exe(&cur_exe, true);
     } else if !has_windows_autostart_task() {
         let working_dir = cur_exe
@@ -1612,8 +1703,11 @@ mod tests {
         let xml = build_windows_autostart_task_xml(
             r"C:\Program Files\Tachyon & Co\Tachyon.exe",
             r"C:\Program Files\Tachyon & Co",
+            Some(r"DESKTOP-WIN10\User & Admin"),
         );
         assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<UserId>DESKTOP-WIN10\\User &amp; Admin</UserId>"));
+        assert_eq!(xml.matches("<UserId>").count(), 2);
         assert!(xml.contains("C:\\Program Files\\Tachyon &amp; Co\\Tachyon.exe"));
         assert!(xml.contains("<Arguments>--autostart</Arguments>"));
         assert!(

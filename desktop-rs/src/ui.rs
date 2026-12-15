@@ -253,6 +253,11 @@ pub struct TachyonApp {
     // Live runtime telemetry
     pub vpn_status: String, // "disconnected" | "connecting" | "connected" | "error"
     pub connect_stage: String,
+    pub recovery_state: String,
+    pub recovery_delay_secs: u64,
+    pub recovery_reason: String,
+    pub watchdog_warning: bool,
+    pub user_disconnected: bool,
     pub last_error: String,
     pub connected_since: Option<Instant>,
     pub rx_bps: u64,
@@ -385,7 +390,11 @@ impl TachyonApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut state = PersistedState::load();
-        state.vpn_prefs.autostart = crate::is_autostart_enabled();
+        let detected_autostart = crate::is_autostart_enabled();
+        if state.vpn_prefs.autostart != detected_autostart {
+            state.vpn_prefs.autostart = detected_autostart;
+            state.save();
+        }
         crate::tray::set_autostart_state(state.vpn_prefs.autostart);
         crate::theme::sync_kit_theme(state.light_theme, cx);
         let is_en = state.language.eq_ignore_ascii_case("en");
@@ -1103,6 +1112,11 @@ impl TachyonApp {
             _input_subscriptions: subs,
             vpn_status: snap.status,
             connect_stage: String::new(),
+            recovery_state: String::new(),
+            recovery_delay_secs: 0,
+            recovery_reason: String::new(),
+            watchdog_warning: false,
+            user_disconnected: false,
             last_error: snap.last_error,
             connected_since: snap.connected_since,
             rx_bps: 0,
@@ -1326,22 +1340,32 @@ impl TachyonApp {
             }
             if let Some(vpn_str) = msg.strip_prefix("vpn:") {
                 if let Ok(doc) = serde_json::from_str::<Value>(vpn_str) {
-                    if doc
-                        .get("watchdogStalled")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                        && self.state.vpn_prefs.smart_failover_enabled
-                        && self.vpn_status == "connected"
-                    {
-                        self.show_toast(self.tr(
-                            "Watchdog: переподключение при застое канала...",
-                            "Watchdog: reconnecting stalled tunnel...",
-                        ));
-                        let payload = self.state.build_connect_payload(None);
-                        let v_w = self.vpn.clone();
-                        self.rt.spawn(async move {
-                            v_w.reconnect_stalled(payload).await;
-                        });
+                    if let Some(rst) = doc.get("recoveryState").and_then(Value::as_str) {
+                        self.recovery_state = rst.to_string();
+                        self.recovery_delay_secs = doc
+                            .get("recoveryDelaySecs")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        self.recovery_reason = doc
+                            .get("recoveryReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        self.watchdog_warning = doc
+                            .get("watchdogWarning")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        self.user_disconnected = doc
+                            .get("userDisconnected")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if matches!(
+                            rst,
+                            "reconnecting" | "waiting_for_network" | "backoff"
+                        ) && self.vpn_status == "disconnected"
+                        {
+                            self.vpn_status = "connecting".to_string();
+                        }
                     }
                     if let Some(st) = doc.get("state").and_then(Value::as_str) {
                         let prev = self.vpn_status.clone();
@@ -2279,9 +2303,53 @@ impl TachyonApp {
     }
 
     fn current_tray_visual_state(&self) -> crate::tray::TrayVisualState {
-        let has_error = self.vpn_status == "error" || !self.last_error.trim().is_empty();
-        let has_warning = self.vpn_status == "connecting" || self.vpn_status == "reconnecting";
+        let has_error = self.vpn_status == "error"
+            || self.recovery_state == "failed"
+            || !self.last_error.trim().is_empty();
+        let has_warning = self.vpn_status == "connecting"
+            || self.vpn_status == "reconnecting"
+            || self.watchdog_warning
+            || matches!(
+                self.recovery_state.as_str(),
+                "waiting_for_network" | "checking_tunnel" | "reconnecting" | "backoff"
+            );
         crate::tray::visual_state_from_runtime(&self.vpn_status, has_error, has_warning)
+    }
+
+    fn recovery_status_subtitle(&self) -> Option<String> {
+        let is_en = self.is_en();
+        match self.recovery_state.as_str() {
+            "waiting_for_network" => Some(
+                crate::recovery::RecoveryState::WaitingForNetwork
+                    .localized_label(is_en, false),
+            ),
+            "checking_tunnel" => Some(
+                crate::recovery::RecoveryState::CheckingTunnel
+                    .localized_label(is_en, false),
+            ),
+            "reconnecting" => Some(
+                crate::recovery::RecoveryState::Reconnecting
+                    .localized_label(is_en, false),
+            ),
+            "backoff" => Some(
+                crate::recovery::RecoveryState::Backoff {
+                    attempt: 0,
+                    delay_secs: self.recovery_delay_secs.max(1),
+                }
+                .localized_label(is_en, false),
+            ),
+            "failed" => Some(
+                crate::recovery::RecoveryState::Failed {
+                    reason: self.recovery_reason.clone(),
+                }
+                .localized_label(is_en, false),
+            ),
+            "disconnected" if self.user_disconnected => Some(
+                crate::recovery::RecoveryState::Disconnected
+                    .localized_label(is_en, true),
+            ),
+            _ => None,
+        }
     }
 
     pub fn toggle_connection(&mut self) {
@@ -5439,14 +5507,16 @@ impl TachyonApp {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(if !self.last_error.is_empty() && !is_connected && !is_connecting {
+                                    .text_color(if (!self.last_error.is_empty() || self.recovery_state == "failed") && !is_connected && !is_connecting {
                                         t.red
-                                    } else if is_connecting {
+                                    } else if is_connecting || self.watchdog_warning || matches!(self.recovery_state.as_str(), "waiting_for_network" | "checking_tunnel" | "reconnecting" | "backoff") {
                                         t.amber
                                     } else {
                                         t.text_dim
                                     })
-                                    .child(if is_connected {
+                                    .child(if let Some(rec_sub) = self.recovery_status_subtitle() {
+                                        rec_sub
+                                    } else if is_connected {
                                         self.tr(
                                             "Активно · Нажмите для отключения",
                                             "Active · Click to disconnect",

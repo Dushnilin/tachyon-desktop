@@ -1780,6 +1780,10 @@ impl PersistedState {
                 serde_json::json!(self.vpn_prefs.auto_reconnect),
             );
             obj.insert(
+                "smartFailoverEnabled".to_string(),
+                serde_json::json!(self.vpn_prefs.smart_failover_enabled),
+            );
+            obj.insert(
                 "dnsDesyncDohDot".to_string(),
                 serde_json::json!(self.vpn_prefs.dns_desync_doh_dot),
             );

@@ -90,6 +90,9 @@ mod imp {
     const WM_APP_SHOW_MAIN: u32 = WM_APP + 3;
     const WM_APP_SET_HOTKEY: u32 = WM_APP + 4;
     const WM_HOTKEY: u32 = 0x0312;
+    const WM_TIMER: u32 = 0x0113;
+    const TIMER_RETRY_TRAY_ADD: usize = 1;
+    const MAX_TRAY_ADD_RETRIES: u32 = 20;
     const HOTKEY_TOGGLE_ID: i32 = 1;
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
@@ -98,6 +101,8 @@ mod imp {
     unsafe extern "system" {
         fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> BOOL;
         fn UnregisterHotKey(hWnd: HWND, id: i32) -> BOOL;
+        fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const std::ffi::c_void) -> usize;
+        fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     }
 
     const TRAY_ICON_ID: u32 = 1;
@@ -125,6 +130,7 @@ mod imp {
     static STARTED: AtomicBool = AtomicBool::new(false);
     static STARTED_HIDDEN: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
+    static TRAY_ADD_RETRIES: AtomicU32 = AtomicU32::new(0);
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -251,12 +257,30 @@ mod imp {
         nid
     }
 
-    unsafe fn add_or_update_tray_icon(hwnd: HWND, add: bool) {
+    unsafe fn add_or_update_tray_icon(hwnd: HWND, add: bool) -> bool {
         let nid = unsafe { fill_notify_icon_data(hwnd) };
         let msg = if add { NIM_ADD } else { NIM_MODIFY };
-        unsafe {
-            let _ = Shell_NotifyIconW(msg, &nid);
+        let ok = unsafe { Shell_NotifyIconW(msg, &nid) != 0 };
+        if add {
+            if ok {
+                TRAY_ADD_RETRIES.store(0, Ordering::Relaxed);
+                unsafe {
+                    let _ = KillTimer(hwnd, TIMER_RETRY_TRAY_ADD);
+                }
+            } else {
+                let retries = TRAY_ADD_RETRIES.fetch_add(1, Ordering::Relaxed);
+                if retries < MAX_TRAY_ADD_RETRIES && !SHUTDOWN_REQ.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = SetTimer(hwnd, TIMER_RETRY_TRAY_ADD, 1500, std::ptr::null());
+                    }
+                } else {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIMER_RETRY_TRAY_ADD);
+                    }
+                }
+            }
         }
+        ok
     }
 
     unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -352,11 +376,18 @@ mod imp {
     ) -> LRESULT {
         let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
         if taskbar_msg != 0 && msg == taskbar_msg {
-            unsafe { add_or_update_tray_icon(hwnd, true) };
+            TRAY_ADD_RETRIES.store(0, Ordering::Relaxed);
+            let _ = unsafe { add_or_update_tray_icon(hwnd, true) };
             return 0;
         }
 
         match msg {
+            WM_TIMER => {
+                if wparam == TIMER_RETRY_TRAY_ADD {
+                    let _ = unsafe { add_or_update_tray_icon(hwnd, true) };
+                }
+                0
+            }
             WM_APP_TRAY => {
                 let mouse_msg = (lparam as u32) & 0xFFFF;
                 if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
@@ -367,7 +398,7 @@ mod imp {
                 0
             }
             WM_APP_UPDATE_TIP => {
-                unsafe { add_or_update_tray_icon(hwnd, false) };
+                let _ = unsafe { add_or_update_tray_icon(hwnd, false) };
                 0
             }
             WM_APP_SHOW_MAIN => {
@@ -376,6 +407,7 @@ mod imp {
             }
             WM_APP_SET_HOTKEY => {
                 unsafe {
+                    let _ = KillTimer(hwnd, TIMER_RETRY_TRAY_ADD);
                     let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
                     if wparam != 0 {
                         let _ = RegisterHotKey(
@@ -426,6 +458,7 @@ mod imp {
             }
             WM_DESTROY => {
                 unsafe {
+                    let _ = KillTimer(hwnd, TIMER_RETRY_TRAY_ADD);
                     let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
                     remove_tray_icon(hwnd);
                     for slot in &STATE_ICONS {
@@ -494,7 +527,8 @@ mod imp {
                     let _ = DestroyWindow(hwnd);
                     return;
                 }
-                add_or_update_tray_icon(hwnd, true);
+                TRAY_ADD_RETRIES.store(0, Ordering::Relaxed);
+                let _ = add_or_update_tray_icon(hwnd, true);
                 if HOTKEY_ENABLED.load(Ordering::SeqCst) {
                     let _ = RegisterHotKey(
                         hwnd,
