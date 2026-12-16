@@ -138,6 +138,37 @@ update_candidate() {
     cp "$core" "$stage/binary"
 }
 
+enable_usage() {
+    # Never overwrite an existing controller. The config is a root-only credential.
+    if jq -e '.experimental.clash_api != null' "$stage/new.json" >/dev/null; then return; fi
+    openssl rand -hex 32 > "$stage/api-key"
+    jq --rawfile key "$stage/api-key" '
+      .experimental.clash_api = {external_controller:"127.0.0.1:29090",secret:($key|rtrimstr("\n"))}
+    ' "$stage/new.json" > "$stage/edit"
+    mv "$stage/edit" "$stage/new.json"
+    unlink "$stage/api-key"
+}
+
+usage_rows() {
+    jq -er --slurpfile config "$cfg/core.json" '
+      .users as $users | $config[0].inbounds[0].users[1:][] |
+      .name as $name | $users[$name] |
+      select((.down|type) == "number" and (.up|type) == "number") |
+      "VPS_USAGE \($name|ltrimstr("guest-")) \(.down) \(.up)"' |
+      grep -E '^VPS_USAGE [A-Za-z0-9_-]+ [0-9]+ [0-9]+$' | sort -u
+}
+
+read_usage() {
+    local pid
+    pid=$(systemctl show -p MainPID --value "$unit") || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    ss -Hlnpt 'sport = :29090' | grep -F '127.0.0.1:29090 ' | grep -F "pid=$pid," >/dev/null || return 1
+    jq -er '.experimental.clash_api | select(.external_controller=="127.0.0.1:29090") |
+       .secret | select(test("^[a-f0-9]{64}$")) | "Authorization: Bearer " + .' "$cfg/core.json" |
+      curl -q --noproxy '*' -fsS --max-time 3 -H @- http://127.0.0.1:29090/tachyon/stats |
+      usage_rows
+}
+
 admin() {
     local action=$1 arg=$2 name token iface list
     stage=$(mktemp -d "$cfg/.admin.XXXXXXXX")
@@ -149,6 +180,7 @@ admin() {
     case "$action" in
       list)
         printf 'VPS_NAMES %s\n' "$(roster)"
+        read_usage 2>/dev/null || true
         printf 'VPS_CORE %s\n' "$("$core" version | awk 'NR==1 {print $2}')"
         iface=$(ip -o -4 addr show scope global | awk -v ip="$ip" '{split($4,a,"/");if(a[1]==ip){print $2;exit}}')
         iface=${iface%%@*}
@@ -169,6 +201,7 @@ admin() {
         jq --arg name "guest-$arg" 'reduce range(4) as $i (.; .inbounds[$i].users |= map(select(.name!=$name)))' "$cfg/core.json" > "$stage/new.json"
         ;;
       add|restore)
+        enable_usage
         if [[ $action == add ]]; then valid_name "$arg" || die 'Invalid account'
         else [[ -z $(roster) ]] || die 'Restore requires empty roster'; fi
         [[ $arg =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || die 'Bad roster'

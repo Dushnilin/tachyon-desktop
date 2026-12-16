@@ -149,6 +149,7 @@ struct Info {
     names: String,
     core: String,
     bytes: Option<(u64, u64)>,
+    usage: std::collections::BTreeMap<String, (u64, u64)>,
     guest: Option<String>,
     done: bool,
 }
@@ -170,6 +171,23 @@ impl Info {
                     return Err(Failure::Reply);
                 }
                 r.core = v.to_owned()
+            } else if let Some(row) = line.strip_prefix("VPS_USAGE ") {
+                let mut fields = row.split(' ');
+                let name = fields.next().ok_or(Failure::Reply)?;
+                let mut number = || {
+                    fields
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .ok_or(Failure::Reply)
+                };
+                let pair = (number()?, number()?);
+                if fields.next().is_some()
+                    || !name_ok(name)
+                    || !r.names.split(',').any(|n| n == name)
+                    || r.usage.insert(name.into(), pair).is_some()
+                {
+                    return Err(Failure::Reply);
+                }
             } else if let Some(bytes) = line.strip_prefix("VPS_BYTES ") {
                 if let Some((x, y)) = bytes.split_once(' ') {
                     r.bytes = x.parse().ok().zip(y.parse().ok())
@@ -243,8 +261,9 @@ pub(super) fn manage(s: &Session, root: &Path) -> Result<Outcome> {
     if count < 32 {
         actions.push(add)
     }
+    let stats = tr("Трафик гостей", "Guest traffic");
     if count > 0 {
-        actions.extend([show, del, backup])
+        actions.extend([show, del, backup, stats])
     } else {
         actions.push(restore)
     }
@@ -259,10 +278,38 @@ pub(super) fn manage(s: &Session, root: &Path) -> Result<Outcome> {
         &actions,
     )?;
     let confirm = tr("Подтверждаю", "Confirm");
-    let warning = tr(
-        "Служба перезапустится. Соединения прервутся.",
-        "Service restart will interrupt connections.",
-    );
+    let warning = if choice == add || choice == restore {
+        tr(
+            "Служба перезапустится. Для счётчиков будет включён локальный API с паролем (127.0.0.1:29090).",
+            "Service will restart. Counters enable a password-protected API on 127.0.0.1:29090.",
+        )
+    } else {
+        tr(
+            "Служба перезапустится. Соединения прервутся.",
+            "Service restart will interrupt connections.",
+        )
+    };
+    if choice == stats {
+        let rows: Vec<_> = list
+            .names
+            .split(',')
+            .map(|name| match list.usage.get(name) {
+                Some((rx, tx)) => format!("{name} · ↓ {rx} B ↑ {tx} B"),
+                None => format!("{name} · —"),
+            })
+            .collect();
+        let mut options = vec![done];
+        options.extend(rows.iter().map(String::as_str));
+        dialog(
+            en,
+            tr(
+                "С запуска ядра. Прочерк — нет данных.",
+                "Since core start. Dash means unavailable.",
+            ),
+            &options,
+        )?;
+        return Ok(Outcome::Done);
+    }
     let (op, arg) = if choice == add {
         let name = dialog(
             en,
@@ -383,6 +430,18 @@ mod tests {
                 .write_all(data.as_bytes())
                 .unwrap();
             assert!(bash.wait().unwrap().success());
+        }
+    }
+    #[test]
+    fn account_usage_is_scoped_to_roster() {
+        let ip = Ipv4Addr::new(8, 8, 4, 4);
+        let result = Info::parse(ip, b"VPS_NAMES Alice,Bob\nVPS_USAGE Alice 121 129").unwrap();
+        assert_eq!(result.usage["Alice"], (121, 129));
+        assert!(!result.usage.contains_key("Bob"));
+        for bad in ["Bob 1 2", "Alice 1 -2", "Alice 1 2\nVPS_USAGE Alice 2 3"] {
+            assert!(
+                Info::parse(ip, format!("VPS_NAMES Alice\nVPS_USAGE {bad}").as_bytes()).is_err()
+            );
         }
     }
     #[test]
