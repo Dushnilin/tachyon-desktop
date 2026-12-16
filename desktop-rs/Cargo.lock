@@ -7002,6 +7002,7 @@ version = "0.4.33"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cc",
  "core-config",
  "core-runtime",
  "flate2",
