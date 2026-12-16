@@ -19,7 +19,8 @@ unsafe extern "C" {
 extern "C" fn dispatch(action: u8) {
     let event = match action {
         0 => "tray:show",
-        1 => "tray:toggle-vpn",
+        1 => "tray:connect",
+        3 => "tray:disconnect",
         2 => "tray:exit",
         _ => return,
     };
@@ -59,6 +60,17 @@ pub fn toggle_maximize_window() -> bool {
 
 pub fn update_visual_status(state: TrayVisualState, english: bool) {
     unsafe { tachyon_menu_update(state as u8, english) }
+}
+
+pub fn update_connection(status: &str, busy: bool, warning: bool, error: bool, english: bool) {
+    let state = match status {
+        "connected" if warning || error => 4,
+        "connected" => 1,
+        _ if busy => 2,
+        _ if error => 3,
+        _ => 0,
+    };
+    unsafe { tachyon_menu_update(state, english) }
 }
 
 pub fn shutdown() {

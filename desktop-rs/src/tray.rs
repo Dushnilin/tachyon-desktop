@@ -1234,6 +1234,9 @@ mod imp {
 #[path = "tray_macos.rs"]
 mod macos;
 
+#[cfg(target_os = "macos")]
+pub use macos::update_connection;
+
 pub fn set_autostart_state(enabled: bool) {
     imp::set_autostart_state(enabled);
 }

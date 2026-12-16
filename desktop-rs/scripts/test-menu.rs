@@ -24,13 +24,20 @@ fn main() {
     macos::register_main_window();
     assert!(macos::is_supported());
     macos::update_visual_status(TrayVisualState::Connected, false);
+    macos::update_connection("connected", false, false, false, false);
     assert!(macos::hide_to_tray());
     unsafe { exercise_menu() };
     assert!(!macos::toggle_maximize_window());
     macos::show_from_tray();
     assert_eq!(
         *events.lock().unwrap(),
-        ["tray:show", "tray:toggle-vpn", "tray:exit", "tray:show"]
+        [
+            "tray:show",
+            "tray:disconnect",
+            "tray:exit",
+            "tray:connect",
+            "tray:show"
+        ]
     );
     macos::shutdown();
     macos::shutdown();

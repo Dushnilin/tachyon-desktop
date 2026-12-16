@@ -1584,6 +1584,26 @@ impl TachyonApp {
                 .or_else(|| msg.strip_prefix("sub:"))
             {
                 self.handle_subscription_result(sub_str);
+            } else if msg == "tray:connect" || msg == "tray:disconnect" {
+                // Never invert a stale menu action or silently switch to Desync.
+                if msg == "tray:disconnect" && self.vpn_status == "connected" {
+                    self.toggle_connection();
+                } else if msg == "tray:connect"
+                    && !self.tray_busy()
+                    && matches!(self.vpn_status.as_str(), "disconnected" | "error")
+                {
+                    if self.state.active_server().is_some()
+                        || self.state.vpn_prefs.route == "desync"
+                    {
+                        self.toggle_connection();
+                    } else {
+                        crate::tray::show_from_tray();
+                        self.show_error_toast(
+                            self.tr("Сначала выберите сервер", "Select a server first")
+                                .to_owned(),
+                        );
+                    }
+                }
             } else if msg == "tray:toggle-vpn" {
                 self.toggle_connection();
             } else if msg == "tray:toggle-autostart" {
@@ -2310,11 +2330,30 @@ impl TachyonApp {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        crate::tray::update_connection(
+            &self.vpn_status,
+            self.tray_busy(),
+            self.watchdog_warning || self.tray_busy(),
+            self.current_tray_visual_state() == crate::tray::TrayVisualState::Error,
+            self.is_en(),
+        );
+        #[cfg(not(target_os = "macos"))]
         crate::tray::update_visual_status(self.current_tray_visual_state(), self.is_en());
 
         if needs_notify {
             cx.notify();
         }
+    }
+
+    fn tray_busy(&self) -> bool {
+        matches!(
+            self.vpn_status.as_str(),
+            "connecting" | "reconnecting" | "disconnecting"
+        ) || matches!(
+            self.recovery_state.as_str(),
+            "waiting_for_network" | "checking_tunnel" | "reconnecting" | "backoff"
+        )
     }
 
     fn current_tray_visual_state(&self) -> crate::tray::TrayVisualState {

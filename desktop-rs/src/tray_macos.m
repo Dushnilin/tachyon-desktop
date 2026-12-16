@@ -2,12 +2,21 @@
 #include <stdbool.h>
 
 typedef void (*MenuCallback)(uint8_t);
+static NSTimeInterval pendingUntil;
 @interface TachyonMenuTarget : NSObject
+@property(nonatomic) BOOL connected;
 @property(nonatomic) MenuCallback callback;
 @end
 
 @implementation TachyonMenuTarget
 - (void)selectCommand:(NSMenuItem *)sender {
+    if (sender.tag == 1) {
+        if (!sender.enabled) return;
+        pendingUntil = NSProcessInfo.processInfo.systemUptime + 2;
+        sender.enabled = NO;
+        self.callback(self.connected ? 3 : 1);
+        return;
+    }
     if (sender.tag == 0) {
         [NSApp unhide:nil];
         for (NSWindow *window in NSApp.windows) {
@@ -30,18 +39,20 @@ bool tachyon_menu_present(void) {
 }
 
 void tachyon_menu_update(uint8_t state, bool english) {
-    if (!NSThread.isMainThread || !item || state > 3 ||
-        (lastState == state && lastEnglish == english)) return;
+    if (!NSThread.isMainThread || !item || state > 4) return;
+    NSMenuItem *toggle = [item.menu itemAtIndex:3];
+    toggle.enabled = state != 2 && NSProcessInfo.processInfo.systemUptime >= pendingUntil;
+    if (lastState == state && lastEnglish == english) return;
     lastState = state;
     lastEnglish = english;
     NSArray *labels = english
-        ? @[@"Disconnected", @"Connected", @"Connecting / warning", @"Error"]
-        : @[@"Отключено", @"Подключено", @"Подключение / предупреждение", @"Ошибка"];
+        ? @[@"Disconnected", @"Connected", @"Connecting…", @"Error", @"Connection issue"]
+        : @[@"Отключено", @"Подключено", @"Подключение…", @"Ошибка", @"Проблема со связью"];
     NSString *title = [@"Tachyon · " stringByAppendingString:labels[state]];
     NSImage *image = nil;
     if (@available(macOS 11.0, *)) {
         NSString *symbol = @[@"bolt.slash", @"bolt.fill", @"bolt.circle",
-                             @"exclamationmark.triangle"][state];
+                             @"exclamationmark.triangle", @"exclamationmark.triangle"][state];
         image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:title];
     }
     item.button.image = image;
@@ -49,10 +60,10 @@ void tachyon_menu_update(uint8_t state, bool english) {
     item.button.toolTip = title;
     [item.menu itemAtIndex:0].title = title;
     [item.menu itemAtIndex:2].title = english ? @"Open Tachyon" : @"Открыть Tachyon";
-    NSString *command = english ? @"Toggle VPN" : @"Включить / выключить VPN";
-    if (state == 0) command = english ? @"Connect VPN" : @"Подключить VPN";
-    if (state == 1) command = english ? @"Disconnect VPN" : @"Отключить VPN";
-    [item.menu itemAtIndex:3].title = command;
+    BOOL active = state == 1 || state == 4;
+    target.connected = active;
+    toggle.title = active ? (english ? @"Disconnect VPN" : @"Отключить VPN")
+                          : (english ? @"Connect VPN" : @"Подключить VPN");
     [item.menu itemAtIndex:5].title = english ? @"Quit Tachyon" : @"Выйти из Tachyon";
 }
 
@@ -87,4 +98,5 @@ void tachyon_menu_remove(void) {
     item = nil;
     target = nil;
     lastState = -1;
+    pendingUntil = 0;
 }
