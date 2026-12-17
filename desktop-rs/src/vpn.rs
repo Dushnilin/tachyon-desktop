@@ -14519,16 +14519,36 @@ pub fn managed_binding(url: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn fetch_vps_feed(url: &str) -> Result<AdaptiveFetchResult, String> {
+async fn fetch_vps_feed(url: &str, backup: bool) -> Result<AdaptiveFetchResult, String> {
     let url = url.to_owned();
     let error = "VPS: HTTPS subscription unavailable or invalid";
-    let ip = crate::vps::managed_ip(&url).ok_or(error)?.to_string();
+    let ip = crate::vps::managed_ip(&url).ok_or(error)?;
     let data = tokio::task::spawn_blocking(move || crate::vps::download(&url))
         .await
         .map_err(|_| error)?
         .map_err(|_| error)?;
-    let feed = parse_subscription_http_response(&[], &data, "", "Tachyon").ok_or(error)?;
-    if feed.nodes.is_empty()
+    parse_vps_feed(ip, &data, backup)
+}
+
+#[cfg(target_os = "macos")]
+fn parse_vps_feed(
+    ip: std::net::Ipv4Addr,
+    data: &[u8],
+    backup: bool,
+) -> Result<AdaptiveFetchResult, String> {
+    let error = "VPS: invalid subscription";
+    let raw = B64.decode(data).map_err(|_| error)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| error)?;
+    if !crate::vps::valid_feed(text, ip, backup) {
+        return Err(error.into());
+    }
+    let ip = ip.to_string();
+    let feed = parse_subscription_http_response(&[], &raw, "", "Tachyon").ok_or(error)?;
+    if feed.nodes.len() != text.lines().count()
+        || feed
+            .nodes
+            .iter()
+            .any(|node| node_to_share_link(node).is_none())
         || feed
             .nodes
             .iter()
@@ -14566,23 +14586,21 @@ pub async fn run_vps_wizard(en: bool) -> String {
             "Check OS, sudo permissions, ports and VPS status",
         ),
         Ok(Ok(Outcome::Import {
+            title,
             url,
             anchor,
             previous,
             backup,
         })) => {
-            let Ok(feed) = fetch_vps_feed(&url).await else {
+            let Ok(feed) = fetch_vps_feed(&url, backup).await else {
                 return error(
-                    "Не удалось проверить HTTPS. Повторите импорт с VPS.",
-                    "HTTPS check failed. Retry import from VPS.",
+                    "Не удалось проверить HTTPS или состав подписки. Старые узлы сохранены.",
+                    "HTTPS or subscription validation failed. Existing nodes are unchanged.",
                 );
             };
-            let handle = if backup {
-                "VPS · Hysteria2"
-            } else {
-                "VPS · Tachyon"
-            };
-            let servers = build_subscription_servers_list(&feed.nodes, handle);
+            let role = if backup { "Hysteria2" } else { "Tachyon" };
+            let handle = format!("{title} · {role}");
+            let servers = build_subscription_servers_list(&feed.nodes, &handle);
             if servers.is_empty() {
                 return error("Нет поддерживаемых узлов", "No supported nodes");
             }
@@ -14617,8 +14635,10 @@ async fn fetch_subscription_with_tls_fallback(
     proxy_url: Option<&str>,
 ) -> Result<AdaptiveFetchResult, String> {
     #[cfg(target_os = "macos")]
-    if managed_binding(url).is_some() {
-        return fetch_vps_feed(url).await;
+    if let Some(binding) = managed_binding(url) {
+        // A backup is its own stable anchor; the primary uses the backup as anchor.
+        let backup = binding == VpnManager::sha256_hex(format!("tachyon-v1:true:{url}").as_bytes());
+        return fetch_vps_feed(url, backup).await;
     }
     if let Some(px) = proxy_url {
         match fetch_subscription_attempt_with_tls_fallback(url, hwid, Some(px)).await {
@@ -14909,6 +14929,24 @@ fn friendly_windows_app_name(exe: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vps_desktop_import() {
+        let data = crate::vps::tests::synthetic_feeds();
+        let (primary, backup) = data.split_at(data.find("hysteria2://").unwrap());
+        let ip = std::net::Ipv4Addr::new(8, 8, 4, 4);
+        for (text, role, count) in [(primary, false, 4), (backup, true, 1)] {
+            let encoded = B64.encode(text);
+            let parsed = parse_vps_feed(ip, encoded.as_bytes(), role).unwrap();
+            let servers = build_subscription_servers_list(&parsed.nodes, "VPS test");
+            let leaves = servers
+                .iter()
+                .filter(|s| s["isBalancer"].as_bool() != Some(true));
+            assert_eq!(leaves.count(), count);
+            assert!(parse_vps_feed(ip, encoded.as_bytes(), !role).is_err());
+        }
+    }
 
     #[test]
     fn balancer_uri_round_trip_and_config_generation() {

@@ -18,6 +18,7 @@ pub enum Outcome {
     Done,
     Qr(String),
     Import {
+        title: String,
         url: String,
         anchor: String,
         previous: Option<String>,
@@ -390,6 +391,7 @@ pub fn wizard(en: bool, root: PathBuf) -> Result<Outcome> {
                 }
                 let r = s.run(Action::Rotate)?;
                 return Ok(Outcome::Import {
+                    title,
                     anchor: r.backup.ok_or(Failure::Reply)?,
                     url: r.primary.ok_or(Failure::Reply)?,
                     previous: Some(r.previous.ok_or(Failure::Reply)?),
@@ -420,6 +422,7 @@ pub fn wizard(en: bool, root: PathBuf) -> Result<Outcome> {
         reply.primary
     };
     Ok(Outcome::Import {
+        title,
         anchor,
         url: url.ok_or(Failure::Reply)?,
         previous: None,
@@ -462,6 +465,37 @@ pub fn managed_ip(url: &str) -> Option<Ipv4Addr> {
     Host::parse(&ip.to_string()).ok().map(|h| h.ip)
 }
 
+// Protocol v1 publishes exactly one complete set per role. Don't let a
+// truncated response replace an existing subscription and its routing IDs.
+pub fn valid_feed(text: &str, ip: Ipv4Addr, backup: bool) -> bool {
+    let expected: &[(&str, u16)] = if backup {
+        &[("hysteria2", 443)]
+    } else {
+        &[
+            ("vless", 8448),
+            ("vless", 443),
+            ("tewfai", 8459),
+            ("tewfai", 27710),
+        ]
+    };
+    let mut lines = text.lines();
+    for (scheme, port) in expected {
+        let Some((auth, rest)) = lines.next().and_then(|line| line.split_once('@')) else {
+            return false;
+        };
+        let Some(key) = auth.strip_prefix(&format!("{scheme}://")) else {
+            return false;
+        };
+        if key.is_empty()
+            || !key.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+            || !rest.starts_with(&format!("{ip}:{port}?"))
+        {
+            return false;
+        }
+    }
+    lines.next().is_none()
+}
+
 pub fn download(url: &str) -> Result<Vec<u8>> {
     managed_ip(url).ok_or(Failure::Reply)?;
     // URL on stdin only. No curlrc, redirects, TLS exceptions or credential logging.
@@ -498,8 +532,59 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    // Render the actual installer template using only synthetic credentials.
+    // Never invoke the deploy entry point, SSH, sudo or network commands.
+    pub(crate) fn synthetic_feeds() -> String {
+        let render = INSTALLER.split_once("\nmode=deploy\n").unwrap().0;
+        let fixture = r#"
+stage=$(mktemp -d)
+trap cleanup EXIT
+ip=8.8.4.4
+printf 'PrivateKey: %043d\nPublicKey: %043d\n' 0 0 > "$stage/keys"
+printf '%048d\n' 1 > "$stage/hy"
+id=11111111-2222-4333-8444-555555555555
+render_payload /ws/test /xhttp/test 0102030405060708 "$stage/keys" "$id" "$id" "$id" "$id" "$stage/hy"
+cat "$stage/client-four.uris" "$stage/client-backup.uris"
+"#;
+        let result = Command::new("/bin/bash")
+            .args(["-c", &format!("{render}\n{fixture}")])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "render failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    }
+
+    #[test]
+    fn installer_and_desktop_agree_on_both_feeds() {
+        let body = synthetic_feeds();
+        let (primary, backup) = body.split_at(body.find("hysteria2://").unwrap());
+        let ip = Ipv4Addr::new(8, 8, 4, 4);
+        assert!(valid_feed(primary, ip, false));
+        assert!(valid_feed(backup, ip, true));
+    }
+
+    #[test]
+    fn managed_feed_is_complete_and_scoped_to_one_server() {
+        let ip = Ipv4Addr::new(8, 8, 4, 4);
+        let urls = "vless://ab@8.8.4.4:8448?x\nvless://cd@8.8.4.4:443?x\ntewfai://ef@8.8.4.4:8459?x\ntewfai://12@8.8.4.4:27710?x\n";
+        assert!(valid_feed(urls, ip, false));
+        assert!(!valid_feed(urls, ip, true));
+        assert!(!valid_feed(&urls.replace(":8459?", ":443?"), ip, false));
+        assert!(!valid_feed(urls, Ipv4Addr::LOCALHOST, false));
+        assert!(!valid_feed(urls.lines().next().unwrap(), ip, false));
+        assert!(valid_feed(
+            "hysteria2://abcd@8.8.4.4:443?sni=8.8.4.4",
+            ip,
+            true
+        ));
+    }
+
     #[test]
     fn reject_unsafe_hosts() {
         for s in [
