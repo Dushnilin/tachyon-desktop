@@ -1235,7 +1235,7 @@ mod imp {
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::update_connection;
+pub use macos::{record_rates, record_rtt, update_connection};
 
 pub fn set_autostart_state(enabled: bool) {
     imp::set_autostart_state(enabled);

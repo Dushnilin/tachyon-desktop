@@ -33,6 +33,36 @@ static TachyonMenuTarget *target;
 static NSStatusItem *item;
 static int lastState = -1;
 static bool lastEnglish;
+static NSMenuItem *metrics;
+static bool metricsValid;
+
+static NSString *rate(uint64_t bytes) {
+    NSArray *units = lastEnglish ? @[@"B/s", @"KB/s", @"MB/s", @"GB/s"]
+                                 : @[@"Б/с", @"КБ/с", @"МБ/с", @"ГБ/с"];
+    double value = bytes;
+    NSUInteger i = 0;
+    while (value >= 1024 && i < 3) {
+        value /= 1024;
+        i++;
+    }
+    return [NSString stringWithFormat:@"%.*f %@", i && value < 10 ? 1 : 0, value, units[i]];
+}
+
+void tachyon_menu_metrics(uint64_t rx, uint64_t tx, bool fresh, int64_t rtt) {
+    if (!NSThread.isMainThread || !metrics || metrics.hidden) return;
+    static uint64_t prevRx, prevTx;
+    static bool prevFresh;
+    static int64_t prevRtt;
+    if (metricsValid && rx == prevRx && tx == prevTx && fresh == prevFresh && rtt == prevRtt) return;
+    prevRx = rx;
+    prevTx = tx;
+    prevFresh = fresh;
+    prevRtt = rtt;
+    metricsValid = true;
+    NSString *delay = rtt > 0 ? [NSString stringWithFormat:@"%lld %@", rtt, lastEnglish ? @"ms" : @"мс"] : @"—";
+    metrics.title = [NSString stringWithFormat:@"↓ %@   ↑ %@   ·   RTT %@",
+                     fresh ? rate(rx) : @"—", fresh ? rate(tx) : @"—", delay];
+}
 
 bool tachyon_menu_present(void) {
     return NSThread.isMainThread && item != nil && item.visible;
@@ -40,7 +70,7 @@ bool tachyon_menu_present(void) {
 
 void tachyon_menu_update(uint8_t state, bool english) {
     if (!NSThread.isMainThread || !item || state > 4) return;
-    NSMenuItem *toggle = [item.menu itemAtIndex:3];
+    NSMenuItem *toggle = [item.menu itemAtIndex:4];
     toggle.enabled = state != 2 && NSProcessInfo.processInfo.systemUptime >= pendingUntil;
     if (lastState == state && lastEnglish == english) return;
     lastState = state;
@@ -59,12 +89,15 @@ void tachyon_menu_update(uint8_t state, bool english) {
     item.button.title = image ? @"" : @"⚡";
     item.button.toolTip = title;
     [item.menu itemAtIndex:0].title = title;
-    [item.menu itemAtIndex:2].title = english ? @"Open Tachyon" : @"Открыть Tachyon";
+    [item.menu itemAtIndex:3].title = english ? @"Open Tachyon" : @"Открыть Tachyon";
     BOOL active = state == 1 || state == 4;
+    metrics.hidden = !active;
+    metricsValid = false;
+    if (!active) metrics.title = @"";
     target.connected = active;
     toggle.title = active ? (english ? @"Disconnect VPN" : @"Отключить VPN")
                           : (english ? @"Connect VPN" : @"Подключить VPN");
-    [item.menu itemAtIndex:5].title = english ? @"Quit Tachyon" : @"Выйти из Tachyon";
+    [item.menu itemAtIndex:6].title = english ? @"Quit Tachyon" : @"Выйти из Tachyon";
 }
 
 void tachyon_menu_install(MenuCallback callback) {
@@ -76,6 +109,8 @@ void tachyon_menu_install(MenuCallback callback) {
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
     [menu addItemWithTitle:@"Tachyon" action:NULL keyEquivalent:@""].enabled = NO;
+    metrics = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
+    metrics.enabled = NO;
     for (NSInteger tag = 0; tag < 3; tag++) {
         if (tag != 1) [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *button = [menu addItemWithTitle:@"" action:@selector(selectCommand:) keyEquivalent:@""];
@@ -96,6 +131,7 @@ void tachyon_menu_remove(void) {
     if (!NSThread.isMainThread || !item) return;
     [NSStatusBar.systemStatusBar removeStatusItem:item];
     item = nil;
+    metrics = nil;
     target = nil;
     lastState = -1;
     pendingUntil = 0;

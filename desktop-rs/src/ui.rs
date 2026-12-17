@@ -1470,6 +1470,8 @@ impl TachyonApp {
                             .unwrap_or(self.tx_total);
                         self.rx_bps = rx;
                         self.tx_bps = tx;
+                        #[cfg(target_os = "macos")]
+                        crate::tray::record_rates(rx, tx);
                         self.rx_total = rxt;
                         self.tx_total = txt;
                         self.rx_history.push(rx);
@@ -1486,6 +1488,8 @@ impl TachyonApp {
                     {
                         // RTT «через туннель» — хранится отдельно, не затирает прямой пинг узла
                         self.live_rtt_ms = Some(ping);
+                        #[cfg(target_os = "macos")]
+                        crate::tray::record_rtt(ping);
                     }
                     if let Some(bal) = doc.get("balancer") {
                         self.live_balancer = Some(bal.clone());
@@ -1530,6 +1534,8 @@ impl TachyonApp {
                     let txt = parts[3].parse::<u64>().unwrap_or(0);
                     self.rx_bps = rx;
                     self.tx_bps = tx;
+                    #[cfg(target_os = "macos")]
+                    crate::tray::record_rates(rx, tx);
                     self.rx_total = rxt;
                     self.tx_total = txt;
                     self.rx_history.push(rx);

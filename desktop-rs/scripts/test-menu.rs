@@ -24,6 +24,8 @@ fn main() {
     macos::register_main_window();
     assert!(macos::is_supported());
     macos::update_visual_status(TrayVisualState::Connected, false);
+    macos::record_rates(2621440, 131072);
+    macos::record_rtt(48);
     macos::update_connection("connected", false, false, false, false);
     assert!(macos::hide_to_tray());
     unsafe { exercise_menu() };
