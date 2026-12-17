@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-desktop"
-version = "0.4.34"
+version = "0.4.35"
 edition = "2024"
 description = "Tachyon Cross-Platform Desktop Client (Linux, macOS, Windows) with embedded tachyon-core"
 license = "LicenseRef-Proprietary"
@@ -47,6 +47,7 @@ windows-sys = { version = "0.59", features = [
 [patch.crates-io]
 h2 = { path = "../../tachyon-core/vendor/h2" }
 h3 = { path = "../../tachyon-core/vendor/h3" }
+h3-quinn = { path = "../../tachyon-core/vendor/h3-quinn" }
 quinn = { path = "../../tachyon-core/vendor/quinn" }
 quinn-proto = { path = "../../tachyon-core/vendor/quinn-proto" }
 smoltcp = { path = "../../tachyon-core/vendor/smoltcp" }

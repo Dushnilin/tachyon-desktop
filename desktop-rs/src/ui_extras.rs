@@ -3301,6 +3301,7 @@ impl TachyonApp {
             ping_ms: None,
             ping_at: None,
             alive: None,
+            group_id: None,
         });
         if self.state.active_id.is_empty() {
             self.state.active_id = id;

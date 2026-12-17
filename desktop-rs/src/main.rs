@@ -1124,7 +1124,8 @@ fn build_windows_autostart_task_xml(
 mod win_autostart_reg {
     use core::ffi::c_void;
 
-    const HKEY_CURRENT_USER: isize = -2147483647isize;
+    pub const HKEY_CURRENT_USER: isize = -2147483647isize;
+    pub const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
     const KEY_READ: u32 = 0x20019;
     const KEY_WRITE: u32 = 0x20006;
     const REG_SZ: u32 = 1;
@@ -1135,6 +1136,8 @@ mod win_autostart_reg {
     pub const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     pub const STARTUP_APPROVED_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    pub const APPCOMPAT_LAYERS_SUBKEY: &str =
+        r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
     pub const VALUE_NAME: &str = "Tachyon";
 
     #[link(name = "advapi32")]
@@ -1168,6 +1171,16 @@ mod win_autostart_reg {
         fn RegQueryValueExW(
             h_key: isize,
             lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegEnumValueW(
+            h_key: isize,
+            dw_index: u32,
+            lp_value_name: *mut u16,
+            lpcch_value_name: *mut u32,
             lp_reserved: *mut u32,
             lp_type: *mut u32,
             lp_data: *mut u8,
@@ -1363,6 +1376,70 @@ mod win_autostart_reg {
         }
         buf.truncate(len as usize);
         Some(buf)
+    }
+
+    pub fn enum_sz_values(root_key: isize, subkey: &str) -> Vec<(String, String)> {
+        const ERROR_MORE_DATA: i32 = 234;
+        let sk = to_wide(subkey);
+        let mut hk: isize = 0;
+        if unsafe { RegOpenKeyExW(root_key, sk.as_ptr(), 0, KEY_READ, &mut hk) } != 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut idx: u32 = 0;
+        let mut name_cap: usize = 1024;
+        let mut data_cap: usize = 2048;
+        loop {
+            let mut name_buf = vec![0u16; name_cap];
+            let mut data_buf = vec![0u8; data_cap];
+            let mut name_len = name_cap as u32;
+            let mut data_len = data_cap as u32;
+            let mut ty: u32 = 0;
+            let rc = unsafe {
+                RegEnumValueW(
+                    hk,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if rc == ERROR_MORE_DATA {
+                if name_cap < 32_768 && data_cap < 65_536 {
+                    name_cap *= 2;
+                    data_cap *= 2;
+                    continue;
+                }
+                idx = idx.saturating_add(1);
+                continue;
+            }
+            if rc != 0 {
+                break;
+            }
+            idx = idx.saturating_add(1);
+            if !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
+                continue;
+            }
+            let name_words = &name_buf[..(name_len as usize).min(name_buf.len())];
+            let name = String::from_utf16_lossy(name_words);
+            let bytes = &data_buf[..(data_len as usize).min(data_buf.len())];
+            let words: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .take_while(|&w| w != 0)
+                .collect();
+            let val = String::from_utf16_lossy(&words);
+            out.push((name, val));
+        }
+        unsafe {
+            let _ = RegCloseKey(hk);
+        }
+        out
     }
 }
 
@@ -1607,12 +1684,268 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutostartDiagnostic {
+    pub registered: bool,
+    pub run_ok: bool,
+    pub task_ok: bool,
+    pub runasadmin_conflict: bool,
+    pub conflict_exe_path: Option<String>,
+    pub last_task_result: Option<u32>,
+    pub last_attempt_failed: bool,
+    pub detail: Option<String>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn parse_appcompat_has_runasadmin(val: &str) -> bool {
+    val.split_whitespace().any(|tok| {
+        tok.trim_start_matches(['~', '^', '#'])
+            .eq_ignore_ascii_case("RUNASADMIN")
+    })
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn parse_schtasks_last_result(stdout: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim().trim_start_matches('\u{FEFF}').to_lowercase();
+        if key != "last result" && key != "последний результат" {
+            continue;
+        }
+        let Some(tok) = raw_val.split_whitespace().next() else {
+            continue;
+        };
+        if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+            if let Ok(code) = u32::from_str_radix(hex, 16) {
+                return Some(code);
+            }
+        } else if tok.starts_with('-') {
+            if let Ok(signed) = tok.parse::<i32>() {
+                return Some(signed as u32);
+            }
+        } else if let Ok(unsigned) = tok.parse::<u32>() {
+            return Some(unsigned);
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn classify_autostart_last_result(code: u32) -> bool {
+    !matches!(code, 0 | 0x0004_1300 | 0x0004_1301 | 0x0004_1303)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_compat_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(s) = trimmed.strip_prefix(r"\\?\") {
+        s.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    stripped.replace('/', "\\").to_lowercase()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn find_runasadmin_conflict(candidates: &[String], entries: &[(String, String)]) -> Option<String> {
+    let norm_candidates: Vec<String> = candidates
+        .iter()
+        .map(|p| normalize_windows_compat_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    for (entry_path, flags) in entries {
+        if !parse_appcompat_has_runasadmin(flags) {
+            continue;
+        }
+        let norm_entry = normalize_windows_compat_path(entry_path);
+        if norm_candidates.iter().any(|c| c == &norm_entry) {
+            return Some(
+                clean_windows_exe_path(std::path::Path::new(entry_path.trim())).replace('/', "\\"),
+            );
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn decode_windows_cli_output(bytes: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let decode_cp = |cp: u32| -> Option<String> {
+        let in_len = i32::try_from(bytes.len()).ok()?;
+        if in_len == 0 {
+            return Some(String::new());
+        }
+        let needed =
+            unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), in_len, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(cp, 0, bytes.as_ptr(), in_len, wide.as_mut_ptr(), needed)
+        };
+        if written <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&wide[..written as usize]))
+    };
+
+    const CP_OEMCP: u32 = 1;
+    const CP_ACP: u32 = 0;
+    if let Some(oem) = decode_cp(CP_OEMCP) {
+        let low = oem.to_lowercase();
+        if low.contains("last result") || low.contains("последний результат") {
+            return oem;
+        }
+        if let Some(acp) = decode_cp(CP_ACP) {
+            let low_acp = acp.to_lowercase();
+            if low_acp.contains("last result") || low_acp.contains("последний результат")
+            {
+                return acp;
+            }
+        }
+        return oem;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[allow(dead_code)]
+pub fn diagnose_windows_autostart() -> AutostartDiagnostic {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let startup_approved = win_autostart_reg::query_binary(
+            win_autostart_reg::STARTUP_APPROVED_SUBKEY,
+            win_autostart_reg::VALUE_NAME,
+        )
+        .is_none_or(|bytes| is_windows_startup_approved_bytes(&bytes));
+
+        let run_exe = win_autostart_reg::query_sz(
+            win_autostart_reg::RUN_SUBKEY,
+            win_autostart_reg::VALUE_NAME,
+        )
+        .and_then(|cmd| extract_windows_run_exe_from_command(&cmd));
+        let run_ok = startup_approved
+            && run_exe
+                .as_deref()
+                .is_some_and(|exe_path| std::path::Path::new(exe_path).exists());
+
+        let (task_ok, last_task_result) = match Command::new("schtasks")
+            .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/FO", "LIST", "/V"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let text = decode_windows_cli_output(&out.stdout);
+                (true, parse_schtasks_last_result(&text))
+            }
+            _ => (false, None),
+        };
+        let last_attempt_failed = last_task_result.is_some_and(classify_autostart_last_result);
+
+        let mut candidates = Vec::new();
+        if let Ok(cur_exe) = std::env::current_exe() {
+            candidates.push(clean_windows_exe_path(&cur_exe));
+            if let Ok(canon) = std::fs::canonicalize(&cur_exe) {
+                candidates.push(clean_windows_exe_path(&canon));
+            }
+        }
+        if let Some(ref exe_path) = run_exe {
+            candidates.push(clean_windows_exe_path(std::path::Path::new(exe_path)));
+        }
+
+        let hkcu_entries = win_autostart_reg::enum_sz_values(
+            win_autostart_reg::HKEY_CURRENT_USER,
+            win_autostart_reg::APPCOMPAT_LAYERS_SUBKEY,
+        );
+        let hklm_entries = win_autostart_reg::enum_sz_values(
+            win_autostart_reg::HKEY_LOCAL_MACHINE,
+            win_autostart_reg::APPCOMPAT_LAYERS_SUBKEY,
+        );
+        let conflict_exe_path = find_runasadmin_conflict(&candidates, &hkcu_entries)
+            .or_else(|| find_runasadmin_conflict(&candidates, &hklm_entries));
+        let runasadmin_conflict = conflict_exe_path.is_some();
+        let registered = startup_approved && (run_ok || task_ok);
+
+        let detail = if runasadmin_conflict {
+            let path_display = conflict_exe_path.as_deref().unwrap_or("");
+            match last_task_result {
+                Some(code) if last_attempt_failed => {
+                    if code == 0x8007_02E4 {
+                        Some(format!(
+                            "RUNASADMIN compatibility flag is set for {path_display}; scheduled autostart failed with 0x800702E4 (elevation required)"
+                        ))
+                    } else {
+                        Some(format!(
+                            "RUNASADMIN compatibility flag is set for {path_display}; scheduled autostart failed with 0x{code:08X}"
+                        ))
+                    }
+                }
+                _ => Some(format!(
+                    "RUNASADMIN compatibility flag is set for {path_display}; silent autostart can fail with 0x800702E4 while Run as administrator is enabled"
+                )),
+            }
+        } else if last_attempt_failed {
+            last_task_result.map(|code| {
+                if code == 0x8007_02E4 {
+                    "Scheduled autostart task last failed with 0x800702E4 (elevation required)"
+                        .to_string()
+                } else {
+                    format!("Scheduled autostart task last failed with 0x{code:08X}")
+                }
+            })
+        } else {
+            None
+        };
+
+        AutostartDiagnostic {
+            registered,
+            run_ok,
+            task_ok,
+            runasadmin_conflict,
+            conflict_exe_path,
+            last_task_result,
+            last_attempt_failed,
+            detail,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        AutostartDiagnostic {
+            registered: is_autostart_enabled(),
+            ..Default::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_windows_autostart_task_xml, clean_windows_exe_path,
-        extract_windows_run_exe_from_command, extract_windows_run_exe_path, is_autostart_launch,
-        is_windows_startup_approved, is_windows_startup_approved_bytes, should_start_minimized,
+        build_windows_autostart_task_xml, classify_autostart_last_result, clean_windows_exe_path,
+        extract_windows_run_exe_from_command, extract_windows_run_exe_path,
+        find_runasadmin_conflict, is_autostart_launch, is_windows_startup_approved,
+        is_windows_startup_approved_bytes, parse_appcompat_has_runasadmin,
+        parse_schtasks_last_result, should_start_minimized,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1713,5 +2046,72 @@ mod tests {
                 "<WorkingDirectory>C:\\Program Files\\Tachyon &amp; Co</WorkingDirectory>"
             )
         );
+    }
+
+    #[test]
+    fn appcompat_runasadmin_parser_matches_tokens_and_paths() {
+        assert!(parse_appcompat_has_runasadmin("~ RUNASADMIN"));
+        assert!(parse_appcompat_has_runasadmin("RUNASADMIN"));
+        assert!(parse_appcompat_has_runasadmin("~ runasadmin HIGHDPIAWARE"));
+        assert!(parse_appcompat_has_runasadmin("~RUNASADMIN"));
+        assert!(!parse_appcompat_has_runasadmin("WIN8RTM HIGHDPIAWARE"));
+        assert!(!parse_appcompat_has_runasadmin("RUNASADMIN_EXTRA"));
+        assert!(!parse_appcompat_has_runasadmin(""));
+
+        let candidates = vec![r"C:\Program Files\Tachyon\Tachyon.exe".to_string()];
+        let entries = vec![
+            (r"C:\Other\App.exe".to_string(), "~ RUNASADMIN".to_string()),
+            (
+                r"\\?\c:/program files/tachyon/tachyon.exe".to_string(),
+                "~ RUNASADMIN HIGHDPIAWARE".to_string(),
+            ),
+        ];
+        assert_eq!(
+            find_runasadmin_conflict(&candidates, &entries).as_deref(),
+            Some(r"c:\program files\tachyon\tachyon.exe")
+        );
+        assert_eq!(
+            find_runasadmin_conflict(
+                &candidates,
+                &[(
+                    r"C:\Program Files\Tachyon\Tachyon.exe".to_string(),
+                    "HIGHDPIAWARE".to_string()
+                )]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn schtasks_last_result_parser_and_classifier_handle_en_ru_and_formats() {
+        let en_zero = "TaskName: \\TachyonAutostart\r\nLast Result:                          0\r\n";
+        assert_eq!(parse_schtasks_last_result(en_zero), Some(0));
+
+        let en_signed = "Last Result:                          -2147024156\r\n";
+        assert_eq!(parse_schtasks_last_result(en_signed), Some(0x8007_02E4));
+
+        let en_unsigned = "Last Result:                          2147943140\r\n";
+        assert_eq!(parse_schtasks_last_result(en_unsigned), Some(0x8007_02E4));
+
+        let en_hex = "Last Result:                          0x800702E4\r\n";
+        assert_eq!(parse_schtasks_last_result(en_hex), Some(0x8007_02E4));
+
+        let ru_signed = "Имя задачи: \\TachyonAutostart\r\nПоследний результат:                  -2147024156\r\n";
+        assert_eq!(parse_schtasks_last_result(ru_signed), Some(0x8007_02E4));
+
+        let ru_hex = "Последний результат:                  0x800702e4\r\n";
+        assert_eq!(parse_schtasks_last_result(ru_hex), Some(0x8007_02E4));
+
+        let ru_not_run = "Последний результат:                  267011\r\n";
+        assert_eq!(parse_schtasks_last_result(ru_not_run), Some(0x0004_1303));
+
+        assert_eq!(parse_schtasks_last_result("Last Result: N/A\r\n"), None);
+
+        assert!(!classify_autostart_last_result(0));
+        assert!(!classify_autostart_last_result(0x0004_1300));
+        assert!(!classify_autostart_last_result(0x0004_1301));
+        assert!(!classify_autostart_last_result(0x0004_1303));
+        assert!(classify_autostart_last_result(0x8007_02E4));
+        assert!(classify_autostart_last_result(1));
     }
 }

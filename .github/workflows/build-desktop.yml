@@ -312,6 +312,10 @@ jobs:
         with:
           workspaces: tachyon-desktop/desktop-rs -> target
 
+      - name: Run macOS unit tests
+        working-directory: tachyon-desktop/desktop-rs
+        run: cargo test --bin tachyon
+
       - name: Package macOS (.app, .dmg & universal binary)
         working-directory: tachyon-desktop
         env:
