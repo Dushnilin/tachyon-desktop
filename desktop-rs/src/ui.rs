@@ -69,6 +69,7 @@ pub enum ModalKind {
     CommandPalette,
     QrExport,
     AddOpenConnect,
+    TelegramEnroll,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,6 +368,28 @@ pub struct TachyonApp {
     pub autostart_diag_slot: Arc<Mutex<Option<crate::AutostartDiagnostic>>>,
     pub node_group_filter: String,
     pub sub_add_group_id: Option<String>,
+    pub enroll_store: crate::device_enroll::DeviceEnrollStore,
+    pub enroll_panel_url_input: Entity<InputState>,
+    pub enroll_device_name_input: Entity<InputState>,
+    pub enroll_panel_url_value: String,
+    pub enroll_invite_token: String,
+    pub enroll_bot_username: String,
+    pub enroll_pinned_pub_key: String,
+    pub enroll_pinned_fp: String,
+    pub enroll_delivery_mode: String,
+    pub enroll_busy: bool,
+    pub enroll_sync_busy: bool,
+    pub enroll_active_request_id: String,
+    pub enroll_active_nonce_b64: String,
+    pub enroll_active_user_code: String,
+    pub enroll_active_tg_link: String,
+    pub enroll_active_status: String,
+    pub enroll_active_expires_at: i64,
+    pub enroll_offline_req_uri: String,
+    pub enroll_offline_ack_uri: String,
+    pub enroll_status_msg: String,
+    pub enroll_last_poll: Instant,
+    pub enroll_last_auto_sync: Instant,
     #[cfg(target_os = "macos")]
     pub macos_helper_installed: bool,
     #[cfg(target_os = "macos")]
@@ -654,6 +677,39 @@ impl TachyonApp {
             if !adblock_rules_initial.is_empty() {
                 st.set_value(adblock_rules_initial, window, cx);
             }
+            st
+        });
+
+        let enroll_store = crate::device_enroll::load_device_enroll_store();
+        let enroll_panel_init = enroll_store
+            .session
+            .as_ref()
+            .map(|s| s.panel_url.clone())
+            .unwrap_or_default();
+        let enroll_dev_name_init = enroll_store
+            .session
+            .as_ref()
+            .map(|s| s.device_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(crate::device_enroll::default_device_name);
+        let enroll_panel_url_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(if is_en {
+                "https://panel.example.com or tachyon://invite/..."
+            } else {
+                "https://panel.example.com или tachyon://invite/..."
+            });
+            if !enroll_panel_init.is_empty() {
+                st.set_value(enroll_panel_init.clone(), window, cx);
+            }
+            st
+        });
+        let enroll_device_name_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(if is_en {
+                "Device name"
+            } else {
+                "Имя устройства"
+            });
+            st.set_value(enroll_dev_name_init, window, cx);
             st
         });
 
@@ -1058,6 +1114,45 @@ impl TachyonApp {
             },
         ));
 
+        subs.push(cx.subscribe_in(
+            &enroll_panel_url_input,
+            window,
+            |this, st, event, _, cx| match event {
+                InputEvent::Change => {
+                    this.enroll_panel_url_value = st.read(cx).value().trim().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.enroll_panel_url_value = st.read(cx).value().trim().to_string();
+                    this.start_telegram_enrollment_action(cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+
+        let enroll_init_bot = enroll_store
+            .session
+            .as_ref()
+            .map(|s| s.bot_username.clone())
+            .unwrap_or_default();
+        let enroll_init_pub = enroll_store
+            .session
+            .as_ref()
+            .map(|s| s.panel_pub_key.clone())
+            .unwrap_or_default();
+        let enroll_init_fp = enroll_store
+            .session
+            .as_ref()
+            .map(|s| s.panel_fp.clone())
+            .unwrap_or_default();
+        let enroll_init_mode = enroll_store
+            .session
+            .as_ref()
+            .map(|s| s.delivery_mode.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| crate::device_enroll::DELIVERY_HTTPS_TG_FALLBACK.to_string());
+
         let mut app = Self {
             state,
             tab: Tab::Tunnel,
@@ -1236,6 +1331,28 @@ impl TachyonApp {
             autostart_diag_slot: autostart_diag_slot.clone(),
             node_group_filter: "all".to_string(),
             sub_add_group_id: None,
+            enroll_store,
+            enroll_panel_url_input,
+            enroll_device_name_input,
+            enroll_panel_url_value: enroll_panel_init,
+            enroll_invite_token: String::new(),
+            enroll_bot_username: enroll_init_bot,
+            enroll_pinned_pub_key: enroll_init_pub,
+            enroll_pinned_fp: enroll_init_fp,
+            enroll_delivery_mode: enroll_init_mode,
+            enroll_busy: false,
+            enroll_sync_busy: false,
+            enroll_active_request_id: String::new(),
+            enroll_active_nonce_b64: String::new(),
+            enroll_active_user_code: String::new(),
+            enroll_active_tg_link: String::new(),
+            enroll_active_status: String::new(),
+            enroll_active_expires_at: 0,
+            enroll_offline_req_uri: String::new(),
+            enroll_offline_ack_uri: String::new(),
+            enroll_status_msg: String::new(),
+            enroll_last_poll: Instant::now(),
+            enroll_last_auto_sync: Instant::now(),
             #[cfg(target_os = "macos")]
             macos_helper_installed: macos_helper_init,
             #[cfg(target_os = "macos")]
@@ -1275,6 +1392,17 @@ impl TachyonApp {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 v_upd.check_github_update_channel(true, &upd_ch).await;
             });
+            if app.enroll_store.session.as_ref().is_some_and(|s| {
+                !s.device_id.is_empty()
+                    && crate::device_enroll::normalize_delivery_mode(&s.delivery_mode)
+                        != crate::device_enroll::DELIVERY_TG_ONLY
+            }) {
+                let v_enr = app.vpn.clone();
+                app.rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    v_enr.sync_enrolled_device_profile(false).await;
+                });
+            }
         } else if app.vpn_status == "connected" {
             app.refresh_exit_info();
         }
@@ -2291,23 +2419,31 @@ impl TachyonApp {
                 self.handle_windows_service_event(ws);
             } else if let Some(raw_items) = msg.strip_prefix("conf:import-items:") {
                 if let Ok(items) = serde_json::from_str::<Vec<(String, String)>>(raw_items) {
-                    let count = items.len();
-                    let v = self.vpn.clone();
-                    self.rt.spawn(async move {
-                        for (stem, content) in items {
-                            let trimmed = content.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let payload = if !stem.trim().is_empty() {
-                                json!({ "url": trimmed, "handle": stem.trim() }).to_string()
-                            } else {
-                                trimmed.to_string()
-                            };
-                            v.import_subscription(payload).await;
+                    let mut sub_items: Vec<(String, String)> = Vec::new();
+                    for (stem, content) in items {
+                        let trimmed = content.trim();
+                        if trimmed.is_empty() {
+                            continue;
                         }
-                    });
+                        if crate::device_enroll::is_encrypted_bundle_json(trimmed) {
+                            self.import_encrypted_bundle_str(trimmed);
+                        } else {
+                            sub_items.push((stem, trimmed.to_string()));
+                        }
+                    }
+                    let count = sub_items.len();
                     if count > 0 {
+                        let v = self.vpn.clone();
+                        self.rt.spawn(async move {
+                            for (stem, trimmed) in sub_items {
+                                let payload = if !stem.trim().is_empty() {
+                                    json!({ "url": trimmed, "handle": stem.trim() }).to_string()
+                                } else {
+                                    trimmed
+                                };
+                                v.import_subscription(payload).await;
+                            }
+                        });
                         self.show_toast(if self.is_en() {
                             format!("Importing configuration files: {count}...")
                         } else {
@@ -3123,6 +3259,24 @@ impl TachyonApp {
         let trimmed = raw_input.trim();
         if trimmed.is_empty() {
             return;
+        }
+        if crate::device_enroll::is_invite_or_enroll_uri(trimmed) {
+            self.handle_invite_or_enroll_uri(trimmed);
+            return;
+        }
+        if crate::device_enroll::is_encrypted_bundle_json(trimmed) {
+            self.import_encrypted_bundle_str(trimmed);
+            return;
+        }
+        if trimmed.to_ascii_lowercase().ends_with(".tachyon-bundle") {
+            let path = std::path::Path::new(trimmed);
+            if path.is_file() {
+                match fs::read_to_string(path) {
+                    Ok(content) => self.import_encrypted_bundle_str(&content),
+                    Err(e) => self.show_error_toast(format!("Ошибка чтения файла: {e}")),
+                }
+                return;
+            }
         }
         if trimmed.starts_with("tachyon://ticket/") || trimmed.starts_with("tachyon://ticket?") {
             match crate::backup::decode_transfer_ticket(trimmed) {
@@ -10188,6 +10342,34 @@ impl TachyonApp {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.accent)
                                                     .child("+ OpenConnect / GlobalProtect"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-telegram-enroll")
+                                            .h(px(28.0))
+                                            .px(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.accent_bg)
+                                            .border_1()
+                                            .border_color(t.accent_border)
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_telegram_enroll_modal(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent)
+                                                    .child(self.tr(
+                                                        "Подключить через Telegram",
+                                                        "Connect via Telegram",
+                                                    )),
                                             ),
                                     ),
                             ),
@@ -18268,6 +18450,7 @@ impl TachyonApp {
             ModalKind::NodePicker => Some(self.render_node_picker_modal(m, t, modal_max_h, cx)),
             ModalKind::RenameNode => Some(self.render_rename_node_modal(m, t, cx)),
             ModalKind::AddOpenConnect => Some(self.render_openconnect_quick_modal(m, t, modal_max_h, cx)),
+            ModalKind::TelegramEnroll => Some(self.render_telegram_enroll_modal(m, t, modal_max_h, cx)),
             ModalKind::Subscriptions => Some(
                 div()
                     .id("modal-backdrop-subs")
@@ -18595,6 +18778,114 @@ impl TachyonApp {
                                         )
                                     }),
                             )
+                            .child({
+                                let dev_summary = self
+                                    .enroll_store
+                                    .session
+                                    .as_ref()
+                                    .filter(|s| !s.device_id.is_empty())
+                                    .map(|s| {
+                                        let mode_lbl = crate::device_enroll::delivery_mode_label(
+                                            &s.delivery_mode,
+                                            self.is_en(),
+                                        );
+                                        format!("v{} · {}", s.installed_version, mode_lbl)
+                                    });
+                                let can_sync = self.enroll_store.session.as_ref().is_some_and(|s| {
+                                    !s.device_id.is_empty()
+                                        && crate::device_enroll::normalize_delivery_mode(
+                                            &s.delivery_mode,
+                                        ) != crate::device_enroll::DELIVERY_TG_ONLY
+                                });
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .p(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(t.bg_elev)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(t.text)
+                                                    .child(self.tr(
+                                                        "Подключить через Telegram",
+                                                        "Connect via Telegram",
+                                                    )),
+                                            )
+                                            .when_some(dev_summary, |el, sum| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_dim)
+                                                        .child(sum),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(can_sync, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("btn-subs-tg-sync-now")
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_soft)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.trigger_enrolled_profile_sync(true, Some(cx));
+                                                        }))
+                                                        .child(if self.enroll_sync_busy {
+                                                            self.tr("Синхр...", "Syncing...")
+                                                        } else {
+                                                            self.tr("Обновить сейчас", "Update Now")
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("btn-subs-open-tg-enroll")
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.accent_bg)
+                                                    .border_1()
+                                                    .border_color(t.accent_border)
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.accent)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_telegram_enroll_modal(window, cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr(
+                                                        "Привязка и офлайн-файлы",
+                                                        "Pairing & Offline Files",
+                                                    )),
+                                            ),
+                                    )
+                            })
                             .child(
                                 div()
                                     .id("subs-modal-scroll")
@@ -19588,7 +19879,7 @@ fn pick_conf_files_native() -> Vec<PathBuf> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ps = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Tachyon Profiles (*.conf;*.ovpn;*.json;*.txt)|*.conf;*.ovpn;*.json;*.txt|All files (*.*)|*.*'; $d.Multiselect = $true; $d.RestoreDirectory = $true; if ($d.ShowDialog() -eq 'OK') { foreach ($f in $d.FileNames) { [Console]::WriteLine('B64:' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($f))) } }"#;
+        let ps = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Tachyon Profiles (*.conf;*.ovpn;*.json;*.txt;*.tachyon-bundle;*.tachyon-req)|*.conf;*.ovpn;*.json;*.txt;*.tachyon-bundle;*.tachyon-req|All files (*.*)|*.*'; $d.Multiselect = $true; $d.RestoreDirectory = $true; if ($d.ShowDialog() -eq 'OK') { foreach ($f in $d.FileNames) { [Console]::WriteLine('B64:' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($f))) } }"#;
         if let Ok(out) = Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", ps])
             .creation_flags(CREATE_NO_WINDOW)
@@ -19601,7 +19892,13 @@ fn pick_conf_files_native() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(out) = Command::new("zenity")
-            .args(["--file-selection", "--multiple", "--separator=\n"])
+            .args([
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--file-filter=Tachyon | *.conf *.ovpn *.json *.txt *.tachyon-bundle *.tachyon-req",
+                "--file-filter=All files | *",
+            ])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout);

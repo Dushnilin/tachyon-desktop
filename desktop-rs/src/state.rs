@@ -1427,6 +1427,188 @@ impl PersistedState {
         self.save_to_path(&Self::state_file_path());
     }
 
+    /// Atomically applies validated device-profile servers into `PersistedState`
+    /// without storing any enrollment keys or access tokens in `state.json`.
+    pub fn apply_enrolled_device_profile(
+        &mut self,
+        sub_id: &str,
+        handle: &str,
+        device_id: &str,
+        servers_json: &[serde_json::Value],
+        expire_unix: u64,
+    ) -> Result<(usize, bool), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_DEV_NODE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        if servers_json.is_empty() {
+            return Err("Профиль устройства не содержит узлов".to_string());
+        }
+
+        let clean_sub = sub_id.trim();
+        let clean_dev = device_id.trim();
+        let local_sub_id = if !clean_sub.is_empty() {
+            format!("devsub_{clean_sub}")
+        } else if !clean_dev.is_empty() {
+            format!("devsub_{clean_dev}")
+        } else {
+            "devsub_default".to_string()
+        };
+        let dev_sub_url = format!("tachyon-device://{clean_dev}/{clean_sub}");
+        let display_handle = if handle.trim().is_empty() {
+            "Telegram-подписка".to_string()
+        } else {
+            handle.trim().to_string()
+        };
+
+        let mut new_nodes: Vec<ServerNode> = Vec::with_capacity(servers_json.len());
+        let mut old_sub_nodes: Vec<(String, String, String, Option<String>)> = Vec::new();
+        for s in &self.servers {
+            if s.sub_id.as_deref() == Some(local_sub_id.as_str()) {
+                old_sub_nodes.push((
+                    s.vless.clone(),
+                    s.name.clone(),
+                    s.id.clone(),
+                    s.group_id.clone(),
+                ));
+            }
+        }
+        let existing_sub_group_id = self
+            .subscriptions
+            .iter()
+            .find(|s| s.id == local_sub_id)
+            .and_then(|s| s.group_id.clone());
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        for item in servers_json {
+            let Some(vless) = item.get("vless").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if vless.trim().is_empty() {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Узел")
+                .to_string();
+            let country = item
+                .get("country")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("auto")
+                .to_string();
+            let is_balancer = item
+                .get("isBalancer")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let balancer_mode = item
+                .get("balancerMode")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let member_count = item
+                .get("memberCount")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as usize);
+
+            let reused = old_sub_nodes
+                .iter()
+                .position(|(old_v, _, _, _)| old_v == vless)
+                .or_else(|| {
+                    old_sub_nodes
+                        .iter()
+                        .position(|(_, old_n, _, _)| old_n == &name)
+                })
+                .map(|idx| old_sub_nodes.swap_remove(idx));
+
+            let (id, group_id) = match reused {
+                Some((_, _, old_id, old_gid)) => (old_id, old_gid.or_else(|| existing_sub_group_id.clone())),
+                None => {
+                    let seq = NEXT_DEV_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    (
+                        format!("node-{now_secs:x}-{seq}"),
+                        existing_sub_group_id.clone(),
+                    )
+                }
+            };
+
+            new_nodes.push(ServerNode {
+                id,
+                name,
+                country,
+                vless: vless.to_string(),
+                sub_id: Some(local_sub_id.clone()),
+                group_id,
+                is_balancer,
+                balancer_mode,
+                member_count,
+                ping_ms: None,
+                ping_at: None,
+                alive: None,
+            });
+        }
+
+        if new_nodes.is_empty() {
+            return Err("Ни один узел профиля устройства не удалось подготовить".to_string());
+        }
+
+        let first_added_id = new_nodes[0].id.clone();
+        let imported_count = new_nodes.len();
+        let prev_active = self.active_id.clone();
+
+        self.servers
+            .retain(|s| s.sub_id.as_deref() != Some(local_sub_id.as_str()));
+        self.servers.extend(new_nodes);
+
+        let meta = if expire_unix > 0 {
+            Some(SubscriptionMeta {
+                title: display_handle.clone(),
+                expire_unix,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        let updated_lbl = if self.language.eq_ignore_ascii_case("en") {
+            "just now".to_string()
+        } else {
+            "только что".to_string()
+        };
+
+        if let Some(existing) = self.subscriptions.iter_mut().find(|s| s.id == local_sub_id) {
+            existing.url = dev_sub_url;
+            existing.handle = display_handle;
+            existing.count = imported_count;
+            existing.updated_at = updated_lbl;
+            existing.last_updated_unix = now_secs;
+            if meta.is_some() {
+                existing.meta = meta;
+            }
+        } else {
+            self.subscriptions.push(SubscriptionItem {
+                id: local_sub_id,
+                url: dev_sub_url,
+                handle: display_handle,
+                count: imported_count,
+                updated_at: updated_lbl,
+                meta,
+                auto_update_hours: 0,
+                last_updated_unix: now_secs,
+                group_id: existing_sub_group_id,
+            });
+        }
+
+        let active_still_exists = !self.active_id.is_empty()
+            && self.servers.iter().any(|s| s.id == self.active_id);
+        if !active_still_exists {
+            self.active_id = first_added_id;
+        }
+        let active_changed = prev_active != self.active_id || active_still_exists;
+        Ok((imported_count, active_changed))
+    }
+
     pub fn active_server(&self) -> Option<&ServerNode> {
         if !self.active_id.is_empty()
             && let Some(s) = self.servers.iter().find(|s| s.id == self.active_id)

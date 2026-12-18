@@ -22,6 +22,15 @@ use crate::backup::{
     list_revisions, load_revision_state,
 };
 use crate::desync_gen::{NamedDesyncProfile, StrategyGeneratorReport, inspect_client_hello_slices};
+use crate::device_enroll::{
+    DELIVERY_HTTPS_TG_FALLBACK, DELIVERY_TG_ONLY, EnrolledPanelSession,
+    TachyonEncryptedBundle, build_offline_enroll_request, build_offline_version_ack,
+    compute_panel_fingerprint, constant_time_eq, delivery_mode_label,
+    extract_nodes_and_routing_from_device_profile, fetch_panel_info, format_user_code,
+    is_invite_or_enroll_uri, load_or_init_keys_and_store, normalize_delivery_mode, now_unix_i64,
+    open_encrypted_bundle, parse_invite_or_enroll_uri, parse_p256_verifying_key_b64,
+    poll_online_enrollment, save_device_enroll_store, start_online_enrollment,
+};
 use crate::network_utils::{MtuScanResult, TwoPhaseDnsBenchReport, detect_current_wifi_ssid};
 use crate::privacy;
 use crate::qr::encode_qr_png;
@@ -31,7 +40,7 @@ use crate::ui::{
     LayoutMetrics, ModalKind, Tab, TachyonApp, gen_unique_id, now_unix_secs, styled_input,
     truncate_str,
 };
-use crate::vpn::{ReloadPlanPreview, app_data_dir, parse_node_uri};
+use crate::vpn::{PROXY_PORT, ReloadPlanPreview, app_data_dir, parse_node_uri};
 
 fn this_has_trusted_ssid(list: &[String], ssid: &str) -> bool {
     list.iter().any(|s| s.eq_ignore_ascii_case(ssid))
@@ -284,6 +293,9 @@ impl TachyonApp {
             let global_h = self.state.vpn_prefs.sub_auto_update_hours;
             let mut due: Vec<(String, String, String)> = Vec::new();
             for sub in &self.state.subscriptions {
+                if sub.url.starts_with("tachyon-device://") {
+                    continue;
+                }
                 let hours = if sub.auto_update_hours > 0 {
                     sub.auto_update_hours
                 } else {
@@ -318,9 +330,363 @@ impl TachyonApp {
                 });
             }
         }
+
+        // 3. Опрос активной онлайн-привязки Telegram (каждые 3 секунды)
+        if !self.enroll_active_request_id.is_empty()
+            && !self.enroll_busy
+            && matches!(self.enroll_active_status.as_str(), "pending" | "awaiting_admin")
+            && self.enroll_last_poll.elapsed() >= Duration::from_secs(3)
+        {
+            let now = now_unix_i64();
+            if self.enroll_active_expires_at > 0 && now >= self.enroll_active_expires_at {
+                self.enroll_active_request_id.clear();
+                self.enroll_active_nonce_b64.clear();
+                self.enroll_active_status = "expired".to_string();
+                self.enroll_status_msg = self
+                    .tr(
+                        "Срок действия кода привязки истёк, начните заново",
+                        "Pairing code expired, please start again",
+                    )
+                    .to_string();
+            } else {
+                self.enroll_last_poll = Instant::now();
+                let panel_url = self.enroll_panel_url_value.trim().to_string();
+                let req_id = self.enroll_active_request_id.clone();
+                let nonce = self.enroll_active_nonce_b64.clone();
+                let keys_opt = self.enroll_store.keys.clone();
+                let eq = self.event_queue.clone();
+                let proxy_port = if self.vpn_status == "connected" {
+                    Some(PROXY_PORT)
+                } else {
+                    None
+                };
+                if let Some(keys) = keys_opt
+                    && !panel_url.is_empty()
+                    && !nonce.is_empty()
+                {
+                    self.rt.spawn(async move {
+                        let res = poll_online_enrollment(
+                            &panel_url, &keys, &req_id, &nonce, proxy_port,
+                        )
+                        .await;
+                        let ev = match res {
+                            Ok(crate::device_enroll::OnlineEnrollPollResult::Pending {
+                                status,
+                                ..
+                            }) => json!({ "ok": true, "status": status }),
+                            Ok(crate::device_enroll::OnlineEnrollPollResult::Completed {
+                                device_id,
+                                sub_id,
+                                access_token,
+                                delivery_mode,
+                                profile_version,
+                                panel_pub_key,
+                                panel_fp,
+                            }) => json!({
+                                "ok": true,
+                                "status": "completed",
+                                "device_id": device_id,
+                                "sub_id": sub_id,
+                                "access_token": access_token,
+                                "delivery_mode": delivery_mode,
+                                "profile_version": profile_version,
+                                "panel_pub_key": panel_pub_key,
+                                "panel_fp": panel_fp,
+                            }),
+                            Err(e) => json!({ "ok": false, "error": e }),
+                        };
+                        if let Ok(mut g) = eq.lock() {
+                            g.push(format!("device:enroll:polled:{ev}"));
+                        }
+                    });
+                }
+            }
+        }
+
+        // 4. Периодическое обновление DPoP-профиля устройства (каждые 15 минут)
+        if self.enroll_last_auto_sync.elapsed() >= Duration::from_secs(900)
+            && !self.enroll_sync_busy
+            && self.enroll_store.session.as_ref().is_some_and(|s| {
+                !s.device_id.is_empty() && normalize_delivery_mode(&s.delivery_mode) != DELIVERY_TG_ONLY
+            })
+        {
+            self.enroll_last_auto_sync = Instant::now();
+            self.trigger_enrolled_profile_sync(false, None);
+        }
     }
 
     pub fn handle_extra_backend_event(&mut self, msg: &str) -> bool {
+        if let Some(raw) = msg.strip_prefix("device:enroll:started:") {
+            self.enroll_busy = false;
+            if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+                if doc.get("ok").and_then(Value::as_bool) == Some(true) {
+                    let req_id = doc.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let code = doc.get("user_code").and_then(Value::as_str).unwrap_or("").to_string();
+                    let nonce = doc.get("nonce_b64").and_then(Value::as_str).unwrap_or("").to_string();
+                    let status = doc.get("status").and_then(Value::as_str).unwrap_or("pending").to_string();
+                    let expires_at = doc.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
+                    let tg_link = doc.get("deep_link_tg").and_then(Value::as_str).unwrap_or("").to_string();
+                    let panel_fp = doc.get("panel_fp").and_then(Value::as_str).unwrap_or("").to_string();
+                    let panel_pub = doc.get("panel_pub_key").and_then(Value::as_str).unwrap_or("").to_string();
+                    let bot_u = doc.get("bot_username").and_then(Value::as_str).unwrap_or("").to_string();
+                    let p_url = doc.get("panel_url").and_then(Value::as_str).unwrap_or("").to_string();
+
+                    if !panel_pub.is_empty() && !panel_fp.is_empty() {
+                        self.enroll_pinned_pub_key = panel_pub;
+                        self.enroll_pinned_fp = panel_fp;
+                    }
+                    if !bot_u.is_empty() {
+                        self.enroll_bot_username = bot_u;
+                    }
+                    if !p_url.is_empty() {
+                        self.enroll_panel_url_value = p_url;
+                    }
+                    self.enroll_active_request_id = req_id;
+                    self.enroll_active_nonce_b64 = nonce;
+                    self.enroll_active_user_code = code;
+                    self.enroll_active_tg_link = tg_link;
+                    self.enroll_active_status = status;
+                    self.enroll_active_expires_at = expires_at;
+                    self.enroll_last_poll = Instant::now();
+                    self.enroll_status_msg = self
+                        .tr(
+                            "Подтвердите привязку в Telegram-боте с помощью кода ниже",
+                            "Confirm pairing in Telegram bot using the code below",
+                        )
+                        .to_string();
+                } else {
+                    let err = doc
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Ошибка запуска привязки");
+                    self.enroll_status_msg = err.to_string();
+                    self.show_error_toast(err.to_string());
+                }
+            }
+            return true;
+        }
+        if let Some(raw) = msg.strip_prefix("device:enroll:polled:") {
+            if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+                if doc.get("ok").and_then(Value::as_bool) != Some(true) {
+                    let err = doc
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Ошибка проверки привязки");
+                    self.enroll_active_request_id.clear();
+                    self.enroll_active_nonce_b64.clear();
+                    self.enroll_active_status = "error".to_string();
+                    self.enroll_status_msg = err.to_string();
+                    self.show_error_toast(err.to_string());
+                    return true;
+                }
+                let status = doc.get("status").and_then(Value::as_str).unwrap_or("pending");
+                self.enroll_active_status = status.to_string();
+                if status == "awaiting_admin" {
+                    self.enroll_status_msg = self
+                        .tr(
+                            "Ожидается подтверждение администратором панели",
+                            "Waiting for panel administrator approval",
+                        )
+                        .to_string();
+                } else if status == "completed" {
+                    let device_id = doc.get("device_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let sub_id = doc.get("sub_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let access_token = doc.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
+                    let delivery_mode = normalize_delivery_mode(
+                        doc.get("delivery_mode").and_then(Value::as_str).unwrap_or(DELIVERY_HTTPS_TG_FALLBACK),
+                    )
+                    .to_string();
+                    let resp_pub = doc.get("panel_pub_key").and_then(Value::as_str).unwrap_or("").trim();
+                    let resp_fp = doc.get("panel_fp").and_then(Value::as_str).unwrap_or("").trim();
+
+                    // Verify against pinned panel key if already pinned, or validate self-consistency.
+                    let trust_ok = if !self.enroll_pinned_fp.is_empty() && !resp_fp.is_empty() {
+                        constant_time_eq(&self.enroll_pinned_fp, resp_fp)
+                    } else {
+                        true
+                    };
+                    if !trust_ok {
+                        self.enroll_active_request_id.clear();
+                        self.enroll_active_nonce_b64.clear();
+                        let msg = self
+                            .tr(
+                                "Отпечаток панели в ответе не совпадает с доверенным",
+                                "Panel fingerprint mismatch in enrollment response",
+                            )
+                            .to_string();
+                        self.enroll_status_msg = msg.clone();
+                        self.show_error_toast(msg);
+                        return true;
+                    }
+                    let final_pub = if !self.enroll_pinned_pub_key.is_empty() {
+                        self.enroll_pinned_pub_key.clone()
+                    } else {
+                        resp_pub.to_string()
+                    };
+                    let final_fp = if !self.enroll_pinned_fp.is_empty() {
+                        self.enroll_pinned_fp.clone()
+                    } else if !final_pub.is_empty() {
+                        parse_p256_verifying_key_b64(&final_pub)
+                            .map(|(_, der)| compute_panel_fingerprint(&der).1)
+                            .unwrap_or_else(|_| resp_fp.to_string())
+                    } else {
+                        resp_fp.to_string()
+                    };
+
+                    let dev_name = self.enroll_store.session.as_ref().map(|s| s.device_name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(crate::device_enroll::default_device_name);
+                    let session = EnrolledPanelSession {
+                        panel_url: self.enroll_panel_url_value.trim().trim_end_matches('/').to_string(),
+                        panel_pub_key: final_pub,
+                        panel_fp: final_fp,
+                        bot_username: self.enroll_bot_username.clone(),
+                        device_id,
+                        sub_id,
+                        device_name: dev_name,
+                        delivery_mode: delivery_mode.clone(),
+                        access_token,
+                        installed_version: 0,
+                        last_sync_at: now_unix_i64(),
+                        last_sync_channel: "https".to_string(),
+                        last_error: String::new(),
+                        pending_offline_nonce: String::new(),
+                    };
+                    self.enroll_store.session = Some(session);
+                    if let Err(e) = save_device_enroll_store(&self.enroll_store) {
+                        self.show_error_toast(e);
+                    }
+                    self.enroll_delivery_mode = delivery_mode;
+                    self.enroll_active_request_id.clear();
+                    self.enroll_active_nonce_b64.clear();
+                    self.enroll_active_user_code.clear();
+                    self.enroll_active_tg_link.clear();
+                    self.enroll_invite_token.clear();
+                    self.enroll_status_msg = self
+                        .tr(
+                            "Устройство привязано, загрузка профиля...",
+                            "Device paired, fetching profile...",
+                        )
+                        .to_string();
+                    self.show_toast(self.enroll_status_msg.clone());
+                    self.trigger_enrolled_profile_sync(true, None);
+                }
+            }
+            return true;
+        }
+        if let Some(raw) = msg.strip_prefix("device:sync:result:") {
+            self.enroll_sync_busy = false;
+            self.enroll_store = crate::device_enroll::load_device_enroll_store();
+            if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+                let manual = doc.get("manual").and_then(Value::as_bool).unwrap_or(false);
+                if doc.get("ok").and_then(Value::as_bool) == Some(true) {
+                    let ver = doc.get("version").and_then(Value::as_u64).unwrap_or(0);
+                    let msg = if self.is_en() {
+                        format!("Profile is up to date (v{ver})")
+                    } else {
+                        format!("Профиль актуален (v{ver})")
+                    };
+                    self.enroll_status_msg = msg.clone();
+                    if manual {
+                        self.show_toast(msg);
+                    }
+                } else {
+                    let err = doc
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Ошибка синхронизации профиля");
+                    self.enroll_status_msg = err.to_string();
+                    if manual {
+                        self.show_error_toast(err.to_string());
+                    }
+                }
+            }
+            return true;
+        }
+        if let Some(raw) = msg.strip_prefix("device:profile:apply:") {
+            self.enroll_sync_busy = false;
+            if let Ok(doc) = serde_json::from_str::<Value>(raw) {
+                let device_id = doc.get("device_id").and_then(Value::as_str).unwrap_or("");
+                let sub_id = doc.get("sub_id").and_then(Value::as_str).unwrap_or("");
+                let sub_remark = doc.get("sub_remark").and_then(Value::as_str).unwrap_or("");
+                let profile_version = doc.get("profile_version").and_then(Value::as_u64).unwrap_or(1);
+                let delivery_mode = doc.get("delivery_mode").and_then(Value::as_str).unwrap_or(DELIVERY_HTTPS_TG_FALLBACK);
+                let bundle_id = doc.get("bundle_id").and_then(Value::as_str).unwrap_or("");
+                let channel = doc.get("channel").and_then(Value::as_str).unwrap_or("https").to_string();
+                let manual = doc.get("manual").and_then(Value::as_bool).unwrap_or(false);
+                let servers = doc
+                    .get("servers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+
+                match self.state.apply_enrolled_device_profile(
+                    sub_id,
+                    sub_remark,
+                    device_id,
+                    &servers,
+                    0,
+                ) {
+                    Ok((cnt, _)) => {
+                        self.sanitize_draft_custom_rule_action();
+                        self.state.save();
+                        if let Some(ref mut sess) = self.enroll_store.session {
+                            sess.installed_version = profile_version;
+                            sess.delivery_mode = normalize_delivery_mode(delivery_mode).to_string();
+                            sess.last_sync_at = now_unix_i64();
+                            sess.last_sync_channel = channel.clone();
+                            sess.last_error.clear();
+                            if !device_id.is_empty() {
+                                sess.device_id = device_id.to_string();
+                            }
+                            if !sub_id.is_empty() {
+                                sess.sub_id = sub_id.to_string();
+                            }
+                        }
+                        if !bundle_id.is_empty() {
+                            self.enroll_store.last_bundle_id = bundle_id.to_string();
+                        }
+                        if !sub_remark.is_empty() {
+                            self.enroll_store.sub_remark = sub_remark.to_string();
+                        }
+                        let _ = save_device_enroll_store(&self.enroll_store);
+                        if self.vpn_status == "connected" {
+                            self.reconnect_if_active();
+                        } else if cnt > 0 && self.last_auto_ping.elapsed() >= Duration::from_secs(3) {
+                            self.last_auto_ping = Instant::now();
+                            self.ping_all_nodes();
+                        }
+                        let v_ack = self.vpn.clone();
+                        self.rt.spawn(async move {
+                            v_ack.send_device_ack_after_apply(profile_version, channel).await;
+                        });
+                        let ok_msg = if self.is_en() {
+                            format!("Device profile v{profile_version} applied ({cnt} nodes)")
+                        } else {
+                            format!("Профиль устройства v{profile_version} применён (узлов: {cnt})")
+                        };
+                        self.enroll_status_msg = ok_msg.clone();
+                        if manual || cnt > 0 {
+                            self.show_toast(ok_msg);
+                        }
+                    }
+                    Err(e) => {
+                        self.enroll_status_msg = e.clone();
+                        if manual {
+                            self.show_error_toast(e);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if let Some(raw) = msg.strip_prefix("device:bundle:loaded:") {
+            self.import_encrypted_bundle_str(raw);
+            return true;
+        }
+        if let Some(err) = msg.strip_prefix("device:bundle:err:") {
+            self.enroll_status_msg = err.to_string();
+            self.show_error_toast(err.to_string());
+            return true;
+        }
         if let Some(ssid_raw) = msg.strip_prefix("wifi:add:") {
             let ssid = ssid_raw.trim().to_string();
             if !ssid.is_empty()
@@ -3320,6 +3686,1297 @@ impl TachyonApp {
         self.modal = ModalKind::None;
         self.show_toast(self.tr("Узел OpenConnect добавлен", "OpenConnect node added"));
     }
+
+    pub fn open_telegram_enroll_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enroll_store = crate::device_enroll::load_device_enroll_store();
+        if let Some(ref sess) = self.enroll_store.session {
+            if !sess.panel_url.is_empty() && self.enroll_panel_url_value.trim().is_empty() {
+                self.enroll_panel_url_value = sess.panel_url.clone();
+            }
+            if !sess.panel_pub_key.is_empty() && self.enroll_pinned_pub_key.is_empty() {
+                self.enroll_pinned_pub_key = sess.panel_pub_key.clone();
+            }
+            if !sess.panel_fp.is_empty() && self.enroll_pinned_fp.is_empty() {
+                self.enroll_pinned_fp = sess.panel_fp.clone();
+            }
+            if !sess.bot_username.is_empty() && self.enroll_bot_username.is_empty() {
+                self.enroll_bot_username = sess.bot_username.clone();
+            }
+            if !sess.delivery_mode.is_empty() {
+                self.enroll_delivery_mode = sess.delivery_mode.clone();
+            }
+        }
+        let panel_val = self.enroll_panel_url_value.clone();
+        if !panel_val.is_empty() {
+            self.enroll_panel_url_input
+                .update(cx, |s, cx| s.set_value(panel_val, window, cx));
+        }
+        let cur_dev_name = self.enroll_device_name_input.read(cx).value().trim().to_string();
+        if cur_dev_name.is_empty() {
+            let def_name = self
+                .enroll_store
+                .session
+                .as_ref()
+                .map(|s| s.device_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(crate::device_enroll::default_device_name);
+            self.enroll_device_name_input
+                .update(cx, |s, cx| s.set_value(def_name, window, cx));
+        }
+        self.modal = ModalKind::TelegramEnroll;
+    }
+
+    pub fn handle_invite_or_enroll_uri(&mut self, raw: &str) {
+        let parsed = match parse_invite_or_enroll_uri(raw) {
+            Ok(p) => p,
+            Err(e) => {
+                self.show_error_toast(e);
+                return;
+            }
+        };
+        let now = now_unix_i64();
+        if parsed.expires_at > 0 && now >= parsed.expires_at {
+            self.show_error_toast(self.tr(
+                "Срок действия приглашения истёк",
+                "Invite link has expired",
+            ));
+            return;
+        }
+        self.enroll_panel_url_value = parsed.panel_url.clone();
+        self.enroll_bot_username = parsed.bot_username.clone();
+        self.enroll_invite_token = parsed.token.clone();
+        self.enroll_pinned_pub_key = parsed.panel_pub_key.clone();
+        self.enroll_pinned_fp = parsed.panel_fp.clone();
+        self.enroll_delivery_mode = parsed.delivery_mode.clone();
+
+        // Persist pinned panel trust anchor immediately (keeping any existing session intact).
+        let mut store = crate::device_enroll::load_device_enroll_store();
+        let _ = crate::device_enroll::ensure_device_identity_keys(&mut store);
+        if let Some(ref mut sess) = store.session {
+            if sess.device_id.is_empty() || sess.panel_fp == parsed.panel_fp || sess.panel_fp.is_empty() {
+                sess.panel_url = parsed.panel_url.clone();
+                sess.panel_pub_key = parsed.panel_pub_key.clone();
+                sess.panel_fp = parsed.panel_fp.clone();
+                sess.bot_username = parsed.bot_username.clone();
+            }
+        } else {
+            store.session = Some(EnrolledPanelSession {
+                panel_url: parsed.panel_url.clone(),
+                panel_pub_key: parsed.panel_pub_key.clone(),
+                panel_fp: parsed.panel_fp.clone(),
+                bot_username: parsed.bot_username.clone(),
+                device_name: crate::device_enroll::default_device_name(),
+                delivery_mode: parsed.delivery_mode.clone(),
+                ..Default::default()
+            });
+        }
+        let _ = save_device_enroll_store(&store);
+        self.enroll_store = store;
+
+        self.enroll_status_msg = if parsed.delivery_mode == DELIVERY_TG_ONLY {
+            self.tr(
+                "Приглашение принято (режим Только Telegram). Сформируйте офлайн-запрос (.tachyon-req)",
+                "Invite loaded (Telegram only). Export an offline request (.tachyon-req)",
+            )
+            .to_string()
+        } else {
+            self.tr(
+                "Приглашение загружено. Нажмите «Начать привязку»",
+                "Invite loaded. Click Start Pairing",
+            )
+            .to_string()
+        };
+        self.modal = ModalKind::TelegramEnroll;
+        self.show_toast(self.enroll_status_msg.clone());
+    }
+
+    pub fn start_telegram_enrollment_action(&mut self, cx: &mut Context<Self>) {
+        if self.enroll_busy {
+            return;
+        }
+        let raw_panel = {
+            let v = self.enroll_panel_url_input.read(cx).value().trim().to_string();
+            if !v.is_empty() {
+                v
+            } else {
+                self.enroll_panel_url_value.trim().to_string()
+            }
+        };
+        if is_invite_or_enroll_uri(&raw_panel) {
+            self.handle_invite_or_enroll_uri(&raw_panel);
+        } else if !raw_panel.is_empty() {
+            self.enroll_panel_url_value = raw_panel.trim_end_matches('/').to_string();
+        }
+
+        let panel_url = self.enroll_panel_url_value.trim().to_string();
+        if !panel_url.starts_with("https://") && !panel_url.starts_with("http://") {
+            let err = self
+                .tr(
+                    "Укажите адрес панели https://... или вставьте ссылку tachyon://invite/...",
+                    "Enter panel https://... URL or paste tachyon://invite/... link",
+                )
+                .to_string();
+            self.enroll_status_msg = err.clone();
+            self.show_error_toast(err);
+            return;
+        }
+
+        let dev_name = {
+            let v = self.enroll_device_name_input.read(cx).value().trim().to_string();
+            if v.is_empty() {
+                crate::device_enroll::default_device_name()
+            } else {
+                v
+            }
+        };
+
+        let (mut store, keys) = match load_or_init_keys_and_store() {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.show_error_toast(e);
+                return;
+            }
+        };
+        if let Some(ref mut sess) = store.session {
+            sess.device_name = dev_name.clone();
+        } else {
+            store.session = Some(EnrolledPanelSession {
+                panel_url: panel_url.clone(),
+                panel_pub_key: self.enroll_pinned_pub_key.clone(),
+                panel_fp: self.enroll_pinned_fp.clone(),
+                bot_username: self.enroll_bot_username.clone(),
+                device_name: dev_name.clone(),
+                delivery_mode: self.enroll_delivery_mode.clone(),
+                ..Default::default()
+            });
+        }
+        let _ = save_device_enroll_store(&store);
+        self.enroll_store = store;
+
+        let invite_opt = if self.enroll_invite_token.trim().is_empty() {
+            None
+        } else {
+            Some(self.enroll_invite_token.trim().to_string())
+        };
+        let pinned_fp = self.enroll_pinned_fp.clone();
+        let pinned_pub = self.enroll_pinned_pub_key.clone();
+        let mut known_bot = self.enroll_bot_username.clone();
+        let proxy_port = if self.vpn_status == "connected" {
+            Some(PROXY_PORT)
+        } else {
+            None
+        };
+        let eq = self.event_queue.clone();
+
+        self.enroll_busy = true;
+        self.enroll_status_msg = self
+            .tr("Отправка запроса привязки на панель...", "Sending enrollment request to panel...")
+            .to_string();
+
+        self.rt.spawn(async move {
+            let mut out_pub = pinned_pub;
+            let mut out_fp = pinned_fp;
+            if out_pub.is_empty() || out_fp.is_empty() {
+                match fetch_panel_info(&panel_url, proxy_port).await {
+                    Ok(info) => {
+                        out_pub = info.panel_pub_key;
+                        out_fp = info.panel_fp;
+                        if known_bot.is_empty() {
+                            known_bot = info.bot_username;
+                        }
+                    }
+                    Err(e) => {
+                        let ev = json!({ "ok": false, "error": e });
+                        if let Ok(mut g) = eq.lock() {
+                            g.push(format!("device:enroll:started:{ev}"));
+                        }
+                        return;
+                    }
+                }
+            }
+            let res = start_online_enrollment(
+                &panel_url,
+                &keys,
+                &dev_name,
+                invite_opt.as_deref(),
+                proxy_port,
+            )
+            .await;
+            let ev = match res {
+                Ok(started) => {
+                    if !out_fp.is_empty()
+                        && !started.panel_fp.is_empty()
+                        && !constant_time_eq(&out_fp, &started.panel_fp)
+                    {
+                        json!({
+                            "ok": false,
+                            "error": "Отпечаток панели не совпадает с приглашением"
+                        })
+                    } else {
+                        let deep_link = if !started.deep_link_tg.is_empty() {
+                            started.deep_link_tg
+                        } else if !known_bot.is_empty() {
+                            format!(
+                                "https://t.me/{}?start={}",
+                                known_bot.trim_start_matches('@'),
+                                started.request_id
+                            )
+                        } else {
+                            String::new()
+                        };
+                        json!({
+                            "ok": true,
+                            "request_id": started.request_id,
+                            "user_code": started.user_code,
+                            "nonce_b64": started.nonce_b64,
+                            "status": started.status,
+                            "expires_at": started.expires_at,
+                            "deep_link_tg": deep_link,
+                            "panel_fp": if !out_fp.is_empty() { out_fp } else { started.panel_fp },
+                            "panel_pub_key": if !out_pub.is_empty() { out_pub } else { started.panel_pub_key },
+                            "bot_username": known_bot,
+                            "panel_url": panel_url,
+                        })
+                    }
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            if let Ok(mut g) = eq.lock() {
+                g.push(format!("device:enroll:started:{ev}"));
+            }
+        });
+    }
+
+    pub fn export_offline_enroll_request_action(&mut self, cx: &mut Context<Self>) {
+        let dev_name = {
+            let v = self.enroll_device_name_input.read(cx).value().trim().to_string();
+            if v.is_empty() {
+                crate::device_enroll::default_device_name()
+            } else {
+                v
+            }
+        };
+        let (mut store, keys) = match load_or_init_keys_and_store() {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.show_error_toast(e);
+                return;
+            }
+        };
+        let now = now_unix_i64();
+        let built = match build_offline_enroll_request(&keys, &dev_name, now) {
+            Ok(b) => b,
+            Err(e) => {
+                self.show_error_toast(e);
+                return;
+            }
+        };
+
+        if let Some(ref mut sess) = store.session {
+            sess.device_name = dev_name.clone();
+            sess.pending_offline_nonce = built.request.nonce_b64.clone();
+            if !self.enroll_pinned_pub_key.is_empty() {
+                sess.panel_pub_key = self.enroll_pinned_pub_key.clone();
+            }
+            if !self.enroll_pinned_fp.is_empty() {
+                sess.panel_fp = self.enroll_pinned_fp.clone();
+            }
+            if !self.enroll_panel_url_value.is_empty() {
+                sess.panel_url = self.enroll_panel_url_value.trim().trim_end_matches('/').to_string();
+            }
+            if !self.enroll_bot_username.is_empty() {
+                sess.bot_username = self.enroll_bot_username.clone();
+            }
+        } else {
+            store.session = Some(EnrolledPanelSession {
+                panel_url: self.enroll_panel_url_value.trim().trim_end_matches('/').to_string(),
+                panel_pub_key: self.enroll_pinned_pub_key.clone(),
+                panel_fp: self.enroll_pinned_fp.clone(),
+                bot_username: self.enroll_bot_username.clone(),
+                device_name: dev_name,
+                delivery_mode: self.enroll_delivery_mode.clone(),
+                pending_offline_nonce: built.request.nonce_b64.clone(),
+                ..Default::default()
+            });
+        }
+        store.pending_offline_request_id = built.request.request_id.clone();
+        store.pending_offline_user_code = built.request.user_code.clone();
+        if let Err(e) = save_device_enroll_store(&store) {
+            self.show_error_toast(e);
+            return;
+        }
+        self.enroll_store = store;
+
+        let formatted_code = format_user_code(&built.request.user_code);
+        self.enroll_active_user_code = formatted_code.clone();
+        self.enroll_offline_req_uri = built.uri.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(built.uri));
+
+        let req_id = built.request.request_id.clone();
+        let json_text = built.json_text.clone();
+        let eq = self.event_queue.clone();
+        let is_en = self.is_en();
+        std::thread::spawn(move || {
+            let file_name = format!("{req_id}.tachyon-req");
+            if let Some(path) = pick_save_enroll_file_native(&file_name, "tachyon-req") {
+                match std::fs::write(&path, json_text.as_bytes()) {
+                    Ok(()) => {
+                        if let Ok(mut g) = eq.lock() {
+                            let msg = if is_en {
+                                format!("Saved {}", path.display())
+                            } else {
+                                format!("Сохранено: {}", path.display())
+                            };
+                            g.push(format!("toast:{msg}"));
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = eq.lock() {
+                            g.push(format!("device:bundle:err:Ошибка сохранения .tachyon-req: {e}"));
+                        }
+                    }
+                }
+            }
+        });
+
+        self.enroll_status_msg = if self.is_en() {
+            format!("Offline request URI copied (code {formatted_code}). Send it to the Telegram bot")
+        } else {
+            format!("URI офлайн-запроса скопирован (код {formatted_code}). Отправьте файл или ссылку боту")
+        };
+        self.show_toast(self.enroll_status_msg.clone());
+    }
+
+    pub fn import_encrypted_bundle_dialog(&mut self) {
+        let eq = self.event_queue.clone();
+        std::thread::spawn(move || {
+            let Some(path) = pick_bundle_file_native() else {
+                return;
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(content) if !content.trim().is_empty() => {
+                    if let Ok(mut g) = eq.lock() {
+                        g.push(format!("device:bundle:loaded:{}", content.trim()));
+                    }
+                }
+                Ok(_) => {
+                    if let Ok(mut g) = eq.lock() {
+                        g.push("device:bundle:err:Выбран пустой файл .tachyon-bundle".to_string());
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = eq.lock() {
+                        g.push(format!("device:bundle:err:Ошибка чтения файла: {e}"));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn import_encrypted_bundle_str(&mut self, raw: &str) {
+        let bundle: TachyonEncryptedBundle = match serde_json::from_str(raw.trim()) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("Некорректный JSON файла .tachyon-bundle: {e}");
+                self.enroll_status_msg = msg.clone();
+                self.show_error_toast(msg);
+                return;
+            }
+        };
+
+        let mut store = crate::device_enroll::load_device_enroll_store();
+        let Some(keys) = store.keys.clone() else {
+            let msg = self
+                .tr(
+                    "Ключи устройства не инициализированы: сначала создайте запрос или привязку",
+                    "Device keys are not initialized: start enrollment or offline request first",
+                )
+                .to_string();
+            self.enroll_status_msg = msg.clone();
+            self.show_error_toast(msg);
+            return;
+        };
+
+        let pinned_pub = if !self.enroll_pinned_pub_key.trim().is_empty() {
+            self.enroll_pinned_pub_key.clone()
+        } else {
+            store
+                .session
+                .as_ref()
+                .map(|s| s.panel_pub_key.clone())
+                .unwrap_or_default()
+        };
+        let pinned_fp = if !self.enroll_pinned_fp.trim().is_empty() {
+            self.enroll_pinned_fp.clone()
+        } else {
+            store
+                .session
+                .as_ref()
+                .map(|s| s.panel_fp.clone())
+                .unwrap_or_default()
+        };
+
+        let installed_ver = store
+            .session
+            .as_ref()
+            .map(|s| s.installed_version)
+            .unwrap_or(0);
+        let pending_nonce = store
+            .session
+            .as_ref()
+            .map(|s| s.pending_offline_nonce.clone())
+            .unwrap_or_default();
+        let expected_nonce_opt = if bundle.header.kind == "offline_enroll_response" {
+            Some(pending_nonce.as_str())
+        } else {
+            None
+        };
+
+        let now = now_unix_i64();
+        let opened = match open_encrypted_bundle(
+            &bundle,
+            &keys,
+            &pinned_pub,
+            &pinned_fp,
+            installed_ver,
+            expected_nonce_opt,
+            now,
+        ) {
+            Ok(o) => o,
+            Err(reason) => {
+                let msg = reason.message(self.is_en()).to_string();
+                self.enroll_status_msg = msg.clone();
+                self.show_error_toast(msg);
+                return;
+            }
+        };
+
+        let extracted = match extract_nodes_and_routing_from_device_profile(&opened.payload) {
+            Ok(ex) => ex,
+            Err(e) => {
+                self.enroll_status_msg = e.clone();
+                self.show_error_toast(e);
+                return;
+            }
+        };
+
+        let expire_u64 = u64::try_from(opened.header.sub_expires_at.max(0)).unwrap_or(0);
+        let remark = if !opened.header.sub_remark.trim().is_empty() {
+            opened.header.sub_remark.trim().to_string()
+        } else {
+            "Telegram-подписка".to_string()
+        };
+
+        let applied_cnt = match self.state.apply_enrolled_device_profile(
+            &opened.header.sub_id,
+            &remark,
+            &opened.header.device_id,
+            &extracted.servers,
+            expire_u64,
+        ) {
+            Ok((cnt, _)) => cnt,
+            Err(e) => {
+                self.enroll_status_msg = e.clone();
+                self.show_error_toast(e);
+                return;
+            }
+        };
+
+        self.sanitize_draft_custom_rule_action();
+        self.state.save();
+
+        let existing_token = store
+            .session
+            .as_ref()
+            .map(|s| s.access_token.clone())
+            .unwrap_or_default();
+        let existing_url = store
+            .session
+            .as_ref()
+            .map(|s| s.panel_url.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.enroll_panel_url_value.trim().trim_end_matches('/').to_string());
+        let existing_bot = store
+            .session
+            .as_ref()
+            .map(|s| s.bot_username.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.enroll_bot_username.clone());
+
+        let norm_mode = normalize_delivery_mode(&opened.header.delivery_mode).to_string();
+        let session = EnrolledPanelSession {
+            panel_url: existing_url.clone(),
+            panel_pub_key: pinned_pub,
+            panel_fp: pinned_fp,
+            bot_username: existing_bot,
+            device_id: opened.header.device_id.clone(),
+            sub_id: opened.header.sub_id.clone(),
+            device_name: opened.header.device_name.clone(),
+            delivery_mode: norm_mode.clone(),
+            access_token: existing_token,
+            installed_version: opened.header.profile_version,
+            last_sync_at: now,
+            last_sync_channel: "offline_file".to_string(),
+            last_error: String::new(),
+            pending_offline_nonce: String::new(),
+        };
+        store.session = Some(session);
+        store.last_bundle_id = opened.header.bundle_id.clone();
+        store.sub_remark = remark;
+        store.pending_offline_request_id.clear();
+        store.pending_offline_user_code.clear();
+        let _ = save_device_enroll_store(&store);
+        self.enroll_store = store;
+        self.enroll_delivery_mode = norm_mode.clone();
+
+        if let Ok(built_ack) = build_offline_version_ack(
+            &keys,
+            &opened.header.device_id,
+            opened.header.profile_version,
+            &opened.header.bundle_id,
+            now,
+        ) {
+            self.enroll_offline_ack_uri = built_ack.uri;
+        }
+
+        if self.vpn_status == "connected" {
+            self.reconnect_if_active();
+        } else if applied_cnt > 0 {
+            self.ping_all_nodes();
+        }
+
+        if norm_mode != DELIVERY_TG_ONLY && !existing_url.is_empty() {
+            let v_ack = self.vpn.clone();
+            let ver = opened.header.profile_version;
+            self.rt.spawn(async move {
+                v_ack
+                    .send_device_ack_after_apply(ver, "offline_file".to_string())
+                    .await;
+            });
+        }
+
+        let ok_msg = if self.is_en() {
+            format!(
+                "Bundle v{} applied ({applied_cnt} nodes)",
+                opened.header.profile_version
+            )
+        } else {
+            format!(
+                "Файл v{} применён (узлов: {applied_cnt})",
+                opened.header.profile_version
+            )
+        };
+        self.enroll_status_msg = ok_msg.clone();
+        self.show_toast(ok_msg);
+    }
+
+    pub fn copy_offline_ack_action(&mut self, cx: &mut Context<Self>) {
+        let store = crate::device_enroll::load_device_enroll_store();
+        let (Some(keys), Some(sess)) = (store.keys.as_ref(), store.session.as_ref()) else {
+            self.show_error_toast(self.tr("Устройство не привязано", "Device is not enrolled"));
+            return;
+        };
+        if sess.device_id.trim().is_empty() || sess.installed_version == 0 {
+            self.show_error_toast(self.tr(
+                "Нет применённой версии профиля для квитанции",
+                "No applied profile version for receipt",
+            ));
+            return;
+        }
+        let now = now_unix_i64();
+        match build_offline_version_ack(
+            keys,
+            &sess.device_id,
+            sess.installed_version,
+            &store.last_bundle_id,
+            now,
+        ) {
+            Ok(built) => {
+                self.enroll_offline_ack_uri = built.uri.clone();
+                cx.write_to_clipboard(ClipboardItem::new_string(built.uri));
+                self.show_toast(if self.is_en() {
+                    format!("Version receipt v{} copied", sess.installed_version)
+                } else {
+                    format!("Квитанция версии v{} скопирована", sess.installed_version)
+                });
+            }
+            Err(e) => self.show_error_toast(e),
+        }
+    }
+
+    pub fn trigger_enrolled_profile_sync(&mut self, force: bool, cx: Option<&mut Context<Self>>) {
+        if self.enroll_sync_busy {
+            return;
+        }
+        self.enroll_sync_busy = true;
+        if force {
+            self.enroll_status_msg = self
+                .tr("Обновление профиля с панели...", "Refreshing profile from panel...")
+                .to_string();
+        }
+        let v = self.vpn.clone();
+        self.rt.spawn(async move {
+            v.sync_enrolled_device_profile(force).await;
+        });
+        if let Some(cx) = cx {
+            cx.notify();
+        }
+    }
+
+    pub fn reset_device_enrollment_action(&mut self, cx: &mut Context<Self>) {
+        let mut store = crate::device_enroll::load_device_enroll_store();
+        store.session = None;
+        store.last_bundle_id.clear();
+        store.sub_remark.clear();
+        store.pending_offline_request_id.clear();
+        store.pending_offline_user_code.clear();
+        let _ = save_device_enroll_store(&store);
+        self.enroll_store = store;
+        self.enroll_active_request_id.clear();
+        self.enroll_active_nonce_b64.clear();
+        self.enroll_active_user_code.clear();
+        self.enroll_active_tg_link.clear();
+        self.enroll_active_status.clear();
+        self.enroll_invite_token.clear();
+        self.enroll_pinned_pub_key.clear();
+        self.enroll_pinned_fp.clear();
+        self.enroll_offline_req_uri.clear();
+        self.enroll_offline_ack_uri.clear();
+        self.enroll_status_msg = self
+            .tr("Привязка устройства сброшена", "Device enrollment reset")
+            .to_string();
+        self.show_toast(self.enroll_status_msg.clone());
+        cx.notify();
+    }
+
+    pub fn render_telegram_enroll_modal(
+        &self,
+        m: LayoutMetrics,
+        t: Theme,
+        modal_max_h: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let en = self.is_en();
+        let sess_opt = self
+            .enroll_store
+            .session
+            .as_ref()
+            .filter(|s| !s.device_id.is_empty());
+        let delivery_mode = sess_opt
+            .map(|s| normalize_delivery_mode(&s.delivery_mode))
+            .unwrap_or_else(|| normalize_delivery_mode(&self.enroll_delivery_mode));
+        let mode_label = delivery_mode_label(delivery_mode, en);
+        let is_tg_only = delivery_mode == DELIVERY_TG_ONLY;
+        let show_ack_btn = sess_opt.is_some_and(|s| s.installed_version > 0);
+        let fp_disp = if !self.enroll_pinned_fp.is_empty() {
+            self.enroll_pinned_fp.clone()
+        } else {
+            sess_opt.map(|s| s.panel_fp.clone()).unwrap_or_default()
+        };
+
+        div()
+            .id("modal-backdrop-tg-enroll")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .p(px(12.0))
+            .occlude()
+            .bg(gpui::rgba(0x000000A6))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.modal = ModalKind::None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px((m.width - 32.0).clamp(320.0, 560.0)))
+                    .max_h(px(modal_max_h.min(620.0)))
+                    .p(px(16.0))
+                    .rounded(px(14.0))
+                    .bg(t.bg_card)
+                    .border_1()
+                    .border_color(t.border_hi)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child(self.tr(
+                                        "Подключить через Telegram",
+                                        "Connect via Telegram",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-close-tg-enroll")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_elev)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = ModalKind::None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/close.svg")
+                                            .size(px(12.0))
+                                            .text_color(t.text_dim),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("tg-enroll-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .when_some(sess_opt, |el, sess| {
+                                        let dev_disp = if self.state.vpn_prefs.privacy_mode {
+                                            privacy::mask_token(&sess.device_id)
+                                        } else {
+                                            sess.device_id.clone()
+                                        };
+                                        let panel_disp = if self.state.vpn_prefs.privacy_mode {
+                                            privacy::mask_url(&sess.panel_url)
+                                        } else {
+                                            sess.panel_url.clone()
+                                        };
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(t.green_bg)
+                                                .border_1()
+                                                .border_color(t.green_border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(t.green)
+                                                                .child(format!(
+                                                                    "{}: v{} ({mode_label})",
+                                                                    self.tr("Устройство подключено", "Device Enrolled"),
+                                                                    sess.installed_version
+                                                                )),
+                                                        )
+                                                        .when(!is_tg_only, |b| {
+                                                            b.child(
+                                                                div()
+                                                                    .id("btn-tg-sync-now")
+                                                                    .px(px(10.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(t.bg_card)
+                                                                    .border_1()
+                                                                    .border_color(t.green_border)
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(t.text)
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.trigger_enrolled_profile_sync(true, Some(cx));
+                                                                    }))
+                                                                    .child(if self.enroll_sync_busy {
+                                                                        self.tr("Обновление...", "Updating...")
+                                                                    } else {
+                                                                        self.tr("Обновить сейчас", "Update Now")
+                                                                    }),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_soft)
+                                                        .child(format!("ID: {dev_disp} · {}", panel_disp)),
+                                                )
+                                                .when(!sess.last_error.is_empty(), |b| {
+                                                    b.child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(t.red)
+                                                            .child(sess.last_error.clone()),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_dim)
+                                                    .child(self.tr(
+                                                        "Адрес панели или ссылка приглашения (tachyon://invite/...)",
+                                                        "Panel URL or invite link (tachyon://invite/...)",
+                                                    )),
+                                            )
+                                            .child(styled_input(
+                                                &self.enroll_panel_url_input,
+                                                px(32.0),
+                                                11.5,
+                                                t,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(t.text_dim)
+                                                    .child(self.tr("Имя устройства", "Device name")),
+                                            )
+                                            .child(styled_input(
+                                                &self.enroll_device_name_input,
+                                                px(32.0),
+                                                11.5,
+                                                t,
+                                            )),
+                                    )
+                                    .when(!fp_disp.is_empty() || !self.enroll_invite_token.is_empty(), |el| {
+                                        let tok_disp = if self.enroll_invite_token.is_empty() {
+                                            String::new()
+                                        } else if self.state.vpn_prefs.privacy_mode {
+                                            privacy::mask_token(&self.enroll_invite_token)
+                                        } else {
+                                            self.enroll_invite_token.clone()
+                                        };
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(8.0))
+                                                .rounded(px(8.0))
+                                                .bg(t.bg_elev)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .when(!fp_disp.is_empty(), |b| {
+                                                    b.child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(t.text_soft)
+                                                            .child(format!("Panel FP: {fp_disp} · {mode_label}")),
+                                                    )
+                                                })
+                                                .when(!tok_disp.is_empty(), |b| {
+                                                    b.child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(t.accent)
+                                                            .child(format!("Invite: {tok_disp}")),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .id("btn-tg-start-enroll")
+                                                    .px(px(12.0))
+                                                    .h(px(32.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(t.accent)
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(t.on_accent)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_telegram_enrollment_action(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if self.enroll_busy {
+                                                        self.tr("Запуск...", "Starting...")
+                                                    } else {
+                                                        self.tr("Начать привязку", "Start Pairing")
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-tg-offline-req")
+                                                    .px(px(10.0))
+                                                    .h(px(32.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(t.bg_elev)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_soft)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.export_offline_enroll_request_action(cx);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr(
+                                                        "Офлайн-запрос (.tachyon-req)",
+                                                        "Offline Request (.tachyon-req)",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-tg-import-bundle")
+                                                    .px(px(10.0))
+                                                    .h(px(32.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(t.bg_elev)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.accent)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.import_encrypted_bundle_dialog();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr(
+                                                        "Импорт зашифрованного файла (.tachyon-bundle)",
+                                                        "Import Encrypted Bundle (.tachyon-bundle)",
+                                                    )),
+                                            )
+                                            .when(show_ack_btn, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("btn-tg-copy-ack")
+                                                        .px(px(10.0))
+                                                        .h(px(32.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(t.bg_elev)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(11.0))
+                                                        .text_color(t.text_soft)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.copy_offline_ack_action(cx);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(self.tr(
+                                                            "Квитанция версии (.tachyon-ack)",
+                                                            "Version Receipt (.tachyon-ack)",
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .when(!self.enroll_active_user_code.is_empty(), |el| {
+                                        let code = self.enroll_active_user_code.clone();
+                                        let tg_link = self.enroll_active_tg_link.clone();
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(12.0))
+                                                .rounded(px(10.0))
+                                                .bg(t.accent_bg)
+                                                .border_1()
+                                                .border_color(t.accent_border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_soft)
+                                                        .child(self.tr(
+                                                            "Код подтверждения устройства:",
+                                                            "Device verification code:",
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(22.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.accent)
+                                                        .child(code.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .id("btn-tg-copy-code")
+                                                                .px(px(10.0))
+                                                                .py(px(5.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(t.bg_card)
+                                                                .border_1()
+                                                                .border_color(t.border)
+                                                                .cursor_pointer()
+                                                                .text_size(px(11.0))
+                                                                .text_color(t.text)
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                                                    this.show_toast(this.tr("Код скопирован", "Code copied"));
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(self.tr("Копировать код", "Copy Code")),
+                                                        )
+                                                        .when(!tg_link.is_empty(), |b| {
+                                                            let link = tg_link.clone();
+                                                            b.child(
+                                                                div()
+                                                                    .id("btn-tg-open-bot")
+                                                                    .px(px(12.0))
+                                                                    .py(px(5.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(t.accent)
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(t.on_accent)
+                                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                                        open_external_url(&link);
+                                                                        this.show_toast(this.tr(
+                                                                            "Открытие Telegram...",
+                                                                            "Opening Telegram...",
+                                                                        ));
+                                                                    }))
+                                                                    .child(self.tr(
+                                                                        "Открыть Telegram-бот",
+                                                                        "Open Telegram Bot",
+                                                                    )),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                    .when(!self.enroll_status_msg.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.bg_elev)
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_soft)
+                                                .child(self.enroll_status_msg.clone()),
+                                        )
+                                    })
+                                    .when(sess_opt.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .id("btn-tg-reset-enroll")
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.bg_elev)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.red)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.reset_device_enrollment_action(cx);
+                                                        }))
+                                                        .child(self.tr(
+                                                            "Сбросить привязку устройства",
+                                                            "Reset Device Enrollment",
+                                                        )),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn open_external_url(raw_url: &str) {
+    let url = raw_url.trim();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn pick_bundle_file_native() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Tachyon Bundle (*.tachyon-bundle;*.json)|*.tachyon-bundle;*.json|All files (*.*)|*.*'; $d.Multiselect = $false; $d.RestoreDirectory = $true; if ($d.ShowDialog() -eq 'OK') { [Console]::WriteLine($d.FileName) }"#;
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Sta", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(std::path::PathBuf::from(text));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--file-filter=Tachyon Bundle | *.tachyon-bundle *.json",
+                "--file-filter=All files | *",
+            ])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(std::path::PathBuf::from(text));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"POSIX path of (choose file with prompt "Select .tachyon-bundle")"#;
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", script])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(std::path::PathBuf::from(text));
+            }
+        }
+    }
+    None
+}
+
+fn pick_save_enroll_file_native(default_name: &str, ext: &str) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let safe_name = default_name.replace('\'', "");
+        let safe_ext = ext.replace('\'', "");
+        let ps = format!(
+            r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.FileName = '{safe_name}'; $d.Filter = 'Tachyon File (*.{safe_ext})|*.{safe_ext}|All files (*.*)|*.*'; $d.RestoreDirectory = $true; if ($d.ShowDialog() -eq 'OK') {{ [Console]::WriteLine($d.FileName) }}"#
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Sta", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(std::path::PathBuf::from(text));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = ext;
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args(["--file-selection", "--save", "--confirm-overwrite", "--filename", default_name])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(std::path::PathBuf::from(text));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ext;
+        let safe_name = default_name.replace('"', "");
+        let script = format!(r#"POSIX path of (choose file name with prompt "Save" default name "{safe_name}")"#);
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !text.is_empty() {
+                return Some(std::path::PathBuf::from(text));
+            }
+        }
+    }
+    None
 }
 
 fn split_ws_log_repeat_suffix(line: &str) -> (&str, usize) {

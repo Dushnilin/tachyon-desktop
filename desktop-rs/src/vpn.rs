@@ -15145,6 +15145,304 @@ fn friendly_windows_app_name(exe: &str) -> String {
     }
 }
 
+impl VpnManager {
+    pub async fn sync_enrolled_device_profile(&self, force: bool) {
+        let mut store = crate::device_enroll::load_device_enroll_store();
+        let (Some(keys), Some(session)) = (store.keys.clone(), store.session.clone()) else {
+            if force {
+                self.emit(format!(
+                    "device:sync:result:{}",
+                    json!({ "ok": false, "error": "Устройство не привязано", "manual": true })
+                ));
+            }
+            return;
+        };
+
+        if crate::device_enroll::normalize_delivery_mode(&session.delivery_mode)
+            == crate::device_enroll::DELIVERY_TG_ONLY
+        {
+            if force {
+                self.emit(format!(
+                    "device:sync:result:{}",
+                    json!({
+                        "ok": false,
+                        "error": "Режим Только Telegram: импортируйте новый .tachyon-bundle",
+                        "manual": true
+                    })
+                ));
+            }
+            return;
+        }
+
+        let proxy_port = if self.is_running().await {
+            Some(PROXY_PORT)
+        } else {
+            None
+        };
+
+        if session.access_token.trim().is_empty() {
+            if !session.panel_url.trim().is_empty()
+                && !store.last_bundle_id.trim().is_empty()
+                && session.installed_version > 0
+                && session.last_sync_channel != "https"
+            {
+                let now = crate::device_enroll::now_unix_i64();
+                if let Ok(built) = crate::device_enroll::build_offline_version_ack(
+                    &keys,
+                    &session.device_id,
+                    session.installed_version,
+                    &store.last_bundle_id,
+                    now,
+                ) {
+                    match crate::device_enroll::send_offline_ack_http(
+                        &session.panel_url,
+                        &built.ack,
+                        proxy_port,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            if let Some(ref mut s) = store.session {
+                                s.last_sync_at = now;
+                                s.last_sync_channel = "https".to_string();
+                                s.last_error.clear();
+                            }
+                            let _ = crate::device_enroll::save_device_enroll_store(&store);
+                            self.emit(format!(
+                                "device:sync:result:{}",
+                                json!({
+                                    "ok": true,
+                                    "up_to_date": true,
+                                    "version": session.installed_version,
+                                    "manual": force
+                                })
+                            ));
+                            return;
+                        }
+                        Err(e) => {
+                            if let Some(ref mut s) = store.session {
+                                s.last_error = e.clone();
+                            }
+                            let _ = crate::device_enroll::save_device_enroll_store(&store);
+                            if force {
+                                self.emit(format!(
+                                    "device:sync:result:{}",
+                                    json!({ "ok": false, "error": e, "manual": true })
+                                ));
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            if force {
+                self.emit(format!(
+                    "device:sync:result:{}",
+                    json!({
+                        "ok": false,
+                        "error": "Нет токена DPoP; выполните онлайн-привязку или импортируйте .tachyon-bundle",
+                        "manual": true
+                    })
+                ));
+            }
+            return;
+        }
+
+        match crate::device_enroll::fetch_device_profile(&session, &keys, proxy_port).await {
+            Err(err) => {
+                if let Some(ref mut s) = store.session {
+                    s.last_error = err.clone();
+                }
+                let _ = crate::device_enroll::save_device_enroll_store(&store);
+                self.emit(format!(
+                    "device:sync:result:{}",
+                    json!({ "ok": false, "error": err, "manual": force })
+                ));
+            }
+            Ok(crate::device_enroll::FetchDeviceProfileResult::UpToDate) => {
+                let now = crate::device_enroll::now_unix_i64();
+                if session.last_sync_channel != "https" && session.installed_version > 0 {
+                    let vpn_on = self.is_running().await;
+                    let _ = crate::device_enroll::send_device_ack(
+                        &session,
+                        &keys,
+                        session.installed_version,
+                        "applied",
+                        "https",
+                        vpn_on,
+                        proxy_port,
+                    )
+                    .await;
+                }
+                if let Some(ref mut s) = store.session {
+                    s.last_sync_at = now;
+                    s.last_sync_channel = "https".to_string();
+                    s.last_error.clear();
+                }
+                let _ = crate::device_enroll::save_device_enroll_store(&store);
+                self.emit(format!(
+                    "device:sync:result:{}",
+                    json!({
+                        "ok": true,
+                        "up_to_date": true,
+                        "version": session.installed_version,
+                        "manual": force
+                    })
+                ));
+            }
+            Ok(crate::device_enroll::FetchDeviceProfileResult::Profile {
+                profile_version,
+                delivery_mode,
+                bundle_id,
+                sub_remark,
+                payload,
+            }) => {
+                if !force
+                    && session.installed_version > 0
+                    && profile_version <= session.installed_version
+                {
+                    let now = crate::device_enroll::now_unix_i64();
+                    if session.last_sync_channel != "https" {
+                        let vpn_on = self.is_running().await;
+                        let _ = crate::device_enroll::send_device_ack(
+                            &session,
+                            &keys,
+                            session.installed_version,
+                            "applied",
+                            "https",
+                            vpn_on,
+                            proxy_port,
+                        )
+                        .await;
+                        if let Some(ref mut s) = store.session {
+                            s.last_sync_at = now;
+                            s.last_sync_channel = "https".to_string();
+                            s.last_error.clear();
+                        }
+                        let _ = crate::device_enroll::save_device_enroll_store(&store);
+                    }
+                    self.emit(format!(
+                        "device:sync:result:{}",
+                        json!({
+                            "ok": true,
+                            "up_to_date": true,
+                            "version": session.installed_version,
+                            "manual": false
+                        })
+                    ));
+                    return;
+                }
+
+                match crate::device_enroll::extract_nodes_and_routing_from_device_profile(&payload) {
+                    Ok(extracted) => {
+                        let remark = if !sub_remark.is_empty() {
+                            sub_remark
+                        } else if !store.sub_remark.is_empty() {
+                            store.sub_remark.clone()
+                        } else {
+                            "Telegram-подписка".to_string()
+                        };
+                        let ev = json!({
+                            "device_id": if !extracted.device_id.is_empty() { extracted.device_id } else { session.device_id },
+                            "sub_id": if !extracted.sub_id.is_empty() { extracted.sub_id } else { session.sub_id },
+                            "sub_remark": remark,
+                            "profile_version": profile_version,
+                            "delivery_mode": delivery_mode,
+                            "bundle_id": bundle_id,
+                            "channel": "https",
+                            "servers": extracted.servers,
+                            "manual": force,
+                        });
+                        self.emit(format!("device:profile:apply:{ev}"));
+                    }
+                    Err(err) => {
+                        if let Some(ref mut s) = store.session {
+                            s.last_error = err.clone();
+                        }
+                        let _ = crate::device_enroll::save_device_enroll_store(&store);
+                        self.emit(format!(
+                            "device:sync:result:{}",
+                            json!({ "ok": false, "error": err, "manual": force })
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn send_device_ack_after_apply(&self, applied_version: u64, channel: String) {
+        let mut store = crate::device_enroll::load_device_enroll_store();
+        let (Some(keys), Some(session)) = (store.keys.clone(), store.session.clone()) else {
+            return;
+        };
+        if crate::device_enroll::normalize_delivery_mode(&session.delivery_mode)
+            == crate::device_enroll::DELIVERY_TG_ONLY
+        {
+            return;
+        }
+        let proxy_port = if self.is_running().await {
+            Some(PROXY_PORT)
+        } else {
+            None
+        };
+        if session.access_token.trim().is_empty() {
+            if !session.panel_url.trim().is_empty() && !store.last_bundle_id.trim().is_empty() {
+                let now = crate::device_enroll::now_unix_i64();
+                if let Ok(built) = crate::device_enroll::build_offline_version_ack(
+                    &keys,
+                    &session.device_id,
+                    applied_version,
+                    &store.last_bundle_id,
+                    now,
+                ) && crate::device_enroll::send_offline_ack_http(
+                    &session.panel_url,
+                    &built.ack,
+                    proxy_port,
+                )
+                .await
+                .is_ok()
+                {
+                    if let Some(ref mut s) = store.session {
+                        s.last_sync_at = now;
+                        s.last_sync_channel = "https".to_string();
+                        s.last_error.clear();
+                    }
+                    let _ = crate::device_enroll::save_device_enroll_store(&store);
+                }
+            }
+            return;
+        }
+
+        let vpn_on = self.is_running().await;
+        match crate::device_enroll::send_device_ack(
+            &session,
+            &keys,
+            applied_version,
+            "applied",
+            &channel,
+            vpn_on,
+            proxy_port,
+        )
+        .await
+        {
+            Ok(_) => {
+                if let Some(ref mut s) = store.session {
+                    s.last_sync_at = crate::device_enroll::now_unix_i64();
+                    s.last_sync_channel = "https".to_string();
+                    s.last_error.clear();
+                }
+                let _ = crate::device_enroll::save_device_enroll_store(&store);
+            }
+            Err(err) => {
+                if let Some(ref mut s) = store.session {
+                    s.last_error = err;
+                }
+                let _ = crate::device_enroll::save_device_enroll_store(&store);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
