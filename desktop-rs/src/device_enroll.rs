@@ -12,7 +12,9 @@ use flate2::read::GzDecoder;
 use hkdf::Hkdf;
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding};
+use p256::pkcs8::{
+    DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -204,25 +206,35 @@ impl BundleRejectReason {
     pub fn message(&self, is_en: bool) -> &'static str {
         if is_en {
             match self {
-                Self::InvalidFormat => "Unsupported or corrupted bundle format (tachyon-bundle-v1 expected)",
-                Self::UntrustedPanelFingerprint => "Untrusted panel fingerprint or missing pinned panel key",
+                Self::InvalidFormat => {
+                    "Unsupported or corrupted bundle format (tachyon-bundle-v1 expected)"
+                }
+                Self::UntrustedPanelFingerprint => {
+                    "Untrusted panel fingerprint or missing pinned panel key"
+                }
                 Self::InvalidSignature => "Bundle panel signature verification failed",
                 Self::WrongRecipient => "This bundle is encrypted for another device",
                 Self::NonceMismatch => "Offline enrollment nonce mismatch",
                 Self::BundleExpired => "Encrypted bundle file has expired",
-                Self::RollbackRejected => "Rollback rejected: bundle version is not newer than installed",
+                Self::RollbackRejected => {
+                    "Rollback rejected: bundle version is not newer than installed"
+                }
                 Self::DecryptionFailed => "Failed to decrypt bundle payload",
                 Self::CorruptPayload => "Decrypted bundle payload is corrupted",
             }
         } else {
             match self {
                 Self::InvalidFormat => "Некорректный формат файла (ожидался tachyon-bundle-v1)",
-                Self::UntrustedPanelFingerprint => "Отпечаток панели не совпадает с доверенным или не задан",
+                Self::UntrustedPanelFingerprint => {
+                    "Отпечаток панели не совпадает с доверенным или не задан"
+                }
                 Self::InvalidSignature => "Подпись панели не прошла проверку",
                 Self::WrongRecipient => "Этот файл зашифрован для другого устройства",
                 Self::NonceMismatch => "Одноразовый nonce офлайн-ответа не совпадает",
                 Self::BundleExpired => "Срок действия зашифрованного файла истёк",
-                Self::RollbackRejected => "Отклонён откат: версия профиля в файле не новее установленной",
+                Self::RollbackRejected => {
+                    "Отклонён откат: версия профиля в файле не новее установленной"
+                }
                 Self::DecryptionFailed => "Не удалось расшифровать содержимое файла",
                 Self::CorruptPayload => "Повреждена внутренняя структура профиля в файле",
             }
@@ -443,7 +455,10 @@ pub fn parse_x25519_public_key_b64(pub_b64: &str) -> Result<[u8; 32], String> {
         .or_else(|_| B64_STD.decode(pub_b64.trim()))
         .map_err(|e| format!("Некорректная кодировка ключа X25519: {e}"))?;
     if raw.len() != 32 {
-        return Err(format!("Длина ключа X25519 должна быть 32 байта, получено {}", raw.len()));
+        return Err(format!(
+            "Длина ключа X25519 должна быть 32 байта, получено {}",
+            raw.len()
+        ));
     }
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&raw);
@@ -518,7 +533,9 @@ fn validate_device_identity_keys(keys: &DeviceIdentityKeys) -> bool {
     parse_x25519_public_key_b64(&keys.enc_pub_b64).is_ok()
 }
 
-pub fn ensure_device_identity_keys(store: &mut DeviceEnrollStore) -> Result<DeviceIdentityKeys, String> {
+pub fn ensure_device_identity_keys(
+    store: &mut DeviceEnrollStore,
+) -> Result<DeviceIdentityKeys, String> {
     if let Some(ref existing) = store.keys
         && validate_device_identity_keys(existing)
     {
@@ -657,7 +674,8 @@ pub fn load_device_enroll_store_from(path: &Path) -> Result<DeviceEnrollStore, S
     if !path.exists() {
         return Ok(DeviceEnrollStore::default());
     }
-    let raw = fs::read(path).map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
+    let raw =
+        fs::read(path).map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
     if raw.is_empty() {
         return Ok(DeviceEnrollStore::default());
     }
@@ -790,7 +808,9 @@ pub fn parse_invite_or_enroll_uri(raw: &str) -> Result<ParsedInviteOrEnrollUri, 
     {
         ("enroll", r)
     } else {
-        return Err("Ожидалась ссылка формата tachyon://invite/... или tachyon://enroll/...".to_string());
+        return Err(
+            "Ожидалась ссылка формата tachyon://invite/... или tachyon://enroll/...".to_string(),
+        );
     };
 
     let clean_b64 = rest.split(['#', '?']).next().unwrap_or(rest).trim();
@@ -865,7 +885,9 @@ pub fn parse_invite_or_enroll_uri(raw: &str) -> Result<ParsedInviteOrEnrollUri, 
         let (_vk, der) = parse_p256_verifying_key_b64(&panel_pub_key)?;
         let (_kid, computed_fp) = compute_panel_fingerprint(&der);
         if !constant_time_eq(&computed_fp, &panel_fp) {
-            return Err("Отпечаток ключа панели в ссылке не совпадает с открытым ключом".to_string());
+            return Err(
+                "Отпечаток ключа панели в ссылке не совпадает с открытым ключом".to_string(),
+            );
         }
     }
 
@@ -977,7 +999,10 @@ pub fn build_dpop_proof(
     let body_b64 = B64_URL.encode(&body_bytes);
     let signing_input = format!("{hdr_b64}.{body_b64}");
     let sig: Signature = sk.sign(signing_input.as_bytes());
-    Ok(format!("{signing_input}.{}", B64_URL.encode(sig.to_bytes())))
+    Ok(format!(
+        "{signing_input}.{}",
+        B64_URL.encode(sig.to_bytes())
+    ))
 }
 
 pub fn build_offline_enroll_request(
@@ -1050,8 +1075,8 @@ pub fn build_offline_version_ack(
         applied_at,
         sig_b64: B64_URL.encode(sig.to_bytes()),
     };
-    let json_bytes = serde_json::to_vec(&ack)
-        .map_err(|e| format!("Ошибка сериализации квитанции: {e}"))?;
+    let json_bytes =
+        serde_json::to_vec(&ack).map_err(|e| format!("Ошибка сериализации квитанции: {e}"))?;
     let json_text = serde_json::to_string_pretty(&ack)
         .map_err(|e| format!("Ошибка форматирования квитанции: {e}"))?;
     let uri = format!("tachyon://ack/{}", B64_URL.encode(&json_bytes));
@@ -1101,8 +1126,7 @@ pub fn open_encrypted_bundle(
     let (panel_vk, panel_spki_der) = parse_p256_verifying_key_b64(trusted_panel_pub_b64)
         .map_err(|_| BundleRejectReason::UntrustedPanelFingerprint)?;
     let (_kid, computed_fp) = compute_panel_fingerprint(&panel_spki_der);
-    if !constant_time_eq(&computed_fp, exp_fp)
-        || !constant_time_eq(&bundle.header.panel_fp, exp_fp)
+    if !constant_time_eq(&computed_fp, exp_fp) || !constant_time_eq(&bundle.header.panel_fp, exp_fp)
     {
         return Err(BundleRejectReason::UntrustedPanelFingerprint);
     }
@@ -1172,7 +1196,8 @@ pub fn open_encrypted_bundle(
         )
         .map_err(|_| BundleRejectReason::DecryptionFailed)?;
 
-    let mut dec = GzDecoder::new(&compressed[..]).take((MAX_BUNDLE_PLAIN_BYTES as u64).saturating_add(1));
+    let mut dec =
+        GzDecoder::new(&compressed[..]).take((MAX_BUNDLE_PLAIN_BYTES as u64).saturating_add(1));
     let mut plain = Vec::new();
     dec.read_to_end(&mut plain)
         .map_err(|_| BundleRejectReason::CorruptPayload)?;
@@ -1296,7 +1321,9 @@ pub fn extract_nodes_and_routing_from_device_profile(
     }
 
     if servers.is_empty() {
-        return Err("В профиле устройства отсутствуют поддерживаемые или корректные узлы".to_string());
+        return Err(
+            "В профиле устройства отсутствуют поддерживаемые или корректные узлы".to_string(),
+        );
     }
 
     // Validate every generated server entry can be parsed cleanly before mutating app state.
@@ -1305,7 +1332,10 @@ pub fn extract_nodes_and_routing_from_device_profile(
         let Some(vless) = srv.get("vless").and_then(Value::as_str) else {
             continue;
         };
-        let is_bal = srv.get("isBalancer").and_then(Value::as_bool).unwrap_or(false);
+        let is_bal = srv
+            .get("isBalancer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let ok = if is_bal {
             decode_balancer_uri(vless).is_some()
         } else {
@@ -1317,7 +1347,9 @@ pub fn extract_nodes_and_routing_from_device_profile(
     }
 
     if valid_servers.is_empty() {
-        return Err("Ни один узел из профиля устройства не прошёл проверку конфигурации".to_string());
+        return Err(
+            "Ни один узел из профиля устройства не прошёл проверку конфигурации".to_string(),
+        );
     }
 
     Ok(ExtractedDeviceProfile {
@@ -1352,7 +1384,9 @@ async fn panel_http_request(
                 fetch_url(url, method, extra_headers, body, None, timeout)
                     .await
                     .map_err(|second_err| {
-                        format!("Не удалось подключиться к панели ({first_err}; прямо: {second_err})")
+                        format!(
+                            "Не удалось подключиться к панели ({first_err}; прямо: {second_err})"
+                        )
                     })
             } else {
                 Err(format!("Не удалось подключиться к панели: {first_err}"))
@@ -1544,9 +1578,15 @@ pub async fn poll_online_enrollment(
 
     if !(200..=299).contains(&resp.status) {
         return Err(match resp.status {
-            403 => format!("Запрос отклонён или подписка неактивна ({})", extract_http_error(&resp)),
+            403 => format!(
+                "Запрос отклонён или подписка неактивна ({})",
+                extract_http_error(&resp)
+            ),
             404 => "Запрос привязки не найден или уже удалён".to_string(),
-            409 => format!("Привязка уже завершена или достигнут лимит устройств ({})", extract_http_error(&resp)),
+            409 => format!(
+                "Привязка уже завершена или достигнут лимит устройств ({})",
+                extract_http_error(&resp)
+            ),
             410 => "Срок действия кода привязки истёк, начните заново".to_string(),
             429 => "Превышен лимит попыток проверки привязки".to_string(),
             _ => extract_http_error(&resp),
@@ -1693,10 +1733,9 @@ pub async fn fetch_device_profile(
         });
     }
 
-    let profile = val
-        .get("profile")
-        .cloned()
-        .ok_or_else(|| "Ответ /api/device/profile не содержит поля profile или bundle".to_string())?;
+    let profile = val.get("profile").cloned().ok_or_else(|| {
+        "Ответ /api/device/profile не содержит поля profile или bundle".to_string()
+    })?;
     let profile_version = val
         .get("profile_version")
         .and_then(Value::as_u64)
@@ -1783,8 +1822,8 @@ pub async fn send_offline_ack_http(
         return Err("Не задан адрес панели для отправки offline-ack".to_string());
     }
     let url = format!("{base}/api/device/offline-ack");
-    let body = serde_json::to_vec(ack)
-        .map_err(|e| format!("Ошибка сериализации offline-ack: {e}"))?;
+    let body =
+        serde_json::to_vec(ack).map_err(|e| format!("Ошибка сериализации offline-ack: {e}"))?;
     let resp = panel_http_request(
         &url,
         "POST",
@@ -1942,7 +1981,8 @@ mod tests {
 
     #[test]
     fn keygen_and_store_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("tachyon-dev-enroll-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tachyon-dev-enroll-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("device_enroll.dat");
@@ -1990,7 +2030,8 @@ mod tests {
 
         let nonce_b64 = B64_URL.encode([7u8; 24]);
         let pop_start = sign_enroll_pop(&keys, &nonce_b64, "windows", "Workstation").unwrap();
-        let msg_start = canonical_enroll_pop_bytes(&nonce_b64, &keys.enc_pub_b64, "windows", "Workstation");
+        let msg_start =
+            canonical_enroll_pop_bytes(&nonce_b64, &keys.enc_pub_b64, "windows", "Workstation");
         let sig_start = Signature::from_slice(&B64_URL.decode(&pop_start).unwrap()).unwrap();
         vk.verify(&msg_start, &sig_start).unwrap();
 
@@ -2014,7 +2055,10 @@ mod tests {
         assert_eq!(hdr["alg"], json!("ES256"));
         let body: Value = serde_json::from_slice(&B64_URL.decode(parts[1]).unwrap()).unwrap();
         assert_eq!(body["htm"], json!("GET"));
-        assert_eq!(body["htu"], json!("https://panel.example.com/api/device/profile"));
+        assert_eq!(
+            body["htu"],
+            json!("https://panel.example.com/api/device/profile")
+        );
         assert_eq!(
             body["ath"],
             json!(B64_URL.encode(Sha256::digest(b"TACHYON-DEV-V1.pay.sig")))
@@ -2035,7 +2079,8 @@ mod tests {
         assert_eq!(built_ack.ack.v, 1);
         assert_eq!(built_ack.ack.kind, "offline_version_ack");
         let ack_msg = canonical_offline_ack_bytes("dev_0123", 3, "bnd_9999", 1700001030);
-        let ack_sig = Signature::from_slice(&B64_URL.decode(&built_ack.ack.sig_b64).unwrap()).unwrap();
+        let ack_sig =
+            Signature::from_slice(&B64_URL.decode(&built_ack.ack.sig_b64).unwrap()).unwrap();
         vk.verify(&ack_msg, &ack_sig).unwrap();
     }
 
@@ -2136,16 +2181,8 @@ mod tests {
             BundleRejectReason::UntrustedPanelFingerprint
         );
         assert_eq!(
-            open_encrypted_bundle(
-                &bundle,
-                &alice,
-                "",
-                "",
-                0,
-                Some("req_nonce_123"),
-                now + 10,
-            )
-            .unwrap_err(),
+            open_encrypted_bundle(&bundle, &alice, "", "", 0, Some("req_nonce_123"), now + 10,)
+                .unwrap_err(),
             BundleRejectReason::UntrustedPanelFingerprint
         );
 
@@ -2231,17 +2268,21 @@ mod tests {
 
     #[test]
     fn extract_profile_rejects_empty_or_bad_schema() {
-        assert!(extract_nodes_and_routing_from_device_profile(&json!({
-            "schema_version": 1,
-            "uris": ["vless://11111111-1111-4111-8111-111111111111@1.2.3.4:443#N"]
-        }))
-        .is_err());
+        assert!(
+            extract_nodes_and_routing_from_device_profile(&json!({
+                "schema_version": 1,
+                "uris": ["vless://11111111-1111-4111-8111-111111111111@1.2.3.4:443#N"]
+            }))
+            .is_err()
+        );
 
-        assert!(extract_nodes_and_routing_from_device_profile(&json!({
-            "schema_version": 2,
-            "config": {},
-            "uris": []
-        }))
-        .is_err());
+        assert!(
+            extract_nodes_and_routing_from_device_profile(&json!({
+                "schema_version": 2,
+                "config": {},
+                "uris": []
+            }))
+            .is_err()
+        );
     }
 }

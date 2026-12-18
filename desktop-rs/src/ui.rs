@@ -1114,22 +1114,24 @@ impl TachyonApp {
             },
         ));
 
-        subs.push(cx.subscribe_in(
-            &enroll_panel_url_input,
-            window,
-            |this, st, event, _, cx| match event {
-                InputEvent::Change => {
-                    this.enroll_panel_url_value = st.read(cx).value().trim().to_string();
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.enroll_panel_url_value = st.read(cx).value().trim().to_string();
-                    this.start_telegram_enrollment_action(cx);
-                    cx.notify();
-                }
-                _ => {}
-            },
-        ));
+        subs.push(
+            cx.subscribe_in(
+                &enroll_panel_url_input,
+                window,
+                |this, st, event, _, cx| match event {
+                    InputEvent::Change => {
+                        this.enroll_panel_url_value = st.read(cx).value().trim().to_string();
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.enroll_panel_url_value = st.read(cx).value().trim().to_string();
+                        this.start_telegram_enrollment_action(cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+        );
 
         let enroll_init_bot = enroll_store
             .session

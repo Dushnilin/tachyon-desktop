@@ -1524,7 +1524,9 @@ impl PersistedState {
                 .map(|idx| old_sub_nodes.swap_remove(idx));
 
             let (id, group_id) = match reused {
-                Some((_, _, old_id, old_gid)) => (old_id, old_gid.or_else(|| existing_sub_group_id.clone())),
+                Some((_, _, old_id, old_gid)) => {
+                    (old_id, old_gid.or_else(|| existing_sub_group_id.clone()))
+                }
                 None => {
                     let seq = NEXT_DEV_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
                     (
@@ -1600,8 +1602,8 @@ impl PersistedState {
             });
         }
 
-        let active_still_exists = !self.active_id.is_empty()
-            && self.servers.iter().any(|s| s.id == self.active_id);
+        let active_still_exists =
+            !self.active_id.is_empty() && self.servers.iter().any(|s| s.id == self.active_id);
         if !active_still_exists {
             self.active_id = first_added_id;
         }

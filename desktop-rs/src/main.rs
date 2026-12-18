@@ -273,9 +273,7 @@ fn find_incoming_uri_arg(args: &[String]) -> Option<String> {
     for arg in args.iter().skip(1) {
         let trimmed = arg.trim();
         let low = trimmed.to_ascii_lowercase();
-        if PREFIXES.iter().any(|p| low.starts_with(p))
-            || low.ends_with(".tachyon-bundle")
-        {
+        if PREFIXES.iter().any(|p| low.starts_with(p)) || low.ends_with(".tachyon-bundle") {
             return Some(trimmed.to_string());
         }
     }

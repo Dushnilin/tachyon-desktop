@@ -23,13 +23,13 @@ use crate::backup::{
 };
 use crate::desync_gen::{NamedDesyncProfile, StrategyGeneratorReport, inspect_client_hello_slices};
 use crate::device_enroll::{
-    DELIVERY_HTTPS_TG_FALLBACK, DELIVERY_TG_ONLY, EnrolledPanelSession,
-    TachyonEncryptedBundle, build_offline_enroll_request, build_offline_version_ack,
-    compute_panel_fingerprint, constant_time_eq, delivery_mode_label,
-    extract_nodes_and_routing_from_device_profile, fetch_panel_info, format_user_code,
-    is_invite_or_enroll_uri, load_or_init_keys_and_store, normalize_delivery_mode, now_unix_i64,
-    open_encrypted_bundle, parse_invite_or_enroll_uri, parse_p256_verifying_key_b64,
-    poll_online_enrollment, save_device_enroll_store, start_online_enrollment,
+    DELIVERY_HTTPS_TG_FALLBACK, DELIVERY_TG_ONLY, EnrolledPanelSession, TachyonEncryptedBundle,
+    build_offline_enroll_request, build_offline_version_ack, compute_panel_fingerprint,
+    constant_time_eq, delivery_mode_label, extract_nodes_and_routing_from_device_profile,
+    fetch_panel_info, format_user_code, is_invite_or_enroll_uri, load_or_init_keys_and_store,
+    normalize_delivery_mode, now_unix_i64, open_encrypted_bundle, parse_invite_or_enroll_uri,
+    parse_p256_verifying_key_b64, poll_online_enrollment, save_device_enroll_store,
+    start_online_enrollment,
 };
 use crate::network_utils::{MtuScanResult, TwoPhaseDnsBenchReport, detect_current_wifi_ssid};
 use crate::privacy;
@@ -334,7 +334,10 @@ impl TachyonApp {
         // 3. Опрос активной онлайн-привязки Telegram (каждые 3 секунды)
         if !self.enroll_active_request_id.is_empty()
             && !self.enroll_busy
-            && matches!(self.enroll_active_status.as_str(), "pending" | "awaiting_admin")
+            && matches!(
+                self.enroll_active_status.as_str(),
+                "pending" | "awaiting_admin"
+            )
             && self.enroll_last_poll.elapsed() >= Duration::from_secs(3)
         {
             let now = now_unix_i64();
@@ -365,10 +368,9 @@ impl TachyonApp {
                     && !nonce.is_empty()
                 {
                     self.rt.spawn(async move {
-                        let res = poll_online_enrollment(
-                            &panel_url, &keys, &req_id, &nonce, proxy_port,
-                        )
-                        .await;
+                        let res =
+                            poll_online_enrollment(&panel_url, &keys, &req_id, &nonce, proxy_port)
+                                .await;
                         let ev = match res {
                             Ok(crate::device_enroll::OnlineEnrollPollResult::Pending {
                                 status,
@@ -407,7 +409,8 @@ impl TachyonApp {
         if self.enroll_last_auto_sync.elapsed() >= Duration::from_secs(900)
             && !self.enroll_sync_busy
             && self.enroll_store.session.as_ref().is_some_and(|s| {
-                !s.device_id.is_empty() && normalize_delivery_mode(&s.delivery_mode) != DELIVERY_TG_ONLY
+                !s.device_id.is_empty()
+                    && normalize_delivery_mode(&s.delivery_mode) != DELIVERY_TG_ONLY
             })
         {
             self.enroll_last_auto_sync = Instant::now();
@@ -420,16 +423,52 @@ impl TachyonApp {
             self.enroll_busy = false;
             if let Ok(doc) = serde_json::from_str::<Value>(raw) {
                 if doc.get("ok").and_then(Value::as_bool) == Some(true) {
-                    let req_id = doc.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
-                    let code = doc.get("user_code").and_then(Value::as_str).unwrap_or("").to_string();
-                    let nonce = doc.get("nonce_b64").and_then(Value::as_str).unwrap_or("").to_string();
-                    let status = doc.get("status").and_then(Value::as_str).unwrap_or("pending").to_string();
+                    let req_id = doc
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let code = doc
+                        .get("user_code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let nonce = doc
+                        .get("nonce_b64")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let status = doc
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .to_string();
                     let expires_at = doc.get("expires_at").and_then(Value::as_i64).unwrap_or(0);
-                    let tg_link = doc.get("deep_link_tg").and_then(Value::as_str).unwrap_or("").to_string();
-                    let panel_fp = doc.get("panel_fp").and_then(Value::as_str).unwrap_or("").to_string();
-                    let panel_pub = doc.get("panel_pub_key").and_then(Value::as_str).unwrap_or("").to_string();
-                    let bot_u = doc.get("bot_username").and_then(Value::as_str).unwrap_or("").to_string();
-                    let p_url = doc.get("panel_url").and_then(Value::as_str).unwrap_or("").to_string();
+                    let tg_link = doc
+                        .get("deep_link_tg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let panel_fp = doc
+                        .get("panel_fp")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let panel_pub = doc
+                        .get("panel_pub_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let bot_u = doc
+                        .get("bot_username")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let p_url = doc
+                        .get("panel_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
 
                     if !panel_pub.is_empty() && !panel_fp.is_empty() {
                         self.enroll_pinned_pub_key = panel_pub;
@@ -479,7 +518,10 @@ impl TachyonApp {
                     self.show_error_toast(err.to_string());
                     return true;
                 }
-                let status = doc.get("status").and_then(Value::as_str).unwrap_or("pending");
+                let status = doc
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending");
                 self.enroll_active_status = status.to_string();
                 if status == "awaiting_admin" {
                     self.enroll_status_msg = self
@@ -489,15 +531,37 @@ impl TachyonApp {
                         )
                         .to_string();
                 } else if status == "completed" {
-                    let device_id = doc.get("device_id").and_then(Value::as_str).unwrap_or("").to_string();
-                    let sub_id = doc.get("sub_id").and_then(Value::as_str).unwrap_or("").to_string();
-                    let access_token = doc.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
+                    let device_id = doc
+                        .get("device_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sub_id = doc
+                        .get("sub_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let access_token = doc
+                        .get("access_token")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     let delivery_mode = normalize_delivery_mode(
-                        doc.get("delivery_mode").and_then(Value::as_str).unwrap_or(DELIVERY_HTTPS_TG_FALLBACK),
+                        doc.get("delivery_mode")
+                            .and_then(Value::as_str)
+                            .unwrap_or(DELIVERY_HTTPS_TG_FALLBACK),
                     )
                     .to_string();
-                    let resp_pub = doc.get("panel_pub_key").and_then(Value::as_str).unwrap_or("").trim();
-                    let resp_fp = doc.get("panel_fp").and_then(Value::as_str).unwrap_or("").trim();
+                    let resp_pub = doc
+                        .get("panel_pub_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let resp_fp = doc
+                        .get("panel_fp")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
 
                     // Verify against pinned panel key if already pinned, or validate self-consistency.
                     let trust_ok = if !self.enroll_pinned_fp.is_empty() && !resp_fp.is_empty() {
@@ -533,9 +597,19 @@ impl TachyonApp {
                         resp_fp.to_string()
                     };
 
-                    let dev_name = self.enroll_store.session.as_ref().map(|s| s.device_name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(crate::device_enroll::default_device_name);
+                    let dev_name = self
+                        .enroll_store
+                        .session
+                        .as_ref()
+                        .map(|s| s.device_name.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(crate::device_enroll::default_device_name);
                     let session = EnrolledPanelSession {
-                        panel_url: self.enroll_panel_url_value.trim().trim_end_matches('/').to_string(),
+                        panel_url: self
+                            .enroll_panel_url_value
+                            .trim()
+                            .trim_end_matches('/')
+                            .to_string(),
                         panel_pub_key: final_pub,
                         panel_fp: final_fp,
                         bot_username: self.enroll_bot_username.clone(),
@@ -607,10 +681,20 @@ impl TachyonApp {
                 let device_id = doc.get("device_id").and_then(Value::as_str).unwrap_or("");
                 let sub_id = doc.get("sub_id").and_then(Value::as_str).unwrap_or("");
                 let sub_remark = doc.get("sub_remark").and_then(Value::as_str).unwrap_or("");
-                let profile_version = doc.get("profile_version").and_then(Value::as_u64).unwrap_or(1);
-                let delivery_mode = doc.get("delivery_mode").and_then(Value::as_str).unwrap_or(DELIVERY_HTTPS_TG_FALLBACK);
+                let profile_version = doc
+                    .get("profile_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                let delivery_mode = doc
+                    .get("delivery_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DELIVERY_HTTPS_TG_FALLBACK);
                 let bundle_id = doc.get("bundle_id").and_then(Value::as_str).unwrap_or("");
-                let channel = doc.get("channel").and_then(Value::as_str).unwrap_or("https").to_string();
+                let channel = doc
+                    .get("channel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("https")
+                    .to_string();
                 let manual = doc.get("manual").and_then(Value::as_bool).unwrap_or(false);
                 let servers = doc
                     .get("servers")
@@ -618,13 +702,10 @@ impl TachyonApp {
                     .cloned()
                     .unwrap_or_default();
 
-                match self.state.apply_enrolled_device_profile(
-                    sub_id,
-                    sub_remark,
-                    device_id,
-                    &servers,
-                    0,
-                ) {
+                match self
+                    .state
+                    .apply_enrolled_device_profile(sub_id, sub_remark, device_id, &servers, 0)
+                {
                     Ok((cnt, _)) => {
                         self.sanitize_draft_custom_rule_action();
                         self.state.save();
@@ -650,13 +731,16 @@ impl TachyonApp {
                         let _ = save_device_enroll_store(&self.enroll_store);
                         if self.vpn_status == "connected" {
                             self.reconnect_if_active();
-                        } else if cnt > 0 && self.last_auto_ping.elapsed() >= Duration::from_secs(3) {
+                        } else if cnt > 0 && self.last_auto_ping.elapsed() >= Duration::from_secs(3)
+                        {
                             self.last_auto_ping = Instant::now();
                             self.ping_all_nodes();
                         }
                         let v_ack = self.vpn.clone();
                         self.rt.spawn(async move {
-                            v_ack.send_device_ack_after_apply(profile_version, channel).await;
+                            v_ack
+                                .send_device_ack_after_apply(profile_version, channel)
+                                .await;
                         });
                         let ok_msg = if self.is_en() {
                             format!("Device profile v{profile_version} applied ({cnt} nodes)")
@@ -3711,7 +3795,12 @@ impl TachyonApp {
             self.enroll_panel_url_input
                 .update(cx, |s, cx| s.set_value(panel_val, window, cx));
         }
-        let cur_dev_name = self.enroll_device_name_input.read(cx).value().trim().to_string();
+        let cur_dev_name = self
+            .enroll_device_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         if cur_dev_name.is_empty() {
             let def_name = self
                 .enroll_store
@@ -3736,10 +3825,9 @@ impl TachyonApp {
         };
         let now = now_unix_i64();
         if parsed.expires_at > 0 && now >= parsed.expires_at {
-            self.show_error_toast(self.tr(
-                "Срок действия приглашения истёк",
-                "Invite link has expired",
-            ));
+            self.show_error_toast(
+                self.tr("Срок действия приглашения истёк", "Invite link has expired"),
+            );
             return;
         }
         self.enroll_panel_url_value = parsed.panel_url.clone();
@@ -3753,7 +3841,10 @@ impl TachyonApp {
         let mut store = crate::device_enroll::load_device_enroll_store();
         let _ = crate::device_enroll::ensure_device_identity_keys(&mut store);
         if let Some(ref mut sess) = store.session {
-            if sess.device_id.is_empty() || sess.panel_fp == parsed.panel_fp || sess.panel_fp.is_empty() {
+            if sess.device_id.is_empty()
+                || sess.panel_fp == parsed.panel_fp
+                || sess.panel_fp.is_empty()
+            {
                 sess.panel_url = parsed.panel_url.clone();
                 sess.panel_pub_key = parsed.panel_pub_key.clone();
                 sess.panel_fp = parsed.panel_fp.clone();
@@ -3795,7 +3886,12 @@ impl TachyonApp {
             return;
         }
         let raw_panel = {
-            let v = self.enroll_panel_url_input.read(cx).value().trim().to_string();
+            let v = self
+                .enroll_panel_url_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
             if !v.is_empty() {
                 v
             } else {
@@ -3822,7 +3918,12 @@ impl TachyonApp {
         }
 
         let dev_name = {
-            let v = self.enroll_device_name_input.read(cx).value().trim().to_string();
+            let v = self
+                .enroll_device_name_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
             if v.is_empty() {
                 crate::device_enroll::default_device_name()
             } else {
@@ -3870,7 +3971,10 @@ impl TachyonApp {
 
         self.enroll_busy = true;
         self.enroll_status_msg = self
-            .tr("Отправка запроса привязки на панель...", "Sending enrollment request to panel...")
+            .tr(
+                "Отправка запроса привязки на панель...",
+                "Sending enrollment request to panel...",
+            )
             .to_string();
 
         self.rt.spawn(async move {
@@ -3949,7 +4053,12 @@ impl TachyonApp {
 
     pub fn export_offline_enroll_request_action(&mut self, cx: &mut Context<Self>) {
         let dev_name = {
-            let v = self.enroll_device_name_input.read(cx).value().trim().to_string();
+            let v = self
+                .enroll_device_name_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
             if v.is_empty() {
                 crate::device_enroll::default_device_name()
             } else {
@@ -3982,14 +4091,22 @@ impl TachyonApp {
                 sess.panel_fp = self.enroll_pinned_fp.clone();
             }
             if !self.enroll_panel_url_value.is_empty() {
-                sess.panel_url = self.enroll_panel_url_value.trim().trim_end_matches('/').to_string();
+                sess.panel_url = self
+                    .enroll_panel_url_value
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
             }
             if !self.enroll_bot_username.is_empty() {
                 sess.bot_username = self.enroll_bot_username.clone();
             }
         } else {
             store.session = Some(EnrolledPanelSession {
-                panel_url: self.enroll_panel_url_value.trim().trim_end_matches('/').to_string(),
+                panel_url: self
+                    .enroll_panel_url_value
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string(),
                 panel_pub_key: self.enroll_pinned_pub_key.clone(),
                 panel_fp: self.enroll_pinned_fp.clone(),
                 bot_username: self.enroll_bot_username.clone(),
@@ -4032,7 +4149,9 @@ impl TachyonApp {
                     }
                     Err(e) => {
                         if let Ok(mut g) = eq.lock() {
-                            g.push(format!("device:bundle:err:Ошибка сохранения .tachyon-req: {e}"));
+                            g.push(format!(
+                                "device:bundle:err:Ошибка сохранения .tachyon-req: {e}"
+                            ));
                         }
                     }
                 }
@@ -4040,9 +4159,13 @@ impl TachyonApp {
         });
 
         self.enroll_status_msg = if self.is_en() {
-            format!("Offline request URI copied (code {formatted_code}). Send it to the Telegram bot")
+            format!(
+                "Offline request URI copied (code {formatted_code}). Send it to the Telegram bot"
+            )
         } else {
-            format!("URI офлайн-запроса скопирован (код {formatted_code}). Отправьте файл или ссылку боту")
+            format!(
+                "URI офлайн-запроса скопирован (код {formatted_code}). Отправьте файл или ссылку боту"
+            )
         };
         self.show_toast(self.enroll_status_msg.clone());
     }
@@ -4195,7 +4318,12 @@ impl TachyonApp {
             .as_ref()
             .map(|s| s.panel_url.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.enroll_panel_url_value.trim().trim_end_matches('/').to_string());
+            .unwrap_or_else(|| {
+                self.enroll_panel_url_value
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string()
+            });
         let existing_bot = store
             .session
             .as_ref()
@@ -4311,7 +4439,10 @@ impl TachyonApp {
         self.enroll_sync_busy = true;
         if force {
             self.enroll_status_msg = self
-                .tr("Обновление профиля с панели...", "Refreshing profile from panel...")
+                .tr(
+                    "Обновление профиля с панели...",
+                    "Refreshing profile from panel...",
+                )
                 .to_string();
         }
         let v = self.vpn.clone();
@@ -4952,7 +5083,13 @@ fn pick_save_enroll_file_native(default_name: &str, ext: &str) -> Option<std::pa
     {
         let _ = ext;
         if let Ok(out) = std::process::Command::new("zenity")
-            .args(["--file-selection", "--save", "--confirm-overwrite", "--filename", default_name])
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--filename",
+                default_name,
+            ])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -4965,7 +5102,9 @@ fn pick_save_enroll_file_native(default_name: &str, ext: &str) -> Option<std::pa
     {
         let _ = ext;
         let safe_name = default_name.replace('"', "");
-        let script = format!(r#"POSIX path of (choose file name with prompt "Save" default name "{safe_name}")"#);
+        let script = format!(
+            r#"POSIX path of (choose file name with prompt "Save" default name "{safe_name}")"#
+        );
         if let Ok(out) = std::process::Command::new("osascript")
             .args(["-e", &script])
             .output()

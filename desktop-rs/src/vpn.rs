@@ -15333,7 +15333,8 @@ impl VpnManager {
                     return;
                 }
 
-                match crate::device_enroll::extract_nodes_and_routing_from_device_profile(&payload) {
+                match crate::device_enroll::extract_nodes_and_routing_from_device_profile(&payload)
+                {
                     Ok(extracted) => {
                         let remark = if !sub_remark.is_empty() {
                             sub_remark
