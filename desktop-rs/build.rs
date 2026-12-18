@@ -26,6 +26,16 @@ fn clean_win_rc_path(path: &Path) -> String {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/tray_macos.m");
+        cc::Build::new()
+            .file("src/tray_macos.m")
+            .flag("-fobjc-arc")
+            .compile("tachyon_menu");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=objc");
+    }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let core_cargo_toml = manifest_dir
         .join("..")
