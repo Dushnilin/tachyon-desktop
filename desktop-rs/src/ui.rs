@@ -24,8 +24,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use crate::icons::flag_image;
 use crate::state::{
     AutoPingPrefs, CustomRule, DesyncPrefs, PersistedState, ROUTE_CATALOG, ServerNode,
-    SubscriptionItem, SubscriptionMeta, VpnPrefs, active_covering_bundle, country_title_for_lang,
-    detect_country_code, detect_protocol_badge, extract_host_port_from_uri,
+    SubscriptionItem, SubscriptionMeta, VpnPrefs, active_covering_bundle, clean_node_display_name,
+    country_title_for_lang, detect_protocol_badge, extract_host_port_from_uri,
+    recompute_country_on_rename,
 };
 use crate::theme::Theme;
 use crate::vpn::{
@@ -209,6 +210,7 @@ pub struct TachyonApp {
     pub auto_ping_interval_input: Entity<InputState>,
     pub edit_bal_name_input: Entity<InputState>,
     pub rename_node_input: Entity<InputState>,
+    pub new_group_name_input: Entity<InputState>,
     pub command_palette_input_state: Entity<InputState>,
     pub dns_override_input_state: Entity<InputState>,
     pub desync_prof_name_input_state: Entity<InputState>,
@@ -359,6 +361,13 @@ pub struct TachyonApp {
     pub selected_balancer_ids: HashSet<String>,
     pub renaming_node_id: Option<String>,
     pub node_picker_target: Option<NodePickerTarget>,
+    pub tun_ready: bool,
+    pub tun_passive: bool,
+    pub tun_error: Option<String>,
+    pub autostart_diag: crate::AutostartDiagnostic,
+    pub autostart_diag_slot: Arc<Mutex<Option<crate::AutostartDiagnostic>>>,
+    pub node_group_filter: String,
+    pub sub_add_group_id: Option<String>,
     #[cfg(target_os = "macos")]
     pub macos_helper_installed: bool,
     #[cfg(target_os = "macos")]
@@ -557,6 +566,15 @@ impl TachyonApp {
                 "Название узла"
             })
         });
+        let new_group_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "New group..."
+            } else {
+                "Новая группа..."
+            })
+        });
+        let autostart_diag_slot: Arc<Mutex<Option<crate::AutostartDiagnostic>>> =
+            Arc::new(Mutex::new(None));
         let command_palette_input_state = cx.new(|cx| {
             InputState::new(window, cx).placeholder(if is_en {
                 "Type a command..."
@@ -1071,6 +1089,7 @@ impl TachyonApp {
             auto_ping_interval_input,
             edit_bal_name_input,
             rename_node_input,
+            new_group_name_input,
             command_palette_input_state: command_palette_input_state.clone(),
             dns_override_input_state,
             desync_prof_name_input_state,
@@ -1212,6 +1231,13 @@ impl TachyonApp {
             selected_balancer_ids: HashSet::new(),
             renaming_node_id: None,
             node_picker_target: None,
+            tun_ready: true,
+            tun_passive: false,
+            tun_error: None,
+            autostart_diag: crate::AutostartDiagnostic::default(),
+            autostart_diag_slot: autostart_diag_slot.clone(),
+            node_group_filter: "all".to_string(),
+            sub_add_group_id: None,
             #[cfg(target_os = "macos")]
             macos_helper_installed: macos_helper_init,
             #[cfg(target_os = "macos")]
@@ -1223,6 +1249,20 @@ impl TachyonApp {
         };
 
         // Initial background tasks
+        #[cfg(target_os = "windows")]
+        {
+            let diag_slot = autostart_diag_slot.clone();
+            let diag_eq = app.event_queue.clone();
+            std::thread::spawn(move || {
+                let d = crate::diagnose_windows_autostart();
+                if let Ok(mut g) = diag_slot.lock() {
+                    *g = Some(d);
+                }
+                if let Ok(mut q) = diag_eq.lock() {
+                    q.push("autostart:diag:refresh".to_string());
+                }
+            });
+        }
         if let Some(pending) = crate::take_pending_uri() {
             app.add_single_server_uri(&pending, None);
         }
@@ -1373,6 +1413,27 @@ impl TachyonApp {
                             "connected" | "switched" | "blocking" => {
                                 self.vpn_status = "connected".to_string();
                                 self.connect_stage.clear();
+                                self.tun_ready =
+                                    doc.get("tunReady").and_then(Value::as_bool).unwrap_or(true);
+                                self.tun_passive = doc
+                                    .get("tunPassive")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                self.tun_error = doc
+                                    .get("tunError")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(str::to_string);
+                                if self.tun_passive {
+                                    let msg = self.tun_error.clone().unwrap_or_else(|| {
+                                        self.tr(
+                                            "TUN-адаптер не готов (passive mode), трафик не перехватывается",
+                                            "TUN adapter is not ready (passive mode), traffic is not intercepted",
+                                        )
+                                        .to_string()
+                                    });
+                                    self.show_error_toast(msg);
+                                }
                                 if st == "switched" {
                                     self.https_probe_result = None;
                                     self.live_rtt_ms = None;
@@ -1421,6 +1482,9 @@ impl TachyonApp {
                                 self.vpn_status = "disconnected".to_string();
                                 self.connect_stage.clear();
                                 self.connected_since = None;
+                                self.tun_ready = true;
+                                self.tun_passive = false;
+                                self.tun_error = None;
                                 self.rx_bps = 0;
                                 self.tx_bps = 0;
                                 self.live_balancer = None;
@@ -1437,6 +1501,9 @@ impl TachyonApp {
                                 self.vpn_status = "disconnected".to_string();
                                 self.connect_stage.clear();
                                 self.connected_since = None;
+                                self.tun_ready = true;
+                                self.tun_passive = false;
+                                self.tun_error = None;
                                 self.rx_bps = 0;
                                 self.tx_bps = 0;
                                 self.live_balancer = None;
@@ -2006,9 +2073,41 @@ impl TachyonApp {
             } else if let Some(pct_str) = msg.strip_prefix("core-update:progress:") {
                 self.update_banner.downloading = true;
                 self.update_banner.progress_pct = pct_str.trim().parse::<u32>().unwrap_or(0);
-            } else if msg.starts_with("core-update:done:") {
+            } else if let Some(done_str) = msg.strip_prefix("core-update:done:") {
                 self.update_banner.downloading = false;
-                self.show_toast("Обновление установлено, перезапуск...");
+                let doc = serde_json::from_str::<Value>(done_str).ok();
+                let msi_launched = doc
+                    .as_ref()
+                    .and_then(|d| d.get("msiLaunched"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let restarting = doc
+                    .as_ref()
+                    .and_then(|d| d.get("restarting"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if msi_launched {
+                    self.show_toast(self.tr(
+                        "Запущен установщик MSI, клиент перезапустится после обновления",
+                        "MSI installer launched, client will relaunch after update",
+                    ));
+                } else if restarting {
+                    self.show_toast(self.tr(
+                        "Обновление установлено, перезапуск...",
+                        "Update installed, restarting...",
+                    ));
+                } else {
+                    self.show_toast(self.tr(
+                        "Обновление загружено, завершите установку вручную",
+                        "Update downloaded, finish installation manually",
+                    ));
+                }
+            } else if msg == "autostart:diag:refresh" {
+                if let Ok(mut g) = self.autostart_diag_slot.lock()
+                    && let Some(d) = g.take()
+                {
+                    self.autostart_diag = d;
+                }
             } else if let Some(err_str) = msg.strip_prefix("core-update:error:") {
                 self.update_banner.downloading = false;
                 self.show_error_toast(if self.is_en() {
@@ -2469,6 +2568,14 @@ impl TachyonApp {
     }
 
     pub fn resolve_node_action_label(&self, action: &str) -> Option<String> {
+        if let Some(gid) = action.strip_prefix("GROUP_") {
+            let name = self
+                .state
+                .group_name(gid)
+                .map(|n| format!("{}: {}", self.tr("Группа", "Group"), truncate_str(n, 14)))
+                .unwrap_or_else(|| self.tr("Группа удалена", "Group missing").to_string());
+            return Some(name);
+        }
         let nid = action.strip_prefix("NODE_")?;
         let name = self
             .state
@@ -2481,6 +2588,12 @@ impl TachyonApp {
     }
 
     pub fn resolve_existing_node_label(&self, action: &str) -> Option<String> {
+        if let Some(gid) = action.strip_prefix("GROUP_") {
+            return self
+                .state
+                .group_name(gid)
+                .map(|n| format!("{}: {}", self.tr("Группа", "Group"), truncate_str(n, 14)));
+        }
         let nid = action.strip_prefix("NODE_")?;
         self.state
             .servers
@@ -2490,7 +2603,8 @@ impl TachyonApp {
     }
 
     pub fn sanitize_draft_custom_rule_action(&mut self) {
-        if self.custom_rule_action.starts_with("NODE_")
+        if (self.custom_rule_action.starts_with("NODE_")
+            || self.custom_rule_action.starts_with("GROUP_"))
             && self
                 .resolve_existing_node_label(&self.custom_rule_action)
                 .is_none()
@@ -2974,6 +3088,7 @@ impl TachyonApp {
                 vless: uri,
                 country: "xx".to_string(),
                 sub_id: None,
+                group_id: None,
                 is_balancer: true,
                 balancer_mode: Some(mode),
                 member_count: Some(members.len()),
@@ -3345,11 +3460,29 @@ impl TachyonApp {
             None
         };
 
-        let mut old_sub_nodes: Vec<(String, String, String)> = Vec::new();
+        let existing_sub_group_id = sub_id.as_ref().and_then(|sid| {
+            self.state
+                .subscriptions
+                .iter()
+                .find(|s| s.id == *sid)
+                .and_then(|s| s.group_id.clone())
+        });
+        let default_new_group_id = if was_updating_existing_sub {
+            existing_sub_group_id.clone()
+        } else {
+            self.sub_add_group_id.clone()
+        };
+
+        let mut old_sub_nodes: Vec<(String, String, String, Option<String>)> = Vec::new();
         if let Some(sid) = &sub_id {
             for s in &self.state.servers {
                 if s.sub_id.as_deref() == Some(sid.as_str()) {
-                    old_sub_nodes.push((s.vless.clone(), s.name.clone(), s.id.clone()));
+                    old_sub_nodes.push((
+                        s.vless.clone(),
+                        s.name.clone(),
+                        s.id.clone(),
+                        s.group_id.clone(),
+                    ));
                 }
             }
             self.state
@@ -3394,16 +3527,21 @@ impl TachyonApp {
                     .get("memberCount")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize);
-                let reused_id = old_sub_nodes
+                let reused = old_sub_nodes
                     .iter()
-                    .position(|(old_v, _, _)| old_v == vless)
+                    .position(|(old_v, _, _, _)| old_v == vless)
                     .or_else(|| {
                         old_sub_nodes
                             .iter()
-                            .position(|(_, old_n, _)| old_n == &name)
+                            .position(|(_, old_n, _, _)| old_n == &name)
                     })
-                    .map(|idx| old_sub_nodes.swap_remove(idx).2);
-                let id = reused_id.unwrap_or_else(|| gen_unique_id("node"));
+                    .map(|idx| old_sub_nodes.swap_remove(idx));
+                let (id, node_group_id) = match reused {
+                    Some((_, _, old_id, old_gid)) => {
+                        (old_id, old_gid.or_else(|| default_new_group_id.clone()))
+                    }
+                    None => (gen_unique_id("node"), default_new_group_id.clone()),
+                };
                 if first_added_id.is_none() {
                     first_added_id = Some(id.clone());
                 }
@@ -3413,6 +3551,7 @@ impl TachyonApp {
                     vless: vless.to_string(),
                     country,
                     sub_id: sub_id.clone(),
+                    group_id: node_group_id,
                     is_balancer,
                     balancer_mode,
                     member_count,
@@ -3450,6 +3589,7 @@ impl TachyonApp {
                     meta,
                     auto_update_hours: 0,
                     last_updated_unix: now_unix_secs(),
+                    group_id: self.sub_add_group_id.clone(),
                 });
             }
         }
@@ -5590,13 +5730,19 @@ impl TachyonApp {
                                     .text_size(px(11.0))
                                     .text_color(if (!self.last_error.is_empty() || self.recovery_state == "failed") && !is_connected && !is_connecting {
                                         t.red
-                                    } else if is_connecting || self.watchdog_warning || matches!(self.recovery_state.as_str(), "waiting_for_network" | "checking_tunnel" | "reconnecting" | "backoff") {
+                                    } else if is_connecting || (is_connected && self.tun_passive) || self.watchdog_warning || matches!(self.recovery_state.as_str(), "waiting_for_network" | "checking_tunnel" | "reconnecting" | "backoff") {
                                         t.amber
                                     } else {
                                         t.text_dim
                                     })
                                     .child(if let Some(rec_sub) = self.recovery_status_subtitle() {
                                         rec_sub
+                                    } else if is_connected && self.tun_passive {
+                                        self.tr(
+                                            "Ядро запущено · TUN не готов (passive mode)",
+                                            "Core running · TUN not ready (passive mode)",
+                                        )
+                                        .to_string()
                                     } else if is_connected {
                                         self.tr(
                                             "Активно · Нажмите для отключения",
@@ -5613,6 +5759,29 @@ impl TachyonApp {
                                             .to_string()
                                     }),
                             )
+                            .when(is_connected && self.tun_passive, |el| {
+                                let detail = self.tun_error.clone().unwrap_or_else(|| {
+                                    self.tr(
+                                        "Системный трафик не перехватывается. Попробуйте переподключиться или перезапустить службу.",
+                                        "System traffic is not intercepted. Try reconnecting or restarting the service.",
+                                    )
+                                    .to_string()
+                                });
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(360.0))
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.amber_bg)
+                                        .border_1()
+                                        .border_color(t.amber)
+                                        .text_size(px(10.5))
+                                        .text_color(t.amber)
+                                        .child(detail),
+                                )
+                            })
                             .when_some(self.live_balancer.as_ref().filter(|_| is_connected), |el, lb| {
                                 let mode = lb
                                     .get("mode")
@@ -10956,6 +11125,7 @@ impl TachyonApp {
                                     .text_color(t.text_dim)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.node_filter = "all".to_string();
+                                        this.node_group_filter = "all".to_string();
                                         this.node_sort = "default".to_string();
                                         this.hide_ru_by = false;
                                         this.nodes_balancers_collapsed = false;
@@ -10982,6 +11152,203 @@ impl TachyonApp {
                             ),
                     );
 
+        let ungrouped_count = self
+            .state
+            .servers
+            .iter()
+            .filter(|s| !s.is_balancer && s.group_id.is_none())
+            .count();
+        let groups_bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
+            .bg(t.bg_card)
+            .border_1()
+            .border_color(t.border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_dim)
+                            .mr(px(2.0))
+                            .child(self.tr("Группы:", "Groups:")),
+                    )
+                    .child({
+                        let active = self.node_group_filter == "all";
+                        div()
+                            .id("node-grp-filter-all")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(if active { t.accent_bg } else { t.bg_elev })
+                            .border_1()
+                            .border_color(if active { t.accent_border } else { t.border })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover))
+                            .text_size(px(10.5))
+                            .text_color(if active { t.accent } else { t.text_soft })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.node_group_filter = "all".to_string();
+                                cx.notify();
+                            }))
+                            .child(self.tr("Все", "All"))
+                    })
+                    .children(self.state.node_groups.iter().map(|g| {
+                        let gid = g.id.clone();
+                        let gid_del = g.id.clone();
+                        let gname = g.name.clone();
+                        let active = self.node_group_filter == gid;
+                        let cnt = self
+                            .state
+                            .servers
+                            .iter()
+                            .filter(|s| {
+                                !s.is_balancer && s.group_id.as_deref() == Some(gid.as_str())
+                            })
+                            .count();
+                        div()
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .bg(if active { t.accent_bg } else { t.bg_elev })
+                            .border_1()
+                            .border_color(if active { t.accent_border } else { t.border })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("node-grp-filter-{gid}")))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(if active { t.accent } else { t.text_soft })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.node_group_filter = gid.clone();
+                                        cx.notify();
+                                    }))
+                                    .child(format!("{} ({cnt})", truncate_str(&gname, 16))),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("node-grp-del-{gid_del}")))
+                                    .px(px(5.0))
+                                    .py(px(3.0))
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .text_color(t.text_dim)
+                                    .hover(|s| s.text_color(t.red))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.delete_node_group(&gid_del);
+                                        if this.node_group_filter == gid_del {
+                                            this.node_group_filter = "all".to_string();
+                                        }
+                                        if this.sub_add_group_id.as_deref()
+                                            == Some(gid_del.as_str())
+                                        {
+                                            this.sub_add_group_id = None;
+                                        }
+                                        this.sanitize_draft_custom_rule_action();
+                                        this.state.save();
+                                        this.reconnect_if_active();
+                                        this.show_toast(this.tr("Группа удалена", "Group deleted"));
+                                        cx.notify();
+                                    }))
+                                    .child("x"),
+                            )
+                    }))
+                    .when(!self.state.node_groups.is_empty(), |el| {
+                        let active = self.node_group_filter == "ungrouped";
+                        el.child(
+                            div()
+                                .id("node-grp-filter-ungrouped")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(if active { t.accent_bg } else { t.bg_elev })
+                                .border_1()
+                                .border_color(if active { t.accent_border } else { t.border })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_hover))
+                                .text_size(px(10.5))
+                                .text_color(if active { t.accent } else { t.text_dim })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.node_group_filter = "ungrouped".to_string();
+                                    cx.notify();
+                                }))
+                                .child(format!(
+                                    "{} ({ungrouped_count})",
+                                    self.tr("Без группы", "Ungrouped")
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(div().w(px(124.0)).h(px(24.0)).child(styled_input(
+                        &self.new_group_name_input,
+                        px(24.0),
+                        10.5,
+                        t,
+                    )))
+                    .child(
+                        div()
+                            .id("btn-create-node-group")
+                            .px(px(8.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_elev)
+                            .border_1()
+                            .border_color(t.border_hi)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let name = this
+                                    .new_group_name_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                if name.is_empty() {
+                                    return;
+                                }
+                                let gid = this.state.create_node_group(&name);
+                                if !gid.is_empty() {
+                                    this.new_group_name_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    this.state.save();
+                                    this.show_toast(if this.is_en() {
+                                        format!("Group created: {name}")
+                                    } else {
+                                        format!("Группа создана: {name}")
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                            .child(self.tr("+ Группа", "+ Group")),
+                    ),
+            );
+
         let filtered_servers: Vec<&ServerNode> = self
             .state
             .servers
@@ -10989,6 +11356,19 @@ impl TachyonApp {
             .filter(|srv| {
                 if self.hide_ru_by && matches!(srv.country.as_str(), "ru" | "by") {
                     return false;
+                }
+                match self.node_group_filter.as_str() {
+                    "all" => {}
+                    "ungrouped" => {
+                        if srv.group_id.is_some() {
+                            return false;
+                        }
+                    }
+                    gid => {
+                        if srv.group_id.as_deref() != Some(gid) {
+                            return false;
+                        }
+                    }
                 }
                 match self.node_filter.as_str() {
                     "all" => true,
@@ -11491,6 +11871,94 @@ impl TachyonApp {
                                                     }))
                                                     .child(self.tr("Автопинг", "Auto-Ping")),
                                             )
+                                            .when(!self.state.node_groups.is_empty(), |el| {
+                                                el.children(self.state.node_groups.iter().map(|g| {
+                                                    let gid = g.id.clone();
+                                                    let gname = g.name.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "btn-srv-bulk-grp-{gid}"
+                                                        )))
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_soft)
+                                                        .hover(|s| s.bg(t.bg_hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let sel: Vec<String> = this
+                                                                    .balancer_draft_ids
+                                                                    .iter()
+                                                                    .cloned()
+                                                                    .collect();
+                                                                for id in &sel {
+                                                                    this.state.assign_node_to_group(
+                                                                        id,
+                                                                        Some(gid.clone()),
+                                                                    );
+                                                                }
+                                                                this.state.save();
+                                                                this.reconnect_if_active();
+                                                                this.show_toast(if this.is_en() {
+                                                                    format!(
+                                                                        "Assigned {} node(s) to {}",
+                                                                        sel.len(),
+                                                                        gname
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "В группу «{}» добавлено узлов: {}",
+                                                                        gname,
+                                                                        sel.len()
+                                                                    )
+                                                                });
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(format!(
+                                                            "-> {}",
+                                                            truncate_str(&g.name, 12)
+                                                        ))
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .id("btn-srv-bulk-grp-clear")
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_dim)
+                                                        .hover(|s| s.bg(t.bg_hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let sel: Vec<String> = this
+                                                                .balancer_draft_ids
+                                                                .iter()
+                                                                .cloned()
+                                                                .collect();
+                                                            for id in &sel {
+                                                                this.state
+                                                                    .assign_node_to_group(id, None);
+                                                            }
+                                                            this.state.save();
+                                                            this.reconnect_if_active();
+                                                            this.show_toast(this.tr(
+                                                                "Выбранные узлы убраны из групп",
+                                                                "Selected nodes removed from groups",
+                                                            ));
+                                                            cx.notify();
+                                                        }))
+                                                        .child(self.tr("Без группы", "Ungroup")),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id("btn-srv-group-delete")
@@ -11563,6 +12031,7 @@ impl TachyonApp {
                         .child(import_card)
                         .child(balancer_card)
                         .child(filter_bar)
+                        .child(groups_bar)
                         .child(nodes_list),
                 )
                 .into_any_element()
@@ -11578,6 +12047,7 @@ impl TachyonApp {
                 .child(import_card)
                 .child(balancer_card)
                 .child(filter_bar)
+                .child(groups_bar)
                 .child(nodes_list)
                 .into_any_element()
         }
@@ -11601,6 +12071,12 @@ impl TachyonApp {
         let sid_rename = srv.id.clone();
         let sid_draft = srv.id.clone();
         let sid_bal_sel = srv.id.clone();
+        let sid_grp = srv.id.clone();
+        let grp_badge_name = srv
+            .group_id
+            .as_deref()
+            .and_then(|gid| self.state.group_name(gid))
+            .map(|n| truncate_str(n, 14));
         let in_draft = self.balancer_draft_ids.contains(&srv.id);
         let in_bal_sel = self.selected_balancer_ids.contains(&srv.id);
         let bal_tag = if srv.is_balancer {
@@ -11763,6 +12239,20 @@ impl TachyonApp {
                                                 .text_color(t.accent)
                                                 .child(bt),
                                         )
+                                    })
+                                    .when_some(grp_badge_name.clone(), |el, gn| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(t.bg_elev)
+                                                .border_1()
+                                                .border_color(t.border_hi)
+                                                .text_size(px(9.0))
+                                                .text_color(t.text_soft)
+                                                .child(gn),
+                                        )
                                     }),
                             ),
                     ),
@@ -11773,6 +12263,71 @@ impl TachyonApp {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
+                    .when(
+                        !srv.is_balancer && !self.state.node_groups.is_empty(),
+                        |el| {
+                            let lbl = grp_badge_name
+                                .clone()
+                                .unwrap_or_else(|| self.tr("+ Группа", "+ Group").to_string());
+                            let has_grp = grp_badge_name.is_some();
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("btn-node-grp-{}", srv.id)))
+                                    .px(px(6.0))
+                                    .h(px(22.0))
+                                    .rounded(px(5.0))
+                                    .bg(if has_grp { t.accent_bg } else { t.bg_elev })
+                                    .border_1()
+                                    .border_color(if has_grp { t.accent_border } else { t.border })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.5))
+                                    .text_color(if has_grp { t.accent } else { t.text_dim })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.state.node_groups.is_empty() {
+                                            return;
+                                        }
+                                        let cur = this
+                                            .state
+                                            .servers
+                                            .iter()
+                                            .find(|s| s.id == sid_grp)
+                                            .and_then(|s| s.group_id.clone());
+                                        let next_gid = match cur {
+                                            None => Some(this.state.node_groups[0].id.clone()),
+                                            Some(ref cur_id) => {
+                                                match this
+                                                    .state
+                                                    .node_groups
+                                                    .iter()
+                                                    .position(|g| g.id == *cur_id)
+                                                {
+                                                    Some(idx)
+                                                        if idx + 1
+                                                            < this.state.node_groups.len() =>
+                                                    {
+                                                        Some(
+                                                            this.state.node_groups[idx + 1]
+                                                                .id
+                                                                .clone(),
+                                                        )
+                                                    }
+                                                    _ => None,
+                                                }
+                                            }
+                                        };
+                                        this.state.assign_node_to_group(&sid_grp, next_gid);
+                                        this.state.save();
+                                        this.reconnect_if_active();
+                                        cx.notify();
+                                    }))
+                                    .child(lbl),
+                            )
+                        },
+                    )
                     .when(!srv.is_balancer, |el| {
                         el.child(
                             div()
@@ -14307,12 +14862,171 @@ impl TachyonApp {
                             this.state.vpn_prefs.autostart = next;
                             this.state.save();
                             crate::tray::set_autostart_state(next);
+                            let diag_slot = this.autostart_diag_slot.clone();
+                            let diag_eq = this.event_queue.clone();
                             std::thread::spawn(move || {
                                 crate::set_autostart(next);
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let d = crate::diagnose_windows_autostart();
+                                    if let Ok(mut g) = diag_slot.lock() {
+                                        *g = Some(d);
+                                    }
+                                    if let Ok(mut q) = diag_eq.lock() {
+                                        q.push("autostart:diag:refresh".to_string());
+                                    }
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                let _ = (diag_slot, diag_eq);
                             });
                             cx.notify();
                         }),
                     ))
+                    .when(
+                        cfg!(target_os = "windows")
+                            && (p.autostart
+                                || self.autostart_diag.runasadmin_conflict
+                                || self.autostart_diag.last_attempt_failed),
+                        |el| {
+                            let d = &self.autostart_diag;
+                            let has_issue = d.runasadmin_conflict || d.last_attempt_failed;
+                            let status_line = if has_issue {
+                                if d.registered {
+                                    self.tr(
+                                        "Автозапуск зарегистрирован, но последняя попытка не удалась",
+                                        "Autostart registered, but last launch attempt failed",
+                                    )
+                                } else {
+                                    self.tr(
+                                        "Автозапуск не активен: обнаружен конфликт запуска",
+                                        "Autostart inactive: launch conflict detected",
+                                    )
+                                }
+                            } else if d.registered {
+                                self.tr(
+                                    "Статус автозапуска: зарегистрировано",
+                                    "Autostart status: registered",
+                                )
+                            } else {
+                                self.tr(
+                                    "Статус автозапуска: проверка...",
+                                    "Autostart status: checking...",
+                                )
+                            };
+                            let mut extra_lines: Vec<String> = Vec::new();
+                            if d.runasadmin_conflict {
+                                let path_hint = d
+                                    .conflict_exe_path
+                                    .as_deref()
+                                    .unwrap_or("tachyon.exe");
+                                extra_lines.push(if self.is_en() {
+                                    format!(
+                                        "Conflict: RUNASADMIN compatibility flag is set for {path_hint} (causes 0x800702E4 under standard logon task). Uncheck \"Run this program as an administrator\" in file Properties -> Compatibility."
+                                    )
+                                } else {
+                                    format!(
+                                        "Конфликт: для {path_hint} задан флаг совместимости RUNASADMIN (ошибка 0x800702E4 при запуске задачи без повышения прав). Снимите галочку «Запускать эту программу от имени администратора» в свойствах файла -> Совместимость."
+                                    )
+                                });
+                            }
+                            if let Some(code) = d.last_task_result
+                                && d.last_attempt_failed
+                            {
+                                extra_lines.push(if self.is_en() {
+                                    format!("Last Task Scheduler result: 0x{code:08X}")
+                                } else {
+                                    format!("Последний код Планировщика заданий: 0x{code:08X}")
+                                });
+                            }
+                            if let Some(det) = d.detail.as_deref().filter(|s| !s.trim().is_empty())
+                                && !d.runasadmin_conflict
+                            {
+                                extra_lines.push(det.to_string());
+                            }
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(if has_issue { t.amber_bg } else { t.bg_elev })
+                                    .border_1()
+                                    .border_color(if has_issue { t.amber } else { t.border })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if has_issue {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if has_issue {
+                                                        t.amber
+                                                    } else {
+                                                        t.text_dim
+                                                    })
+                                                    .child(status_line),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-refresh-autostart-diag")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(t.bg_card)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.bg_hover))
+                                                    .text_size(px(10.0))
+                                                    .text_color(t.text_soft)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let diag_slot =
+                                                            this.autostart_diag_slot.clone();
+                                                        let diag_eq = this.event_queue.clone();
+                                                        std::thread::spawn(move || {
+                                                            let d =
+                                                                crate::diagnose_windows_autostart();
+                                                            if let Ok(mut g) = diag_slot.lock() {
+                                                                *g = Some(d);
+                                                            }
+                                                            if let Ok(mut q) = diag_eq.lock() {
+                                                                q.push(
+                                                                    "autostart:diag:refresh"
+                                                                        .to_string(),
+                                                                );
+                                                            }
+                                                        });
+                                                        cx.notify();
+                                                    }))
+                                                    .child(self.tr("Проверить", "Check")),
+                                            ),
+                                    )
+                                    .children(extra_lines.into_iter().map(|line| {
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(if has_issue {
+                                                t.text
+                                            } else {
+                                                t.text_dim
+                                            })
+                                            .child(line)
+                                    })),
+                            )
+                        },
+                    )
                     .when(p.autostart, |el| {
                         el.child(
                             div()
@@ -17145,6 +17859,7 @@ impl TachyonApp {
                                                     vless: encode_balancer_uri(&payload),
                                                     country: "xx".to_string(),
                                                     sub_id: None,
+                                                    group_id: None,
                                                     is_balancer: true,
                                                     balancer_mode: Some(mode),
                                                     member_count: Some(members.len()),
@@ -17328,17 +18043,108 @@ impl TachyonApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
-                                    .when(self.state.servers.is_empty(), |el| {
+                                    .when(
+                                        self.state.servers.is_empty()
+                                            && self.state.node_groups.is_empty(),
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .p(px(12.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(t.text_dim)
+                                                    .child(self.tr(
+                                                        "Список узлов пуст. Добавьте серверы во вкладке «Узлы».",
+                                                        "No nodes available. Add servers in the Nodes tab.",
+                                                    )),
+                                            )
+                                        },
+                                    )
+                                    .when(!self.state.node_groups.is_empty(), |el| {
                                         el.child(
                                             div()
-                                                .p(px(12.0))
-                                                .text_size(px(11.0))
+                                                .px(px(4.0))
+                                                .pt(px(2.0))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.text_dim)
-                                                .child(self.tr(
-                                                    "Список узлов пуст. Добавьте серверы во вкладке «Узлы».",
-                                                    "No nodes available. Add servers in the Nodes tab.",
-                                                )),
+                                                .child(self.tr("Группы узлов", "Node Groups")),
                                         )
+                                        .children(self.state.node_groups.iter().map(|g| {
+                                            let grp_act = format!("GROUP_{}", g.id);
+                                            let is_sel = current_action == grp_act;
+                                            let cnt = self
+                                                .state
+                                                .servers
+                                                .iter()
+                                                .filter(|s| {
+                                                    !s.is_balancer
+                                                        && s.group_id.as_deref()
+                                                            == Some(g.id.as_str())
+                                                })
+                                                .count();
+                                            div()
+                                                .id(SharedString::from(format!("np-grp-{}", g.id)))
+                                                .w_full()
+                                                .px(px(10.0))
+                                                .py(px(7.0))
+                                                .rounded(px(8.0))
+                                                .cursor_pointer()
+                                                .bg(if is_sel { t.accent_bg } else { t.bg_elev })
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    t.accent_border
+                                                } else {
+                                                    t.border
+                                                })
+                                                .hover(|s| s.bg(t.bg_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.apply_node_picker_action(grp_act.clone());
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .truncate()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if is_sel {
+                                                            t.accent
+                                                        } else {
+                                                            t.text
+                                                        })
+                                                        .child(g.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.bg_card)
+                                                        .text_size(px(9.5))
+                                                        .text_color(t.text_dim)
+                                                        .child(if self.is_en() {
+                                                            format!("{cnt} nodes")
+                                                        } else {
+                                                            format!("{cnt} узл.")
+                                                        }),
+                                                )
+                                        }))
+                                        .when(!self.state.servers.is_empty(), |el2| {
+                                            el2.child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .pt(px(6.0))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_dim)
+                                                    .child(self.tr("Узлы", "Nodes")),
+                                            )
+                                        })
                                     })
                                     .children(self.state.servers.iter().map(|srv| {
                                         let node_act = format!("NODE_{}", srv.id);
@@ -17504,13 +18310,17 @@ impl TachyonApp {
                                             && let Some(srv) =
                                                 this.state.servers.iter_mut().find(|s| s.id == nid)
                                         {
-                                            srv.name = new_name.clone();
-                                            if matches!(srv.country.as_str(), "xx" | "auto" | "") {
-                                                let cc = detect_country_code(&new_name);
-                                                if cc != "xx" {
-                                                    srv.country = cc;
-                                                }
-                                            }
+                                            let new_country = recompute_country_on_rename(
+                                                &srv.country,
+                                                &new_name,
+                                            );
+                                            let cleaned = clean_node_display_name(&new_name);
+                                            srv.name = if cleaned.is_empty() {
+                                                new_name.clone()
+                                            } else {
+                                                cleaned
+                                            };
+                                            srv.country = new_country;
                                             this.state.save();
                                             this.show_toast(
                                                 this.tr("Узел переименован", "Node renamed"),
@@ -17718,6 +18528,70 @@ impl TachyonApp {
                                         )
                                     }),
                             )
+                            .when(!self.state.node_groups.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_dim)
+                                                .child(self.tr(
+                                                    "Группа для новых узлов:",
+                                                    "Group for new nodes:",
+                                                )),
+                                        )
+                                        .child({
+                                            let active = self.sub_add_group_id.is_none();
+                                            div()
+                                                .id("sub-add-grp-none")
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(if active { t.accent_bg } else { t.bg_elev })
+                                                .text_size(px(10.0))
+                                                .text_color(if active {
+                                                    t.accent
+                                                } else {
+                                                    t.text_dim
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sub_add_group_id = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(self.tr("Без группы", "None"))
+                                        })
+                                        .children(self.state.node_groups.iter().map(|g| {
+                                            let gid = g.id.clone();
+                                            let active = self.sub_add_group_id.as_deref()
+                                                == Some(gid.as_str());
+                                            div()
+                                                .id(SharedString::from(format!("sub-add-grp-{gid}")))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .bg(if active { t.accent_bg } else { t.bg_elev })
+                                                .text_size(px(10.0))
+                                                .text_color(if active {
+                                                    t.accent
+                                                } else {
+                                                    t.text_soft
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.sub_add_group_id = Some(gid.clone());
+                                                    cx.notify();
+                                                }))
+                                                .child(truncate_str(&g.name, 16))
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -17816,6 +18690,7 @@ impl TachyonApp {
                                                                 country: "auto".to_string(),
                                                                 vless: uri,
                                                                 sub_id: None,
+                                                                group_id: None,
                                                                 is_balancer: true,
                                                                 balancer_mode: Some(payload.mode),
                                                                 member_count: Some(cnt),
@@ -17955,6 +18830,12 @@ impl TachyonApp {
                                                 )
                                                 .child({
                                                     let sid_merge = sid.clone();
+                                                    let sid_grp_cycle = sid.clone();
+                                                    let sub_grp_lbl = sub
+                                                        .group_id
+                                                        .as_deref()
+                                                        .and_then(|gid| self.state.group_name(gid))
+                                                        .map(|n| truncate_str(n, 14));
                                                     let is_merged = self
                                                         .state
                                                         .vpn_prefs
@@ -17970,6 +18851,97 @@ impl TachyonApp {
                                                         .flex_shrink_0()
                                                         .flex()
                                                         .gap(px(6.0))
+                                                        .when(!self.state.node_groups.is_empty(), |el| {
+                                                            let has_grp = sub_grp_lbl.is_some();
+                                                            let lbl = sub_grp_lbl.unwrap_or_else(|| {
+                                                                self.tr("Группа", "Group").to_string()
+                                                            });
+                                                            el.child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "grp-sub-{sid_grp_cycle}"
+                                                                    )))
+                                                                    .px(px(7.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(if has_grp {
+                                                                        t.accent_bg
+                                                                    } else {
+                                                                        t.bg_card
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(if has_grp {
+                                                                        t.accent
+                                                                    } else {
+                                                                        t.text_dim
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if this.state.node_groups.is_empty() {
+                                                                                return;
+                                                                            }
+                                                                            let cur = this
+                                                                                .state
+                                                                                .subscriptions
+                                                                                .iter()
+                                                                                .find(|s| s.id == sid_grp_cycle)
+                                                                                .and_then(|s| s.group_id.clone());
+                                                                            let next_gid = match cur {
+                                                                                None => Some(
+                                                                                    this.state.node_groups[0]
+                                                                                        .id
+                                                                                        .clone(),
+                                                                                ),
+                                                                                Some(ref cur_id) => {
+                                                                                    match this
+                                                                                        .state
+                                                                                        .node_groups
+                                                                                        .iter()
+                                                                                        .position(|g| g.id == *cur_id)
+                                                                                    {
+                                                                                        Some(idx)
+                                                                                            if idx + 1
+                                                                                                < this
+                                                                                                    .state
+                                                                                                    .node_groups
+                                                                                                    .len() =>
+                                                                                        {
+                                                                                            Some(
+                                                                                                this.state.node_groups
+                                                                                                    [idx + 1]
+                                                                                                    .id
+                                                                                                    .clone(),
+                                                                                            )
+                                                                                        }
+                                                                                        _ => None,
+                                                                                    }
+                                                                                }
+                                                                            };
+                                                                            if let Some(sub_mut) = this
+                                                                                .state
+                                                                                .subscriptions
+                                                                                .iter_mut()
+                                                                                .find(|s| s.id == sid_grp_cycle)
+                                                                            {
+                                                                                sub_mut.group_id = next_gid.clone();
+                                                                            }
+                                                                            for srv in &mut this.state.servers {
+                                                                                if !srv.is_balancer
+                                                                                    && srv.sub_id.as_deref()
+                                                                                        == Some(sid_grp_cycle.as_str())
+                                                                                {
+                                                                                    srv.group_id = next_gid.clone();
+                                                                                }
+                                                                            }
+                                                                            this.state.save();
+                                                                            this.reconnect_if_active();
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(lbl),
+                                                            )
+                                                        })
                                                         .child(
                                                             div()
                                                                 .id(SharedString::from(format!(
@@ -19198,6 +20170,7 @@ mod tests {
             vless: vless.to_string(),
             country: country.to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer,
             balancer_mode: None,
             member_count: None,
@@ -19320,7 +20293,7 @@ mod tests {
             ..DesyncPrefs::default()
         };
         let mut vpn = VpnPrefs {
-            tls_fragment: false,
+            tls_fragment: true,
             ..VpnPrefs::default()
         };
 
@@ -19329,7 +20302,8 @@ mod tests {
         assert_eq!(d.tlsrec_first, def.tlsrec_first);
         assert_eq!(d.fake_ttl, def.fake_ttl);
         assert_eq!(d.fake_sni, def.fake_sni);
-        assert!(vpn.tls_fragment);
+        assert_eq!(vpn.tls_fragment, VpnPrefs::default().tls_fragment);
+        assert!(!vpn.tls_fragment);
         assert_eq!(d.udp_repeats, 12);
         assert!(d.block_quic);
         assert_eq!(d.udp_out_range, "1-5");

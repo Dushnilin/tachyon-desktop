@@ -102,11 +102,27 @@ impl RecoveryState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeResult {
-    Healthy { latency_ms: u64 },
+    Healthy {
+        latency_ms: u64,
+    },
+    #[allow(dead_code)]
+    PartialFailure {
+        latency_ms: u64,
+        primary_ok: bool,
+        failed_tags: Vec<String>,
+    },
     NoRoute,
     LocalApiUnavailable,
     OutboundFailed,
     Inconclusive,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsProbeResult {
+    Ok,
+    ApiError,
+    NoAnswer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +167,11 @@ pub enum RecoveryEvent {
     ProbeReported {
         generation: u64,
         result: ProbeResult,
+    },
+    #[allow(dead_code)]
+    DnsProbeReported {
+        generation: u64,
+        result: DnsProbeResult,
     },
     /// Local `/traffic` telemetry tick; must NEVER overwrite recovery/warning state.
     TrafficStatsTick {
@@ -410,6 +431,46 @@ impl RecoveryMachine {
                         self.recovery_in_flight = false;
                         RecoveryAction::CancelTimers
                     }
+                    ProbeResult::PartialFailure {
+                        primary_ok: true,
+                        failed_tags,
+                        ..
+                    } => {
+                        self.state = RecoveryState::Connected;
+                        self.consecutive_outbound_failures = 0;
+                        self.warning_active = true;
+                        self.last_reason = Some(format!(
+                            "partial_outbound_degraded:{}",
+                            failed_tags.join(",")
+                        ));
+                        self.attempt = 0;
+                        self.recovery_in_flight = false;
+                        RecoveryAction::CancelTimers
+                    }
+                    ProbeResult::PartialFailure {
+                        primary_ok: false,
+                        failed_tags,
+                        ..
+                    } => {
+                        self.consecutive_outbound_failures =
+                            self.consecutive_outbound_failures.saturating_add(1);
+                        self.warning_active = true;
+                        self.last_reason =
+                            Some(format!("primary_outbound_failed:{}", failed_tags.join(",")));
+                        if self.consecutive_outbound_failures < 2 {
+                            return RecoveryAction::None;
+                        }
+                        self.state = RecoveryState::CheckingTunnel;
+                        if !self.policy.auto_reconnect || self.recovery_in_flight {
+                            return RecoveryAction::None;
+                        }
+                        self.consecutive_outbound_failures = 0;
+                        self.recovery_in_flight = true;
+                        self.state = RecoveryState::Reconnecting;
+                        RecoveryAction::RestartCurrent {
+                            expected_gen: self.generation,
+                        }
+                    }
                     ProbeResult::NoRoute => {
                         self.state = RecoveryState::WaitingForNetwork;
                         self.warning_active = true;
@@ -459,6 +520,38 @@ impl RecoveryMachine {
                         self.state = RecoveryState::Reconnecting;
                         RecoveryAction::RestartCurrent {
                             expected_gen: self.generation,
+                        }
+                    }
+                }
+            }
+
+            RecoveryEvent::DnsProbeReported { generation, result } => {
+                if !self.user_wants_connected || generation != self.generation {
+                    return RecoveryAction::None;
+                }
+                match result {
+                    DnsProbeResult::Ok => {
+                        if self.last_reason.as_deref() == Some("dns_probe_failed") {
+                            self.warning_active = false;
+                            self.last_reason = None;
+                        }
+                        RecoveryAction::None
+                    }
+                    DnsProbeResult::NoAnswer => {
+                        self.warning_active = true;
+                        self.last_reason = Some("dns_probe_failed".to_string());
+                        RecoveryAction::None
+                    }
+                    DnsProbeResult::ApiError => {
+                        self.warning_active = true;
+                        self.last_reason = Some("local_api_unavailable".to_string());
+                        self.state = RecoveryState::CheckingTunnel;
+                        if !self.recovery_in_flight {
+                            RecoveryAction::CheckLocalService {
+                                expected_gen: self.generation,
+                            }
+                        } else {
+                            RecoveryAction::None
                         }
                     }
                 }
@@ -990,5 +1083,213 @@ mod tests {
         assert!(!clean.contains("sub.example.com"));
         assert!(!clean.contains("abc123"));
         assert!(clean.contains("[redacted]"));
+    }
+
+    #[test]
+    fn scenario_13_hot_reload_generation_drops_stale_probes_and_accepts_new() {
+        let mut m = connected_machine(RecoveryPolicy::default());
+        assert_eq!(m.generation, 1);
+
+        // Hot reload bumps generation from 1 -> 2 and finishes startup
+        assert_eq!(
+            m.handle(RecoveryEvent::UserConnect {
+                generation: 2,
+                policy: RecoveryPolicy::default(),
+            }),
+            RecoveryAction::CancelTimers
+        );
+        assert_eq!(
+            m.handle(RecoveryEvent::StartCompleted {
+                generation: 2,
+                outcome: StartOutcome::Started,
+            }),
+            RecoveryAction::CancelTimers
+        );
+        assert_eq!(m.state, RecoveryState::Connected);
+
+        // Stale gen 1 failures are dropped completely
+        for _ in 0..3 {
+            assert_eq!(
+                m.handle(RecoveryEvent::ProbeReported {
+                    generation: 1,
+                    result: ProbeResult::OutboundFailed,
+                }),
+                RecoveryAction::None
+            );
+        }
+        assert_eq!(m.state, RecoveryState::Connected);
+        assert_eq!(m.consecutive_outbound_failures, 0);
+        assert!(!m.warning_active);
+
+        // Current gen 2 failures are accepted normally
+        assert_eq!(
+            m.handle(RecoveryEvent::ProbeReported {
+                generation: 2,
+                result: ProbeResult::OutboundFailed,
+            }),
+            RecoveryAction::None
+        );
+        assert_eq!(
+            m.handle(RecoveryEvent::ProbeReported {
+                generation: 2,
+                result: ProbeResult::OutboundFailed,
+            }),
+            RecoveryAction::RestartCurrent { expected_gen: 2 }
+        );
+        assert_eq!(m.state, RecoveryState::Reconnecting);
+    }
+
+    #[test]
+    fn scenario_14_multi_outbound_partial_failure_distinguishes_primary_vs_auxiliary() {
+        // (a) Primary works, auxiliary tag fails -> warning set, stays Connected, no restart
+        let mut m = connected_machine(RecoveryPolicy::default());
+        for _ in 0..3 {
+            assert_eq!(
+                m.handle(RecoveryEvent::ProbeReported {
+                    generation: 1,
+                    result: ProbeResult::PartialFailure {
+                        latency_ms: 48,
+                        primary_ok: true,
+                        failed_tags: vec!["aux-eu".to_string()],
+                    },
+                }),
+                RecoveryAction::CancelTimers
+            );
+            assert_eq!(m.state, RecoveryState::Connected);
+            assert!(m.warning_active);
+            assert_eq!(
+                m.last_reason.as_deref(),
+                Some("partial_outbound_degraded:aux-eu")
+            );
+            assert_eq!(m.consecutive_outbound_failures, 0);
+            assert!(!m.recovery_in_flight);
+        }
+
+        // (b) Primary fails while auxiliary tag succeeds -> 2 failures trigger RestartCurrent
+        let mut m2 = connected_machine(RecoveryPolicy::default());
+        assert_eq!(
+            m2.handle(RecoveryEvent::ProbeReported {
+                generation: 1,
+                result: ProbeResult::PartialFailure {
+                    latency_ms: 0,
+                    primary_ok: false,
+                    failed_tags: vec!["proxy".to_string()],
+                },
+            }),
+            RecoveryAction::None
+        );
+        assert!(m2.warning_active);
+        assert_eq!(
+            m2.last_reason.as_deref(),
+            Some("primary_outbound_failed:proxy")
+        );
+        assert_eq!(m2.consecutive_outbound_failures, 1);
+
+        assert_eq!(
+            m2.handle(RecoveryEvent::ProbeReported {
+                generation: 1,
+                result: ProbeResult::PartialFailure {
+                    latency_ms: 0,
+                    primary_ok: false,
+                    failed_tags: vec!["proxy".to_string()],
+                },
+            }),
+            RecoveryAction::RestartCurrent { expected_gen: 1 }
+        );
+        assert_eq!(m2.state, RecoveryState::Reconnecting);
+        assert!(m2.recovery_in_flight);
+    }
+
+    #[test]
+    fn scenario_15_dns_probe_reported_handles_no_answer_api_error_stale_and_ok() {
+        let mut m = connected_machine(RecoveryPolicy::default());
+
+        // Stale generation ignored
+        assert_eq!(
+            m.handle(RecoveryEvent::DnsProbeReported {
+                generation: 99,
+                result: DnsProbeResult::NoAnswer,
+            }),
+            RecoveryAction::None
+        );
+        assert!(!m.warning_active);
+
+        // NoAnswer sets dns_probe_failed warning without restarting TUN
+        assert_eq!(
+            m.handle(RecoveryEvent::DnsProbeReported {
+                generation: 1,
+                result: DnsProbeResult::NoAnswer,
+            }),
+            RecoveryAction::None
+        );
+        assert_eq!(m.state, RecoveryState::Connected);
+        assert!(m.warning_active);
+        assert_eq!(m.last_reason.as_deref(), Some("dns_probe_failed"));
+        assert!(!m.recovery_in_flight);
+
+        // Ok clears dns_probe_failed warning
+        assert_eq!(
+            m.handle(RecoveryEvent::DnsProbeReported {
+                generation: 1,
+                result: DnsProbeResult::Ok,
+            }),
+            RecoveryAction::None
+        );
+        assert_eq!(m.state, RecoveryState::Connected);
+        assert!(!m.warning_active);
+        assert_eq!(m.last_reason, None);
+
+        // ApiError triggers CheckLocalService when not already recovering
+        assert_eq!(
+            m.handle(RecoveryEvent::DnsProbeReported {
+                generation: 1,
+                result: DnsProbeResult::ApiError,
+            }),
+            RecoveryAction::CheckLocalService { expected_gen: 1 }
+        );
+        assert_eq!(m.state, RecoveryState::CheckingTunnel);
+        assert!(m.warning_active);
+        assert_eq!(m.last_reason.as_deref(), Some("local_api_unavailable"));
+
+        // If recovery is in flight, ApiError does not spawn duplicate CheckLocalService
+        m.recovery_in_flight = true;
+        assert_eq!(
+            m.handle(RecoveryEvent::DnsProbeReported {
+                generation: 1,
+                result: DnsProbeResult::ApiError,
+            }),
+            RecoveryAction::None
+        );
+    }
+
+    #[test]
+    fn scenario_16_short_wake_unchanged_ip_triggers_probe_and_stays_connected() {
+        let mut m = connected_machine(RecoveryPolicy::default());
+        let wifi = snap(
+            Some("en0"),
+            Some(Ipv4Addr::new(192, 168, 1, 1)),
+            Some(Ipv4Addr::new(192, 168, 1, 10)),
+            Some(Ipv4Addr::new(1, 1, 1, 1)),
+            true,
+        );
+        m.last_snapshot = Some(wifi.clone());
+
+        assert_eq!(
+            m.handle(RecoveryEvent::NetworkChanged {
+                snapshot: wifi,
+                wake: true,
+            }),
+            RecoveryAction::ProbeNow
+        );
+        assert_eq!(
+            m.handle(RecoveryEvent::ProbeReported {
+                generation: 1,
+                result: ProbeResult::Healthy { latency_ms: 28 },
+            }),
+            RecoveryAction::CancelTimers
+        );
+        assert_eq!(m.state, RecoveryState::Connected);
+        assert!(!m.warning_active);
+        assert!(!m.recovery_in_flight);
     }
 }

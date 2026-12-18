@@ -14,6 +14,8 @@ pub struct ServerNode {
     pub country: String,
     pub vless: String,
     pub sub_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub is_balancer: bool,
     pub balancer_mode: Option<String>,
     pub member_count: Option<usize>,
@@ -70,10 +72,19 @@ pub struct SubscriptionItem {
     pub meta: Option<SubscriptionMeta>,
     pub auto_update_hours: u32,
     pub last_updated_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 #[allow(dead_code)]
 pub type SubscriptionEntry = SubscriptionItem;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeGroup {
+    pub id: String,
+    pub name: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -168,7 +179,7 @@ pub struct VpnPrefs {
     pub adblock_custom_urls: Vec<String>,
     #[serde(default)]
     pub adblock_custom_rules: Vec<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub tls_fragment: bool,
     #[serde(default)]
     pub relay_id: String,
@@ -398,7 +409,7 @@ impl Default for VpnPrefs {
             adblock: false,
             adblock_custom_urls: Vec::new(),
             adblock_custom_rules: Vec::new(),
-            tls_fragment: true,
+            tls_fragment: false,
             relay_id: String::new(),
             balancer_mode: default_balancer_mode(),
             balancer_pool: default_balancer_pool(),
@@ -1230,6 +1241,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionItem>,
     #[serde(default)]
+    pub node_groups: Vec<NodeGroup>,
+    #[serde(default)]
     pub vpn_prefs: VpnPrefs,
     #[serde(default)]
     pub desync_prefs: DesyncPrefs,
@@ -1269,6 +1282,7 @@ impl Default for PersistedState {
             servers: Vec::new(),
             active_id: String::new(),
             subscriptions: Vec::new(),
+            node_groups: Vec::new(),
             vpn_prefs: VpnPrefs::default(),
             desync_prefs: DesyncPrefs::default(),
             list_modes: default_route_actions(),
@@ -1429,6 +1443,148 @@ impl PersistedState {
             .filter(|v| v.as_str() != "off")
             .count();
         cat_cnt + self.custom_rules.len() + self.routed_apps.len()
+    }
+
+    pub fn create_node_group(&mut self, name: &str) -> String {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let needle = trimmed.to_lowercase();
+        if let Some(existing) = self
+            .node_groups
+            .iter()
+            .find(|g| g.name.trim().to_lowercase() == needle)
+        {
+            return existing.id.clone();
+        }
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let mut n = self.node_groups.len() + 1;
+        let id = loop {
+            let candidate = format!("grp-{ms}-{n}");
+            if !self.node_groups.iter().any(|g| g.id == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.node_groups.push(NodeGroup {
+            id: id.clone(),
+            name: trimmed.to_string(),
+        });
+        id
+    }
+
+    #[allow(dead_code)]
+    pub fn rename_node_group(&mut self, group_id: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let needle = trimmed.to_lowercase();
+        if self
+            .node_groups
+            .iter()
+            .any(|g| g.id != group_id && g.name.trim().to_lowercase() == needle)
+        {
+            return false;
+        }
+        let Some(grp) = self.node_groups.iter_mut().find(|g| g.id == group_id) else {
+            return false;
+        };
+        grp.name = trimmed.to_string();
+        true
+    }
+
+    pub fn delete_node_group(&mut self, group_id: &str) {
+        self.node_groups.retain(|g| g.id != group_id);
+        for srv in &mut self.servers {
+            if srv.group_id.as_deref() == Some(group_id) {
+                srv.group_id = None;
+            }
+        }
+        for sub in &mut self.subscriptions {
+            if sub.group_id.as_deref() == Some(group_id) {
+                sub.group_id = None;
+            }
+        }
+        let target_action = format!("GROUP_{group_id}");
+        for mode in self.list_modes.values_mut() {
+            if mode.trim() == target_action {
+                *mode = "vpn".to_string();
+            }
+        }
+        for rule in &mut self.custom_rules {
+            if rule.action.trim() == target_action {
+                rule.action = "vpn".to_string();
+            }
+        }
+    }
+
+    pub fn assign_node_to_group(&mut self, node_id: &str, group_id: Option<String>) {
+        let resolved = group_id.and_then(|gid| {
+            let trimmed = gid.trim();
+            if !trimmed.is_empty() && self.node_groups.iter().any(|g| g.id == trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        });
+        if let Some(srv) = self.servers.iter_mut().find(|s| s.id == node_id) {
+            srv.group_id = resolved;
+        }
+    }
+
+    pub fn group_name(&self, group_id: &str) -> Option<&str> {
+        self.node_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.as_str())
+    }
+
+    pub fn build_group_balancer_uri(&self, group_id: &str) -> Option<String> {
+        let nodes: Vec<&ServerNode> = self
+            .servers
+            .iter()
+            .filter(|s| {
+                if s.is_balancer || s.group_id.as_deref() != Some(group_id) {
+                    return false;
+                }
+                let trimmed = s.vless.trim();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with(crate::vpn::BALANCER_URI_PREFIX)
+                    && !trimmed.starts_with("balancer://")
+            })
+            .collect();
+        if nodes.is_empty() {
+            return None;
+        }
+        if nodes.len() == 1 {
+            return Some(nodes[0].vless.trim().to_string());
+        }
+        let members: Vec<crate::vpn::BalancerMember> = nodes
+            .iter()
+            .map(|s| crate::vpn::BalancerMember {
+                name: s.name.clone(),
+                vless: s.vless.trim().to_string(),
+                country: s.country.clone(),
+            })
+            .collect();
+        let payload = crate::vpn::BalancerPayload {
+            name: self.group_name(group_id).unwrap_or(group_id).to_string(),
+            mode: self.vpn_prefs.balancer_mode.clone(),
+            url: self.vpn_prefs.balancer_url.clone(),
+            interval: self.vpn_prefs.balancer_interval.clone(),
+            tolerance: self.vpn_prefs.balancer_tolerance,
+            pool: self.vpn_prefs.balancer_pool as u32,
+            pool_tolerance: self.vpn_prefs.balancer_tolerance,
+            sticky_hash: self.vpn_prefs.balancer_sticky_hash.clone(),
+            quota_mib: self.vpn_prefs.balancer_quota_mib,
+            members,
+        };
+        Some(crate::vpn::encode_balancer_uri(&payload))
     }
 
     /// Build the JSON payload expected by `VpnManager::connect` (`ConnectOptions::parse`).
@@ -1628,7 +1784,7 @@ impl PersistedState {
             }
         }
 
-        // Collect all referenced `NODE_<id>` outbounds from community lists and custom rules
+        // Collect all referenced `NODE_<id>` and `GROUP_<id>` outbounds from community lists and custom rules
         let mut extra_nodes: Vec<serde_json::Value> = Vec::new();
         let mut seen_extra_tags = std::collections::HashSet::new();
         let referenced_actions = community_lists
@@ -1647,6 +1803,14 @@ impl PersistedState {
                 extra_nodes.push(serde_json::json!({
                     "tag": act,
                     "vless": srv.vless,
+                }));
+            } else if let Some(gid) = act.strip_prefix("GROUP_")
+                && let Some(uri) = self.build_group_balancer_uri(gid)
+                && seen_extra_tags.insert(act.to_string())
+            {
+                extra_nodes.push(serde_json::json!({
+                    "tag": act,
+                    "vless": uri,
                 }));
             }
         }
@@ -1923,8 +2087,340 @@ pub fn clean_node_display_name(name: &str) -> String {
     }
 }
 
+pub const ISO_COUNTRIES: &[(&str, &str, &str)] = &[
+    ("ad", "Andorra", "Андорра"),
+    ("ae", "UAE", "ОАЭ"),
+    ("af", "Afghanistan", "Афганистан"),
+    ("ag", "Antigua and Barbuda", "Антигуа и Барбуда"),
+    ("ai", "Anguilla", "Ангилья"),
+    ("al", "Albania", "Албания"),
+    ("am", "Armenia", "Армения"),
+    ("ao", "Angola", "Ангола"),
+    ("aq", "Antarctica", "Антарктида"),
+    ("ar", "Argentina", "Аргентина"),
+    ("as", "American Samoa", "Американское Самоа"),
+    ("at", "Austria", "Австрия"),
+    ("au", "Australia", "Австралия"),
+    ("aw", "Aruba", "Аруба"),
+    ("ax", "Aland Islands", "Аландские острова"),
+    ("az", "Azerbaijan", "Азербайджан"),
+    ("ba", "Bosnia and Herzegovina", "Босния и Герцеговина"),
+    ("bb", "Barbados", "Барбадос"),
+    ("bd", "Bangladesh", "Бангладеш"),
+    ("be", "Belgium", "Бельгия"),
+    ("bf", "Burkina Faso", "Буркина-Фасо"),
+    ("bg", "Bulgaria", "Болгария"),
+    ("bh", "Bahrain", "Бахрейн"),
+    ("bi", "Burundi", "Бурунди"),
+    ("bj", "Benin", "Бенин"),
+    ("bl", "Saint Barthelemy", "Сен-Бартелеми"),
+    ("bm", "Bermuda", "Бермуды"),
+    ("bn", "Brunei", "Бруней"),
+    ("bo", "Bolivia", "Боливия"),
+    ("bq", "Caribbean Netherlands", "Карибские Нидерланды"),
+    ("br", "Brazil", "Бразилия"),
+    ("bs", "Bahamas", "Багамы"),
+    ("bt", "Bhutan", "Бутан"),
+    ("bv", "Bouvet Island", "Остров Буве"),
+    ("bw", "Botswana", "Ботсвана"),
+    ("by", "Belarus", "Беларусь"),
+    ("bz", "Belize", "Белиз"),
+    ("ca", "Canada", "Канада"),
+    ("cc", "Cocos Islands", "Кокосовые острова"),
+    ("cd", "DR Congo", "ДР Конго"),
+    ("cf", "Central African Republic", "ЦАР"),
+    ("cg", "Republic of the Congo", "Республика Конго"),
+    ("ch", "Switzerland", "Швейцария"),
+    ("ci", "Cote d'Ivoire", "Кот-д'Ивуар"),
+    ("ck", "Cook Islands", "Острова Кука"),
+    ("cl", "Chile", "Чили"),
+    ("cm", "Cameroon", "Камерун"),
+    ("cn", "China", "Китай"),
+    ("co", "Colombia", "Колумбия"),
+    ("cr", "Costa Rica", "Коста-Рика"),
+    ("cu", "Cuba", "Куба"),
+    ("cv", "Cabo Verde", "Кабо-Верде"),
+    ("cw", "Curacao", "Кюрасао"),
+    ("cx", "Christmas Island", "Остров Рождества"),
+    ("cy", "Cyprus", "Кипр"),
+    ("cz", "Czechia", "Чехия"),
+    ("de", "Germany", "Германия"),
+    ("dj", "Djibouti", "Джибути"),
+    ("dk", "Denmark", "Дания"),
+    ("dm", "Dominica", "Доминика"),
+    ("do", "Dominican Republic", "Доминиканская Республика"),
+    ("dz", "Algeria", "Алжир"),
+    ("ec", "Ecuador", "Эквадор"),
+    ("ee", "Estonia", "Эстония"),
+    ("eg", "Egypt", "Египет"),
+    ("eh", "Western Sahara", "Западная Сахара"),
+    ("er", "Eritrea", "Эритрея"),
+    ("es", "Spain", "Испания"),
+    ("et", "Ethiopia", "Эфиопия"),
+    ("eu", "Europe", "Европа"),
+    ("fi", "Finland", "Финляндия"),
+    ("fj", "Fiji", "Фиджи"),
+    ("fk", "Falkland Islands", "Фолклендские острова"),
+    ("fm", "Micronesia", "Микронезия"),
+    ("fo", "Faroe Islands", "Фарерские острова"),
+    ("fr", "France", "Франция"),
+    ("ga", "Gabon", "Габон"),
+    ("gb", "United Kingdom", "Великобритания"),
+    ("gd", "Grenada", "Гренада"),
+    ("ge", "Georgia", "Грузия"),
+    ("gf", "French Guiana", "Французская Гвиана"),
+    ("gg", "Guernsey", "Гернси"),
+    ("gh", "Ghana", "Гана"),
+    ("gi", "Gibraltar", "Гибралтар"),
+    ("gl", "Greenland", "Гренландия"),
+    ("gm", "Gambia", "Гамбия"),
+    ("gn", "Guinea", "Гвинея"),
+    ("gp", "Guadeloupe", "Гваделупа"),
+    ("gq", "Equatorial Guinea", "Экваториальная Гвинея"),
+    ("gr", "Greece", "Греция"),
+    ("gs", "South Georgia", "Южная Георгия"),
+    ("gt", "Guatemala", "Гватемала"),
+    ("gu", "Guam", "Гуам"),
+    ("gw", "Guinea-Bissau", "Гвинея-Бисау"),
+    ("gy", "Guyana", "Гайана"),
+    ("hk", "Hong Kong", "Гонконг"),
+    (
+        "hm",
+        "Heard and McDonald Islands",
+        "Острова Херд и Макдональд",
+    ),
+    ("hn", "Honduras", "Гондурас"),
+    ("hr", "Croatia", "Хорватия"),
+    ("ht", "Haiti", "Гаити"),
+    ("hu", "Hungary", "Венгрия"),
+    ("id", "Indonesia", "Индонезия"),
+    ("ie", "Ireland", "Ирландия"),
+    ("il", "Israel", "Израиль"),
+    ("im", "Isle of Man", "Остров Мэн"),
+    ("in", "India", "Индия"),
+    (
+        "io",
+        "British Indian Ocean Territory",
+        "Британская территория в Индийском океане",
+    ),
+    ("iq", "Iraq", "Ирак"),
+    ("ir", "Iran", "Иран"),
+    ("is", "Iceland", "Исландия"),
+    ("it", "Italy", "Италия"),
+    ("je", "Jersey", "Джерси"),
+    ("jm", "Jamaica", "Ямайка"),
+    ("jo", "Jordan", "Иордания"),
+    ("jp", "Japan", "Япония"),
+    ("ke", "Kenya", "Кения"),
+    ("kg", "Kyrgyzstan", "Кыргызстан"),
+    ("kh", "Cambodia", "Камбоджа"),
+    ("ki", "Kiribati", "Кирибати"),
+    ("km", "Comoros", "Коморы"),
+    ("kn", "Saint Kitts and Nevis", "Сент-Китс и Невис"),
+    ("kp", "North Korea", "КНДР"),
+    ("kr", "South Korea", "Южная Корея"),
+    ("kw", "Kuwait", "Кувейт"),
+    ("ky", "Cayman Islands", "Каймановы острова"),
+    ("kz", "Kazakhstan", "Казахстан"),
+    ("la", "Laos", "Лаос"),
+    ("lb", "Lebanon", "Ливан"),
+    ("lc", "Saint Lucia", "Сент-Люсия"),
+    ("li", "Liechtenstein", "Лихтенштейн"),
+    ("lk", "Sri Lanka", "Шри-Ланка"),
+    ("lr", "Liberia", "Либерия"),
+    ("ls", "Lesotho", "Лесото"),
+    ("lt", "Lithuania", "Литва"),
+    ("lu", "Luxembourg", "Люксембург"),
+    ("lv", "Latvia", "Латвия"),
+    ("ly", "Libya", "Ливия"),
+    ("ma", "Morocco", "Марокко"),
+    ("mc", "Monaco", "Монако"),
+    ("md", "Moldova", "Молдова"),
+    ("me", "Montenegro", "Черногория"),
+    ("mf", "Saint Martin", "Сен-Мартен"),
+    ("mg", "Madagascar", "Мадагаскар"),
+    ("mh", "Marshall Islands", "Маршалловы Острова"),
+    ("mk", "North Macedonia", "Северная Македония"),
+    ("ml", "Mali", "Мали"),
+    ("mm", "Myanmar", "Мьянма"),
+    ("mn", "Mongolia", "Монголия"),
+    ("mo", "Macau", "Макао"),
+    (
+        "mp",
+        "Northern Mariana Islands",
+        "Северные Марианские острова",
+    ),
+    ("mq", "Martinique", "Мартиника"),
+    ("mr", "Mauritania", "Мавритания"),
+    ("ms", "Montserrat", "Монтсеррат"),
+    ("mt", "Malta", "Мальта"),
+    ("mu", "Mauritius", "Маврикий"),
+    ("mv", "Maldives", "Мальдивы"),
+    ("mw", "Malawi", "Малави"),
+    ("mx", "Mexico", "Мексика"),
+    ("my", "Malaysia", "Малайзия"),
+    ("mz", "Mozambique", "Мозамбик"),
+    ("na", "Namibia", "Намибия"),
+    ("nc", "New Caledonia", "Новая Каледония"),
+    ("ne", "Niger", "Нигер"),
+    ("nf", "Norfolk Island", "Остров Норфолк"),
+    ("ng", "Nigeria", "Нигерия"),
+    ("ni", "Nicaragua", "Никарагуа"),
+    ("nl", "Netherlands", "Нидерланды"),
+    ("no", "Norway", "Норвегия"),
+    ("np", "Nepal", "Непал"),
+    ("nr", "Nauru", "Науру"),
+    ("nu", "Niue", "Ниуэ"),
+    ("nz", "New Zealand", "Новая Зеландия"),
+    ("om", "Oman", "Оман"),
+    ("pa", "Panama", "Панама"),
+    ("pe", "Peru", "Перу"),
+    ("pf", "French Polynesia", "Французская Полинезия"),
+    ("pg", "Papua New Guinea", "Папуа-Новая Гвинея"),
+    ("ph", "Philippines", "Филиппины"),
+    ("pk", "Pakistan", "Пакистан"),
+    ("pl", "Poland", "Польша"),
+    ("pm", "Saint Pierre and Miquelon", "Сен-Пьер и Микелон"),
+    ("pn", "Pitcairn Islands", "Острова Питкэрн"),
+    ("pr", "Puerto Rico", "Пуэрто-Рико"),
+    ("ps", "Palestine", "Палестина"),
+    ("pt", "Portugal", "Португалия"),
+    ("pw", "Palau", "Палау"),
+    ("py", "Paraguay", "Парагвай"),
+    ("qa", "Qatar", "Катар"),
+    ("re", "Reunion", "Реюньон"),
+    ("ro", "Romania", "Румыния"),
+    ("rs", "Serbia", "Сербия"),
+    ("ru", "Russia", "Россия"),
+    ("rw", "Rwanda", "Руанда"),
+    ("sa", "Saudi Arabia", "Саудовская Аравия"),
+    ("sb", "Solomon Islands", "Соломоновы Острова"),
+    ("sc", "Seychelles", "Сейшелы"),
+    ("sd", "Sudan", "Судан"),
+    ("se", "Sweden", "Швеция"),
+    ("sg", "Singapore", "Сингапур"),
+    ("sh", "Saint Helena", "Остров Святой Елены"),
+    ("si", "Slovenia", "Словения"),
+    ("sj", "Svalbard and Jan Mayen", "Шпицберген и Ян-Майен"),
+    ("sk", "Slovakia", "Словакия"),
+    ("sl", "Sierra Leone", "Сьерра-Леоне"),
+    ("sm", "San Marino", "Сан-Марино"),
+    ("sn", "Senegal", "Сенегал"),
+    ("so", "Somalia", "Сомали"),
+    ("sr", "Suriname", "Суринам"),
+    ("ss", "South Sudan", "Южный Судан"),
+    ("st", "Sao Tome and Principe", "Сан-Томе и Принсипи"),
+    ("sv", "El Salvador", "Сальвадор"),
+    ("sx", "Sint Maarten", "Синт-Мартен"),
+    ("sy", "Syria", "Сирия"),
+    ("sz", "Eswatini", "Эсватини"),
+    ("tc", "Turks and Caicos Islands", "Теркс и Кайкос"),
+    ("td", "Chad", "Чад"),
+    (
+        "tf",
+        "French Southern Territories",
+        "Французские Южные территории",
+    ),
+    ("tg", "Togo", "Того"),
+    ("th", "Thailand", "Таиланд"),
+    ("tj", "Tajikistan", "Таджикистан"),
+    ("tk", "Tokelau", "Токелау"),
+    ("tl", "Timor-Leste", "Восточный Тимор"),
+    ("tm", "Turkmenistan", "Туркменистан"),
+    ("tn", "Tunisia", "Тунис"),
+    ("to", "Tonga", "Тонга"),
+    ("tr", "Turkey", "Турция"),
+    ("tt", "Trinidad and Tobago", "Тринидад и Тобаго"),
+    ("tv", "Tuvalu", "Тувалу"),
+    ("tw", "Taiwan", "Тайвань"),
+    ("tz", "Tanzania", "Танзания"),
+    ("ua", "Ukraine", "Украина"),
+    ("ug", "Uganda", "Уганда"),
+    (
+        "um",
+        "U.S. Minor Outlying Islands",
+        "Внешние малые острова США",
+    ),
+    ("us", "United States", "США"),
+    ("uy", "Uruguay", "Уругвай"),
+    ("uz", "Uzbekistan", "Узбекистан"),
+    ("va", "Vatican City", "Ватикан"),
+    (
+        "vc",
+        "Saint Vincent and the Grenadines",
+        "Сент-Винсент и Гренадины",
+    ),
+    ("ve", "Venezuela", "Венесуэла"),
+    (
+        "vg",
+        "British Virgin Islands",
+        "Британские Виргинские острова",
+    ),
+    (
+        "vi",
+        "U.S. Virgin Islands",
+        "Американские Виргинские острова",
+    ),
+    ("vn", "Vietnam", "Вьетнам"),
+    ("vu", "Vanuatu", "Вануату"),
+    ("wf", "Wallis and Futuna", "Уоллис и Футуна"),
+    ("ws", "Samoa", "Самоа"),
+    ("ye", "Yemen", "Йемен"),
+    ("yt", "Mayotte", "Майотта"),
+    ("za", "South Africa", "ЮАР"),
+    ("zm", "Zambia", "Замбия"),
+    ("zw", "Zimbabwe", "Зимбабве"),
+];
+
+pub fn is_known_country_code(cc: &str) -> bool {
+    let lower = cc.trim().to_ascii_lowercase();
+    let code = if lower == "uk" { "gb" } else { lower.as_str() };
+    ISO_COUNTRIES
+        .binary_search_by_key(&code, |(c, _, _)| *c)
+        .is_ok()
+}
+
+fn contains_word_boundary(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + haystack[idx..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+pub fn recompute_country_on_rename(old_country: &str, new_name: &str) -> String {
+    let old = old_country.trim().to_ascii_lowercase();
+    if old == "xx" {
+        return "xx".to_string();
+    }
+    let detected = detect_country_code(new_name);
+    if detected != "auto" {
+        return detected;
+    }
+    if old.is_empty() {
+        "auto".to_string()
+    } else if old == "uk" {
+        "gb".to_string()
+    } else {
+        old
+    }
+}
+
 pub fn detect_country_code(name: &str) -> String {
-    // 1. Check Unicode Regional Indicator pairs (`🇫🇮` = U+1F1EB U+1F1EE -> "fi")
+    // 1. Check Unicode Regional Indicator pairs
     let chars: Vec<char> = name.chars().collect();
     let mut i = 0;
     while i + 1 < chars.len() {
@@ -1934,13 +2430,35 @@ pub fn detect_country_code(name: &str) -> String {
             let b1 = b'a' + (c1 - 0x1F1E6) as u8;
             let b2 = b'a' + (c2 - 0x1F1E6) as u8;
             let code = String::from_utf8_lossy(&[b1, b2]).to_string();
-            return if code == "uk" { "gb".to_string() } else { code };
+            let normalized = if code == "uk" { "gb" } else { code.as_str() };
+            if is_known_country_code(normalized) {
+                return normalized.to_string();
+            }
         }
         i += 1;
     }
 
-    // 2. Check Russian & English country / city names (word-boundary safe for short tokens)
+    // 2. Check multi-word official ISO names first (longest match wins)
     let lower = name.to_lowercase();
+    let mut best_multi: Option<(usize, &'static str)> = None;
+    for &(cc, en, ru) in ISO_COUNTRIES {
+        for raw_pat in [en, ru] {
+            if raw_pat.contains(' ') || raw_pat.contains('-') {
+                let pat = raw_pat.to_lowercase();
+                if pat.chars().count() >= 4
+                    && contains_word_boundary(&lower, &pat)
+                    && best_multi.is_none_or(|(best_len, _)| pat.len() > best_len)
+                {
+                    best_multi = Some((pat.len(), cc));
+                }
+            }
+        }
+    }
+    if let Some((_, cc)) = best_multi {
+        return cc.to_string();
+    }
+
+    // 2b. Check Russian & English country / city stems and word-bounded short tokens
     let lower_words: Vec<&str> = lower
         .split(|c: char| !c.is_alphabetic() && !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
@@ -2025,7 +2543,7 @@ pub fn detect_country_code(name: &str) -> String {
             "ch",
         ),
         (&["австри", "austria", "вена", "vienna"][..], "at"),
-        (&["чехи", "czech", "прага", "prague"][..], "cz"),
+        (&["чехи", "czech", "czechia", "прага", "prague"][..], "cz"),
         (&["беларус", "минск", "belarus", "minsk"][..], "by"),
         (
             &["казахст", "алмат", "астан", "kazakhstan", "almaty"][..],
@@ -2050,11 +2568,26 @@ pub fn detect_country_code(name: &str) -> String {
         (&["сингапур", "singapore"][..], "sg"),
         (&["япони", "japan", "токио", "tokyo", "осака"][..], "jp"),
         (
+            &[
+                "северная корея",
+                "северной корее",
+                "north korea",
+                "кндр",
+                "dprk",
+                "пхеньян",
+                "pyongyang",
+            ][..],
+            "kp",
+        ),
+        (
             &["корея", "корее", "корей", "korea", "сеул", "seoul"][..],
             "kr",
         ),
         (&["гонконг", "hong kong", "hongkong"][..], "hk"),
-        (&["оаэ", "эмират", "дубай", "dubai"][..], "ae"),
+        (
+            &["оаэ", "эмират", "united arab emirates", "дубай", "dubai"][..],
+            "ae",
+        ),
         (
             &["канад", "canada", "торонто", "toronto", "монреаль"][..],
             "ca",
@@ -2063,17 +2596,140 @@ pub fn detect_country_code(name: &str) -> String {
         (&["румын", "romania", "бухарест", "bucharest"][..], "ro"),
         (&["венгр", "hungary", "будапешт", "budapest"][..], "hu"),
         (&["норвег", "norway", "осло", "oslo"][..], "no"),
+        (&["иордан", "jordan"][..], "jo"),
         (&["дани", "denmark", "копенгаген", "copenhagen"][..], "dk"),
         (&["ирланд", "ireland", "дублин", "dublin"][..], "ie"),
         (&["израил", "israel", "тель-авив"][..], "il"),
+        (&["индонез", "indonesia", "джакарт", "jakarta"][..], "id"),
         (&["индия", "индии", "india", "мумбаи", "mumbai"][..], "in"),
         (&["бразил", "brazil", "сан-паулу"][..], "br"),
         (&["австрал", "australia", "сидней", "sydney"][..], "au"),
         (&["молдов", "moldova", "кишин"][..], "md"),
+        (
+            &["южная георгия", "south georgia", "south sandwich"][..],
+            "gs",
+        ),
         (&["грузи", "georgia", "тбилиси", "tbilisi"][..], "ge"),
         (&["армени", "armenia", "ереван", "yerevan"][..], "am"),
         (&["азербайджан", "azerbaijan", "баку", "baku"][..], "az"),
         (&["узбекист", "uzbekistan", "ташкент", "tashkent"][..], "uz"),
+        (&["исланд", "iceland", "рейкьявик", "reykjavik"][..], "is"),
+        (&["португал", "portugal", "лиссабон", "lisbon"][..], "pt"),
+        (&["греци", "greece"][..], "gr"),
+        (&["мексик", "mexico", "мехико"][..], "mx"),
+        (&["серби", "serbia", "белград", "belgrade"][..], "rs"),
+        (&["хорват", "croatia", "загреб", "zagreb"][..], "hr"),
+        (&["словен", "slovenia", "любля", "ljubljana"][..], "si"),
+        (&["словак", "slovakia", "братислав", "bratislava"][..], "sk"),
+        (&["саудов", "saudi", "riyadh"][..], "sa"),
+        (&["кувейт", "kuwait"][..], "kw"),
+        (
+            &["вьетнам", "vietnam", "хошимин", "ho chi minh", "сайгон"][..],
+            "vn",
+        ),
+        (
+            &["таиланд", "тайланд", "thailand", "бангкок", "bangkok"][..],
+            "th",
+        ),
+        (&["филиппин", "philippines"][..], "ph"),
+        (&["малайз", "malaysia", "куала", "kuala lumpur"][..], "my"),
+        (&["тайван", "taiwan", "тайбэ", "тайпе", "taipei"][..], "tw"),
+        (
+            &["новая зеланди", "new zealand", "окленд", "auckland"][..],
+            "nz",
+        ),
+        (
+            &["south africa", "йоханнесбург", "johannesburg", "кейптаун"][..],
+            "za",
+        ),
+        (
+            &["аргентин", "argentina", "буэнос", "buenos aires"][..],
+            "ar",
+        ),
+        (&["сантьяго", "santiago"][..], "cl"),
+        (&["колумби", "colombia"][..], "co"),
+        (&["египет", "египт", "egypt"][..], "eg"),
+        (&["нигери", "nigeria"][..], "ng"),
+        (&["пакистан", "pakistan"][..], "pk"),
+        (&["бангладеш", "bangladesh"][..], "bd"),
+        (
+            &[
+                "китайск",
+                "beijing",
+                "shanghai",
+                "shenzhen",
+                "шанха",
+                "шэньчжэн",
+            ][..],
+            "cn",
+        ),
+        (&["лимасол", "limassol", "никоси", "nicosia"][..], "cy"),
+        (&["люксембург", "luxembourg"][..], "lu"),
+        (&["албан", "albania"][..], "al"),
+        (
+            &["черногор", "montenegro", "подгориц", "podgorica"][..],
+            "me",
+        ),
+        (&["босни", "bosnia", "сараево", "sarajevo"][..], "ba"),
+        (&["македон", "macedonia", "скопье", "skopje"][..], "mk"),
+        (
+            &["кыргыз", "киргиз", "kyrgyz", "бишкек", "bishkek"][..],
+            "kg",
+        ),
+        (&["таджик", "tajik", "душанбе", "dushanbe"][..], "tj"),
+        (&["туркмен", "turkmen", "ашхабад", "ashgabat"][..], "tm"),
+        (
+            &["монгол", "mongolia", "улан-батор", "ulaanbaatar"][..],
+            "mn",
+        ),
+        (&["бахрейн", "bahrain"][..], "bh"),
+        (&["марокк", "morocco", "касабланк", "casablanca"][..], "ma"),
+        (&["тунис", "tunisia"][..], "tn"),
+        (&["коста-рик", "costa rica"][..], "cr"),
+        (&["уругва", "uruguay", "монтевидео", "montevideo"][..], "uy"),
+        (&["эквадор", "ecuador"][..], "ec"),
+        (&["венесуэл", "venezuela", "каракас", "caracas"][..], "ve"),
+        (&["камбодж", "cambodia", "пномпень", "phnom penh"][..], "kh"),
+        (&["катманду", "kathmandu"][..], "np"),
+        (&["шри-ланк", "sri lanka", "коломбо", "colombo"][..], "lk"),
+        (&["ватикан", "vatican"][..], "va"),
+        (&["сан-марино", "san marino"][..], "sm"),
+        (&["андорр", "andorra"][..], "ad"),
+        (&["лихтенштейн", "liechtenstein"][..], "li"),
+        (&["гибралтар", "gibraltar"][..], "gi"),
+        (&["фарер", "faroe"][..], "fo"),
+        (&["гренланди", "greenland"][..], "gl"),
+        (&["аланд", "aland"][..], "ax"),
+        (&["мьянм", "myanmar", "burma"][..], "mm"),
+        (&["мальдив", "maldives"][..], "mv"),
+        (&["маврики", "mauritius"][..], "mu"),
+        (&["сейшел", "seychelles"][..], "sc"),
+        (&["мадагаскар", "madagascar"][..], "mg"),
+        (&["эфиопи", "ethiopia"][..], "et"),
+        (&["танзани", "tanzania"][..], "tz"),
+        (&["алжир", "algeria"][..], "dz"),
+        (&["ямайк", "jamaica"][..], "jm"),
+        (&["багам", "bahamas"][..], "bs"),
+        (&["бермуд", "bermuda"][..], "bm"),
+        (&["кайман", "cayman"][..], "ky"),
+        (&["парагва", "paraguay"][..], "py"),
+        (&["боливи", "bolivia"][..], "bo"),
+        (&["гватемал", "guatemala"][..], "gt"),
+        (&["гондурас", "honduras"][..], "hn"),
+        (&["сальвадор", "el salvador"][..], "sv"),
+        (&["никарагуа", "nicaragua"][..], "ni"),
+        (&["пуэрто-рико", "puerto rico"][..], "pr"),
+        (&["палестин", "palestine"][..], "ps"),
+        (&["папуа", "papua"][..], "pg"),
+        (&["доминикан", "dominican"][..], "do"),
+        (&["макао", "macau", "macao"][..], "mo"),
+        (&["кабо-верде", "cape verde", "cabo verde"][..], "cv"),
+        (&["кот-д'ивуар", "ivory coast", "cote d'ivoire"][..], "ci"),
+        (&["тимор", "east timor", "timor-leste"][..], "tl"),
+        (&["эсватини", "eswatini", "swaziland"][..], "sz"),
+        (&["кюрасао", "curacao"][..], "cw"),
+        (&["реюньон", "reunion"][..], "re"),
+        (&["микронези", "micronesia"][..], "fm"),
         (
             &["европ", "europe", "авто | белые списки", "автовыбор"][..],
             "eu",
@@ -2087,133 +2743,139 @@ pub fn detect_country_code(name: &str) -> String {
         (&["рим", "рима", "риме"][..], "it"),
         (&["usa"][..], "us"),
         (&["uae"][..], "ae"),
+        (&["чили", "chile"][..], "cl"),
+        (&["оман", "омане", "oman", "маскат", "muscat"][..], "om"),
+        (&["перу", "peru"][..], "pe"),
+        (
+            &["катар", "катара", "катаре", "qatar", "доха", "дохе", "doha"][..],
+            "qa",
+        ),
+        (&["рияд"][..], "sa"),
+        (&["каир", "каире", "cairo"][..], "eg"),
+        (&["кипр", "кипра", "кипре", "кипру", "cyprus"][..], "cy"),
+        (&["мальта", "мальты", "мальте", "malta"][..], "mt"),
+        (&["манила", "маниле", "manila"][..], "ph"),
+        (&["богота", "боготе", "bogota"][..], "co"),
+        (&["кения", "кении", "кению", "kenya"][..], "ke"),
+        (&["юар"][..], "za"),
+        (&["афины", "афинах", "афинам", "athens"][..], "gr"),
+        (&["ханой", "ханое", "hanoi"][..], "vn"),
+        (
+            &[
+                "китай",
+                "китая",
+                "китае",
+                "китаю",
+                "china",
+                "пекин",
+                "пекине",
+            ][..],
+            "cn",
+        ),
+        (&["панама", "панамы", "панаме", "panama"][..], "pa"),
+        (&["непал", "непала", "непале", "nepal"][..], "np"),
+        (&["монако", "monaco"][..], "mc"),
+        (&["джерси", "jersey"][..], "je"),
+        (&["гернси", "guernsey"][..], "gg"),
+        (&["ирак", "ирака", "ираке", "iraq"][..], "iq"),
+        (&["иран", "ирана", "иране", "iran"][..], "ir"),
+        (&["сирия", "сирии", "syria"][..], "sy"),
+        (&["ливан", "ливана", "ливане", "lebanon"][..], "lb"),
+        (&["йемен", "йемена", "йемене", "yemen"][..], "ye"),
+        (&["лаос", "лаоса", "лаосе", "laos"][..], "la"),
+        (&["бруней", "брунея", "брунее", "brunei"][..], "bn"),
+        (&["бутан", "бутана", "бутане", "bhutan"][..], "bt"),
+        (&["гана", "ганы", "гане", "ghana"][..], "gh"),
+        (&["ливия", "ливии", "libya"][..], "ly"),
+        (&["куба", "кубы", "кубе", "cuba"][..], "cu"),
+        (&["фиджи", "fiji"][..], "fj"),
+        (&["палау", "palau"][..], "pw"),
+        (&["манама", "manama"][..], "bh"),
+        (&["амман", "amman"][..], "jo"),
+        (&["рабат", "rabat"][..], "ma"),
+        (&["кито", "quito"][..], "ec"),
+        (&["чад", "чаде", "чаду"][..], "td"),
+        (&["цар"][..], "cf"),
     ] {
         if words.iter().any(|w| lower_words.contains(w)) {
             return cc.to_string();
         }
     }
 
-    // 3. Fallback: explicit uppercase 2-letter ISO code token (avoids false positives on English words like "in", "at", "be", "no", "it")
-    const KNOWN_CODES: &[&str] = &[
-        "NL", "DE", "FI", "US", "GB", "UK", "FR", "SE", "PL", "TR", "KZ", "RU", "EE", "LV", "LT",
-        "CH", "AT", "CZ", "IT", "ES", "BE", "SG", "JP", "KR", "HK", "AE", "CA", "BG", "RO", "HU",
-        "NO", "DK", "IE", "IL", "IN", "BR", "AU", "UA", "BY", "MD", "GE", "AM", "AZ", "UZ", "EU",
-    ];
-    for token in name.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.len() == 2 && KNOWN_CODES.contains(&token) {
-            return if token == "UK" {
-                "gb".to_string()
-            } else {
-                token.to_ascii_lowercase()
-            };
+    // 2c. Fallback check against official EN/RU country names in ISO_COUNTRIES (word boundaries)
+    let mut best_iso: Option<(usize, &'static str)> = None;
+    for &(cc, en, ru) in ISO_COUNTRIES {
+        for raw_pat in [en, ru] {
+            let pat = raw_pat.to_lowercase();
+            if pat.chars().count() >= 4
+                && contains_word_boundary(&lower, &pat)
+                && best_iso.is_none_or(|(best_len, _)| pat.len() > best_len)
+            {
+                best_iso = Some((pat.len(), cc));
+            }
         }
+    }
+    if let Some((_, cc)) = best_iso {
+        return cc.to_string();
+    }
+
+    // 3. Fallback: explicit uppercase 2-letter ISO code token (avoids false positives on English words like "in", "at", "be", "no", "it")
+    // Defer protocol/transport/infra tokens that overlap ISO codes (e.g. "WS" vs Samoa, "SS" vs South Sudan)
+    // when an unambiguous country code token is present.
+    const AMBIGUOUS_TECH_TOKENS: &[&str] = &[
+        "WS", "SS", "IO", "AI", "CC", "TV", "GG", "TO", "ID", "CF", "MS",
+    ];
+    let mut ambiguous_fallback: Option<String> = None;
+    for token in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.len() == 2 && token.bytes().all(|b| b.is_ascii_uppercase()) {
+            let lower_tok = token.to_ascii_lowercase();
+            let norm = if lower_tok == "uk" {
+                "gb"
+            } else {
+                lower_tok.as_str()
+            };
+            if is_known_country_code(norm) {
+                if AMBIGUOUS_TECH_TOKENS.contains(&token) {
+                    if ambiguous_fallback.is_none() {
+                        ambiguous_fallback = Some(norm.to_string());
+                    }
+                } else {
+                    return norm.to_string();
+                }
+            }
+        }
+    }
+    if let Some(cc) = ambiguous_fallback {
+        return cc;
     }
     "auto".to_string()
 }
 
 pub fn country_title_for_lang(cc: &str, lang: &str) -> &'static str {
+    let lower = cc.trim().to_ascii_lowercase();
+    let norm = if lower == "uk" { "gb" } else { lower.as_str() };
     if lang == "en" {
-        return match cc.to_ascii_lowercase().as_str() {
-            "nl" => "Netherlands",
-            "de" => "Germany",
-            "fi" => "Finland",
-            "us" => "United States",
-            "gb" | "uk" => "United Kingdom",
-            "fr" => "France",
-            "se" => "Sweden",
-            "pl" => "Poland",
-            "tr" => "Turkey",
-            "kz" => "Kazakhstan",
-            "ru" => "Russia",
-            "ee" => "Estonia",
-            "lv" => "Latvia",
-            "lt" => "Lithuania",
-            "ch" => "Switzerland",
-            "at" => "Austria",
-            "cz" => "Czechia",
-            "it" => "Italy",
-            "es" => "Spain",
-            "be" => "Belgium",
-            "sg" => "Singapore",
-            "jp" => "Japan",
-            "kr" => "South Korea",
-            "hk" => "Hong Kong",
-            "ae" => "UAE",
-            "ca" => "Canada",
-            "bg" => "Bulgaria",
-            "ro" => "Romania",
-            "hu" => "Hungary",
-            "no" => "Norway",
-            "dk" => "Denmark",
-            "ie" => "Ireland",
-            "il" => "Israel",
-            "in" => "India",
-            "br" => "Brazil",
-            "au" => "Australia",
-            "ua" => "Ukraine",
-            "by" => "Belarus",
-            "md" => "Moldova",
-            "ge" => "Georgia",
-            "am" => "Armenia",
-            "az" => "Azerbaijan",
-            "uz" => "Uzbekistan",
-            "eu" => "Europe",
-            "xx" => "Balancer",
-            _ => "Location",
-        };
+        if norm == "xx" {
+            return "Balancer";
+        }
+        return ISO_COUNTRIES
+            .binary_search_by_key(&norm, |(c, _, _)| *c)
+            .map(|idx| ISO_COUNTRIES[idx].1)
+            .unwrap_or("Location");
     }
-    country_title_ru(cc)
+    country_title_ru(norm)
 }
 
 pub fn country_title_ru(cc: &str) -> &'static str {
-    match cc.to_ascii_lowercase().as_str() {
-        "nl" => "Нидерланды",
-        "de" => "Германия",
-        "fi" => "Финляндия",
-        "us" => "США",
-        "gb" | "uk" => "Великобритания",
-        "fr" => "Франция",
-        "se" => "Швеция",
-        "pl" => "Польша",
-        "tr" => "Турция",
-        "kz" => "Казахстан",
-        "ru" => "Россия",
-        "ee" => "Эстония",
-        "lv" => "Латвия",
-        "lt" => "Литва",
-        "ch" => "Швейцария",
-        "at" => "Австрия",
-        "cz" => "Чехия",
-        "it" => "Италия",
-        "es" => "Испания",
-        "be" => "Бельгия",
-        "sg" => "Сингапур",
-        "jp" => "Япония",
-        "kr" => "Южная Корея",
-        "hk" => "Гонконг",
-        "ae" => "ОАЭ",
-        "ca" => "Канада",
-        "bg" => "Болгария",
-        "ro" => "Румыния",
-        "hu" => "Венгрия",
-        "no" => "Норвегия",
-        "dk" => "Дания",
-        "ie" => "Ирландия",
-        "il" => "Израиль",
-        "in" => "Индия",
-        "br" => "Бразилия",
-        "au" => "Австралия",
-        "ua" => "Украина",
-        "by" => "Беларусь",
-        "md" => "Молдова",
-        "ge" => "Грузия",
-        "am" => "Армения",
-        "az" => "Азербайджан",
-        "uz" => "Узбекистан",
-        "eu" => "Европа",
-        "xx" => "Балансировщик",
-        _ => "Локация",
+    let lower = cc.trim().to_ascii_lowercase();
+    let norm = if lower == "uk" { "gb" } else { lower.as_str() };
+    if norm == "xx" {
+        return "Балансировщик";
     }
+    ISO_COUNTRIES
+        .binary_search_by_key(&norm, |(c, _, _)| *c)
+        .map(|idx| ISO_COUNTRIES[idx].2)
+        .unwrap_or("Локация")
 }
 
 pub fn detect_protocol_badge(uri: &str) -> &'static str {
@@ -2535,6 +3197,7 @@ fn scan_leveldb_bytes(
                                 country,
                                 vless,
                                 sub_id,
+                                group_id: None,
                                 is_balancer,
                                 balancer_mode,
                                 member_count,
@@ -2580,6 +3243,7 @@ fn scan_leveldb_bytes(
                             meta: None,
                             auto_update_hours: 0,
                             last_updated_unix: 0,
+                            group_id: None,
                         });
                     }
                     if !parsed.is_empty() {
@@ -3101,5 +3765,168 @@ mod tests {
 
         let with_delay: VpnPrefs = serde_json::from_str(r#"{"autostart_delay_secs": 15}"#).unwrap();
         assert_eq!(with_delay.autostart_delay_secs, 15);
+    }
+
+    #[test]
+    fn vpn_prefs_tls_fragment_defaults_false_and_roundtrips() {
+        assert!(!VpnPrefs::default().tls_fragment);
+
+        let without_field: VpnPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!without_field.tls_fragment);
+
+        let enabled: VpnPrefs = serde_json::from_str(r#"{"tls_fragment": true}"#).unwrap();
+        assert!(enabled.tls_fragment);
+    }
+
+    #[test]
+    fn iso_countries_exhaustive_detection_titles_and_flags() {
+        assert!(ISO_COUNTRIES.len() >= 250);
+        assert_eq!(ISO_COUNTRIES.len(), 250);
+        assert!(ISO_COUNTRIES.windows(2).all(|w| w[0].0 < w[1].0));
+
+        for &(code, en, ru) in ISO_COUNTRIES {
+            assert_eq!(code.len(), 2);
+            assert!(is_known_country_code(code), "known check failed for {code}");
+            assert_eq!(
+                detect_country_code(&format!("Node | {}", code.to_ascii_uppercase())),
+                code,
+                "uppercase token detection failed for {code}"
+            );
+            assert_eq!(
+                detect_country_code(&format!("Server {}", en)),
+                code,
+                "english name detection failed for {code} ({en})"
+            );
+            assert_eq!(
+                detect_country_code(&format!("Узел {}", ru)),
+                code,
+                "russian name detection failed for {code} ({ru})"
+            );
+            let ri_a = char::from_u32(0x1F1E6 + (code.as_bytes()[0] - b'a') as u32).unwrap();
+            let ri_b = char::from_u32(0x1F1E6 + (code.as_bytes()[1] - b'a') as u32).unwrap();
+            assert_eq!(
+                detect_country_code(&format!("{ri_a}{ri_b} {en}")),
+                code,
+                "regional indicator detection failed for {code}"
+            );
+
+            assert_ne!(country_title_for_lang(code, "en"), "Location");
+            assert_ne!(country_title_ru(code), "Локация");
+
+            let png = crate::icons::render_flag_png(code)
+                .unwrap_or_else(|| panic!("missing flag png for {code}"));
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "bad PNG for {code}");
+        }
+
+        assert_eq!(detect_country_code("Node | UK"), "gb");
+        assert_eq!(country_title_for_lang("uk", "en"), "United Kingdom");
+        assert_eq!(country_title_ru("uk"), "Великобритания");
+        assert_eq!(country_title_for_lang("xx", "en"), "Balancer");
+        assert_eq!(country_title_ru("xx"), "Балансировщик");
+        assert_eq!(country_title_for_lang("zz", "en"), "Location");
+        assert_eq!(country_title_ru("zz"), "Локация");
+    }
+
+    #[test]
+    fn detect_country_code_prefers_unambiguous_code_over_tech_tokens() {
+        assert_eq!(detect_country_code("VLESS WS | IS"), "is");
+        assert_eq!(detect_country_code("VLESS WS | DE"), "de");
+        assert_eq!(detect_country_code("SS | NL"), "nl");
+        assert_eq!(detect_country_code("Node | WS"), "ws");
+        assert_eq!(detect_country_code("Node | AI"), "ai");
+        assert_eq!(detect_country_code("Iceland Reykjavik"), "is");
+        assert_eq!(detect_country_code("Исландия Рейкьявик"), "is");
+        assert_eq!(detect_country_code("Португалия Лиссабон"), "pt");
+        assert_eq!(detect_country_code("Греция Афины"), "gr");
+        assert_eq!(detect_country_code("Domain controller"), "auto");
+        assert_eq!(detect_country_code("Включили сервер"), "auto");
+    }
+
+    #[test]
+    fn recompute_country_on_rename_updates_when_hint_changes() {
+        assert_eq!(recompute_country_on_rename("ro", "Node | RU"), "ru");
+        assert_eq!(recompute_country_on_rename("ro", "Node | IS"), "is");
+        assert_eq!(recompute_country_on_rename("xx", "Node | RU"), "xx");
+        assert_eq!(recompute_country_on_rename("ro", "Work Server"), "ro");
+        assert_eq!(recompute_country_on_rename("", "Work Server"), "auto");
+    }
+
+    #[test]
+    fn node_group_crud_balancer_uri_and_connect_payload() {
+        let mut st = PersistedState::default();
+        let gid = st.create_node_group("  Gaming EU  ");
+        assert!(gid.starts_with("grp-"));
+        assert_eq!(st.group_name(&gid), Some("Gaming EU"));
+        assert_eq!(st.create_node_group("gaming eu"), gid);
+        assert!(st.rename_node_group(&gid, "Gaming Fast"));
+        assert_eq!(st.group_name(&gid), Some("Gaming Fast"));
+
+        st.servers.push(ServerNode {
+            id: "n1".to_string(),
+            name: "DE-1".to_string(),
+            country: "de".to_string(),
+            vless: "vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443#DE".to_string(),
+            ..Default::default()
+        });
+        st.servers.push(ServerNode {
+            id: "n2".to_string(),
+            name: "FI-1".to_string(),
+            country: "fi".to_string(),
+            vless: "vless://22222222-2222-2222-2222-222222222222@2.2.2.2:443#FI".to_string(),
+            ..Default::default()
+        });
+        st.active_id = "n1".to_string();
+
+        assert_eq!(st.build_group_balancer_uri(&gid), None);
+
+        st.assign_node_to_group("n1", Some(gid.clone()));
+        let single_uri = st.build_group_balancer_uri(&gid).unwrap();
+        assert!(single_uri.starts_with("vless://11111111"));
+
+        st.assign_node_to_group("n2", Some(gid.clone()));
+        let bal_uri = st.build_group_balancer_uri(&gid).unwrap();
+        assert!(bal_uri.starts_with("tachyon-balancer://"));
+        let decoded = crate::vpn::decode_balancer_uri(&bal_uri).unwrap();
+        assert_eq!(decoded.name, "Gaming Fast");
+        assert_eq!(decoded.members.len(), 2);
+
+        let group_action = format!("GROUP_{gid}");
+        st.list_modes
+            .insert("discord".to_string(), group_action.clone());
+        st.custom_rules.push(CustomRule {
+            id: "r1".to_string(),
+            rule_type: "domain".to_string(),
+            value: "example.com".to_string(),
+            action: group_action.clone(),
+            ..Default::default()
+        });
+
+        let payload: serde_json::Value =
+            serde_json::from_str(&st.build_connect_payload(None)).unwrap();
+        let extra = payload["extraNodes"].as_array().unwrap();
+        assert_eq!(extra.iter().filter(|e| e["tag"] == group_action).count(), 1);
+        let emitted_vless = extra
+            .iter()
+            .find(|e| e["tag"] == group_action)
+            .and_then(|e| e["vless"].as_str())
+            .unwrap();
+        assert!(emitted_vless.starts_with("tachyon-balancer://"));
+
+        st.subscriptions.push(SubscriptionItem {
+            id: "sub1".to_string(),
+            url: "https://example.com/sub".to_string(),
+            handle: "sub1".to_string(),
+            group_id: Some(gid.clone()),
+            ..Default::default()
+        });
+        st.delete_node_group(&gid);
+        assert!(st.node_groups.is_empty());
+        assert!(st.servers.iter().all(|s| s.group_id.is_none()));
+        assert!(st.subscriptions.iter().all(|s| s.group_id.is_none()));
+        assert_eq!(
+            st.list_modes.get("discord").map(String::as_str),
+            Some("vpn")
+        );
+        assert_eq!(st.custom_rules[0].action, "vpn");
     }
 }

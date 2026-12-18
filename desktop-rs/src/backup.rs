@@ -590,6 +590,7 @@ mod tests {
             }),
             auto_update_hours: 12,
             last_updated_unix: 1700000000,
+            group_id: None,
         });
         st.servers.extend([
             ServerNode {

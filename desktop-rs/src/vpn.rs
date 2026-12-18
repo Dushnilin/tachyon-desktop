@@ -755,6 +755,11 @@ pub fn balancer_node_passes_filter(
     true
 }
 
+fn is_extra_routing_tag(tag: &str) -> bool {
+    let upper = tag.trim().to_ascii_uppercase();
+    upper.starts_with("NODE_") || upper.starts_with("GROUP_")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteMode {
     All,
@@ -992,9 +997,10 @@ impl ConnectOptions {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                if tag.to_ascii_uppercase().starts_with("NODE_") && !ev.is_empty() {
+                let upper_tag = tag.to_ascii_uppercase();
+                if is_extra_routing_tag(&upper_tag) && !ev.is_empty() {
                     extra_nodes.push(ExtraNodeRef {
-                        tag: tag.to_ascii_uppercase(),
+                        tag: upper_tag,
                         vless: ev.to_string(),
                     });
                 }
@@ -1236,8 +1242,9 @@ impl ConnectOptions {
                     .and_then(Value::as_str)
                     .unwrap_or("vpn")
                     .trim();
-                let action = if act_raw.to_ascii_uppercase().starts_with("NODE_") {
-                    act_raw.to_ascii_uppercase()
+                let act_upper = act_raw.to_ascii_uppercase();
+                let action = if is_extra_routing_tag(&act_upper) {
+                    act_upper
                 } else {
                     act_raw.to_ascii_lowercase()
                 };
@@ -1267,8 +1274,9 @@ impl ConnectOptions {
                     .and_then(Value::as_str)
                     .unwrap_or("vpn")
                     .trim();
-                let action = if act_raw.to_ascii_uppercase().starts_with("NODE_") {
-                    act_raw.to_ascii_uppercase()
+                let act_upper = act_raw.to_ascii_uppercase();
+                let action = if is_extra_routing_tag(&act_upper) {
+                    act_upper
                 } else {
                     act_raw.to_ascii_lowercase()
                 };
@@ -1887,6 +1895,14 @@ pub struct ReloadPlanPreview {
     pub changed_sections: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProbeLoopContext {
+    generation: u64,
+    has_node: bool,
+    extra_tags: Vec<String>,
+    kill_switch: bool,
+}
+
 pub struct VpnManager {
     data_dir: PathBuf,
     log_path: PathBuf,
@@ -1894,6 +1910,7 @@ pub struct VpnManager {
     engine: Arc<tokio::sync::Mutex<Option<RunningEngine>>>,
     lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     stats_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    probe_ctx_tx: Arc<Mutex<Option<tokio::sync::watch::Sender<ProbeLoopContext>>>>,
     logs_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     speedtest_cancel: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
     live_totals: Arc<(AtomicU64, AtomicU64)>,
@@ -1959,6 +1976,7 @@ impl VpnManager {
             engine: Arc::new(tokio::sync::Mutex::new(None)),
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             stats_cancel: Arc::new(Mutex::new(None)),
+            probe_ctx_tx: Arc::new(Mutex::new(None)),
             logs_cancel: Arc::new(Mutex::new(None)),
             speedtest_cancel: Arc::new(Mutex::new(None)),
             live_totals: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
@@ -2079,16 +2097,44 @@ impl VpnManager {
                             .reset(tokio::time::Instant::now() + delay);
                     }
                     crate::recovery::RecoveryAction::ProbeDnsOnly => {
+                        let current_gen = machine.generation;
                         let secret = vpn.secret.clone();
+                        let tx_dns = tx_self.clone();
                         tokio::spawn(async move {
-                            let _ = clash_api_request(
+                            let first = clash_api_request(
                                 API_PORT,
                                 &secret,
                                 "GET",
                                 "/dns/query?name=cloudflare.com&type=A",
                                 None,
                             )
-                            .await;
+                            .await
+                            .map_err(|e| e.to_string());
+                            let mut result = classify_dns_query_response(first);
+                            if matches!(result, crate::recovery::DnsProbeResult::NoAnswer) {
+                                let _ = clash_api_request(
+                                    API_PORT,
+                                    &secret,
+                                    "POST",
+                                    "/tachyon/dns/flush",
+                                    None,
+                                )
+                                .await;
+                                let retry = clash_api_request(
+                                    API_PORT,
+                                    &secret,
+                                    "GET",
+                                    "/dns/query?name=cloudflare.com&type=A",
+                                    None,
+                                )
+                                .await
+                                .map_err(|e| e.to_string());
+                                result = classify_dns_query_response(retry);
+                            }
+                            let _ = tx_dns.send(crate::recovery::RecoveryEvent::DnsProbeReported {
+                                generation: current_gen,
+                                result,
+                            });
                         });
                     }
                     crate::recovery::RecoveryAction::ProbeNow => {
@@ -3094,6 +3140,48 @@ impl VpnManager {
         obj
     }
 
+    fn should_apply_tls_record_fragment(node: &Value, ntype: &str, tls_fragment: bool) -> bool {
+        let kind = ntype.trim().to_ascii_lowercase();
+        if !tls_fragment || !matches!(kind.as_str(), "vless" | "vmess" | "trojan") {
+            return false;
+        }
+        let Some(tls_obj) = node.get("tls").and_then(Value::as_object) else {
+            return false;
+        };
+        if tls_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if tls_obj
+            .get("reality")
+            .and_then(|r| r.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return false;
+        }
+        if node
+            .get("flow")
+            .and_then(Value::as_str)
+            .is_some_and(|f| f.to_ascii_lowercase().contains("vision"))
+        {
+            return false;
+        }
+        if node
+            .get("transport")
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "xhttp" | "splithttp"
+                )
+            })
+        {
+            return false;
+        }
+        true
+    }
+
     fn prepare_parsed_node(
         raw_uri: &str,
         tag: &str,
@@ -3175,15 +3263,15 @@ impl VpnManager {
             return Ok((true, node, server_host));
         }
 
+        let apply_record_fragment =
+            Self::should_apply_tls_record_fragment(&node, &ntype, tls_fragment);
         if let Some(obj) = node.as_object_mut() {
             obj.insert("tag".to_string(), json!(tag));
             obj.insert("connect_timeout".to_string(), json!("5s"));
             if let Some(dt) = detour_tag {
                 obj.insert("detour".to_string(), json!(dt));
             }
-            if tls_fragment
-                && matches!(ntype.as_str(), "vless" | "vmess" | "trojan")
-                && obj.get("tls").and_then(Value::as_object).is_some()
+            if apply_record_fragment
                 && let Some(tls_obj) = obj.get_mut("tls").and_then(Value::as_object_mut)
             {
                 tls_obj.insert("record_fragment".to_string(), json!(true));
@@ -5043,7 +5131,7 @@ impl VpnManager {
                 node_rs.entry(act_upper).or_default().push(tag);
             } else if valid_extra_tags.contains(act) {
                 node_rs.entry(act.to_string()).or_default().push(tag);
-            } else if act_low == "vpn" || act_upper.starts_with("NODE_") {
+            } else if act_low == "vpn" || is_extra_routing_tag(&act_upper) {
                 vpn_rs.push(tag);
             } else if act_low == "direct" {
                 if is_priority_direct_ru_list(&can) {
@@ -5380,7 +5468,6 @@ impl VpnManager {
                         .await;
 
                 if plan.mode == "noop" || !plan.changed {
-                    let prev_has_node = eng.has_node;
                     eng.running_config = cfg_val;
                     eng.has_node = has_node;
                     *self
@@ -5388,14 +5475,20 @@ impl VpnManager {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) =
                         (has_node, extra_tags.clone(), opts.kill_switch);
-                    if prev_has_node != has_node {
-                        self.start_stats_loop(
-                            has_node,
-                            extra_tags.clone(),
-                            my_gen,
-                            opts.kill_switch,
-                        );
-                    }
+                    self.update_or_start_stats_loop(
+                        has_node,
+                        extra_tags.clone(),
+                        my_gen,
+                        opts.kill_switch,
+                    );
+                    let (tun_ready, tun_passive, tun_error) = self
+                        .resolve_tun_readiness(
+                            opts.proxy_mode,
+                            opts.block_only,
+                            &eng.running_config,
+                            eng.in_proc.is_some(),
+                        )
+                        .await;
                     self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
                         generation: my_gen,
                         outcome: crate::recovery::StartOutcome::Started,
@@ -5403,7 +5496,10 @@ impl VpnManager {
                     self.emit_vpn(json!({
                         "state": "switched",
                         "reloadMode": "noop",
-                        "inPlace": true
+                        "inPlace": true,
+                        "tunReady": tun_ready,
+                        "tunPassive": tun_passive,
+                        "tunError": tun_error
                     }));
                     drop(guard);
                     drop(_life);
@@ -5474,7 +5570,6 @@ impl VpnManager {
                             None,
                         )
                         .await;
-                        let prev_has_node = eng.has_node;
                         eng.running_config = cfg_val;
                         eng.has_node = has_node;
                         *self
@@ -5483,14 +5578,20 @@ impl VpnManager {
                             .unwrap_or_else(|e| e.into_inner()) =
                             (has_node, extra_tags.clone(), opts.kill_switch);
                         flush_os_dns();
-                        if prev_has_node != has_node {
-                            self.start_stats_loop(
-                                has_node,
-                                extra_tags.clone(),
-                                my_gen,
-                                opts.kill_switch,
-                            );
-                        }
+                        self.update_or_start_stats_loop(
+                            has_node,
+                            extra_tags.clone(),
+                            my_gen,
+                            opts.kill_switch,
+                        );
+                        let (tun_ready, tun_passive, tun_error) = self
+                            .resolve_tun_readiness(
+                                opts.proxy_mode,
+                                opts.block_only,
+                                &eng.running_config,
+                                eng.in_proc.is_some(),
+                            )
+                            .await;
                         self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
                             generation: my_gen,
                             outcome: crate::recovery::StartOutcome::Started,
@@ -5498,7 +5599,10 @@ impl VpnManager {
                         self.emit_vpn(json!({
                             "state": "switched",
                             "reloadMode": plan.mode,
-                            "inPlace": true
+                            "inPlace": true,
+                            "tunReady": tun_ready,
+                            "tunPassive": tun_passive,
+                            "tunError": tun_error
                         }));
                         drop(guard);
                         drop(_life);
@@ -5763,6 +5867,7 @@ impl VpnManager {
             return;
         }
 
+        let started_is_in_proc = started_in_proc.is_some();
         {
             let mut guard = self.engine.lock().await;
             *guard = Some(RunningEngine {
@@ -5801,6 +5906,14 @@ impl VpnManager {
             });
             self.emit_vpn(json!({ "state": "blocking" }));
         } else {
+            let (tun_ready, tun_passive, tun_error) = self
+                .resolve_tun_readiness(
+                    opts.proxy_mode,
+                    opts.block_only,
+                    &cfg_val,
+                    started_is_in_proc,
+                )
+                .await;
             *self
                 .recovery_probe_targets
                 .lock()
@@ -5815,7 +5928,10 @@ impl VpnManager {
                 "state": "connected",
                 "mode": if opts.proxy_mode { "proxy" } else { "tun" },
                 "proxyAddr": format!("127.0.0.1:{PROXY_PORT}"),
-                "device": default_tun_device()
+                "device": default_tun_device(),
+                "tunReady": tun_ready,
+                "tunPassive": tun_passive,
+                "tunError": tun_error
             }));
             self.spawn_stub_ruleset_backfill(&opts, my_gen);
         }
@@ -5856,6 +5972,67 @@ impl VpnManager {
         {
             let _ = tx.send(true);
         }
+        *self.probe_ctx_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn update_or_start_stats_loop(
+        &self,
+        has_node: bool,
+        extra_tags: Vec<String>,
+        run_gen: u64,
+        kill_switch: bool,
+    ) {
+        let updated = {
+            let guard = self.probe_ctx_tx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref tx) = *guard {
+                tx.send(ProbeLoopContext {
+                    generation: run_gen,
+                    has_node,
+                    extra_tags: extra_tags.clone(),
+                    kill_switch,
+                })
+                .is_ok()
+            } else {
+                false
+            }
+        };
+        if !updated {
+            self.start_stats_loop(has_node, extra_tags, run_gen, kill_switch);
+        }
+    }
+
+    async fn resolve_tun_readiness(
+        &self,
+        proxy_mode: bool,
+        block_only: bool,
+        cfg_val: &Value,
+        is_in_proc: bool,
+    ) -> (bool, bool, Option<String>) {
+        if proxy_mode || block_only {
+            return (false, false, None);
+        }
+        if let Some(tr) = query_tun_readiness(&self.secret).await {
+            if tr.passive_mode || !tr.ready {
+                let detail = tr
+                    .last_error
+                    .or_else(|| {
+                        if is_in_proc {
+                            detect_passive_tun_error(cfg_val)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "TUN-интерфейс не готов (пассивный режим)".to_string());
+                self.append_log_line("WARN", &format!("TUN readiness warning: {detail}"));
+                return (false, true, Some(detail));
+            }
+            return (true, false, None);
+        }
+        if is_in_proc && let Some(detail) = detect_passive_tun_error(cfg_val) {
+            self.append_log_line("WARN", &format!("TUN readiness warning: {detail}"));
+            return (false, true, Some(detail));
+        }
+        (true, false, None)
     }
 
     pub fn stop_logs_ws(&self) {
@@ -5964,6 +6141,14 @@ impl VpnManager {
         let (tx, rx) = tokio::sync::watch::channel(false);
         *self.stats_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
+        let (ctx_tx, ctx_rx) = tokio::sync::watch::channel(ProbeLoopContext {
+            generation: run_gen,
+            has_node,
+            extra_tags,
+            kill_switch,
+        });
+        *self.probe_ctx_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx_tx);
+
         self.live_totals.0.store(0, Ordering::Relaxed);
         self.live_totals.1.store(0, Ordering::Relaxed);
 
@@ -5974,6 +6159,7 @@ impl VpnManager {
         let cached_balancer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
 
         let mut rx_traffic = rx.clone();
+        let ctx_rx_traffic = ctx_rx.clone();
         let secret_traffic = secret.clone();
         let send_js_traffic = send_js.clone();
         let totals_traffic = live_totals.clone();
@@ -6026,9 +6212,10 @@ impl VpnManager {
                                         if let Ok(g) = rec_traffic.lock()
                                             && let Some(ref rtx) = *g
                                         {
+                                            let cur_gen = ctx_rx_traffic.borrow().generation;
                                             let _ = rtx.send(
                                                 crate::recovery::RecoveryEvent::TrafficStatsTick {
-                                                    generation: run_gen,
+                                                    generation: cur_gen,
                                                 },
                                             );
                                         }
@@ -6134,6 +6321,7 @@ impl VpnManager {
         });
 
         let mut rx_delay = rx;
+        let mut ctx_rx_delay = ctx_rx;
         let secret_delay = secret;
         let send_js_delay = send_js;
         let rec_delay = recovery_tx_slot;
@@ -6142,27 +6330,46 @@ impl VpnManager {
                 if *rx_delay.borrow() {
                     break;
                 }
+                let snap_ctx = ctx_rx_delay.borrow_and_update().clone();
                 let probe = tokio::select! {
                     _ = rx_delay.changed() => break,
-                    res = probe_tunnel_health(&secret_delay, has_node, &extra_tags, kill_switch) => res,
+                    res = probe_tunnel_health(
+                        &secret_delay,
+                        snap_ctx.has_node,
+                        &snap_ctx.extra_tags,
+                        snap_ctx.kill_switch,
+                    ) => res,
                 };
                 if *rx_delay.borrow() {
                     break;
                 }
-                if let crate::recovery::ProbeResult::Healthy { latency_ms } = probe {
-                    let msg = json!({ "ping": latency_ms });
-                    (send_js_delay)(format!("vpn:{msg}"));
+                match &probe {
+                    crate::recovery::ProbeResult::Healthy { latency_ms }
+                    | crate::recovery::ProbeResult::PartialFailure {
+                        latency_ms,
+                        primary_ok: true,
+                        ..
+                    } => {
+                        let msg = json!({ "ping": *latency_ms });
+                        (send_js_delay)(format!("vpn:{msg}"));
+                    }
+                    _ => {}
                 }
                 if let Ok(g) = rec_delay.lock()
                     && let Some(ref rtx) = *g
                 {
                     let _ = rtx.send(crate::recovery::RecoveryEvent::ProbeReported {
-                        generation: run_gen,
+                        generation: snap_ctx.generation,
                         result: probe,
                     });
                 }
                 tokio::select! {
                     _ = rx_delay.changed() => break,
+                    changed = ctx_rx_delay.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(6)) => {}
                 }
             }
@@ -8014,15 +8221,22 @@ impl VpnManager {
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         match apply_self_binary_update(&target_exe, &bytes, &rel.asset_name, &rel.version) {
-            Ok(replaced_in_place) => {
+            Ok(outcome) => {
                 self.emit("core-update:progress:100");
+                let restarting = matches!(
+                    outcome,
+                    UpdateApplyOutcome::RelaunchScheduledBySelf
+                        | UpdateApplyOutcome::HandledByMsiInstaller
+                );
+                let msi_launched = outcome == UpdateApplyOutcome::HandledByMsiInstaller;
                 let payload = json!({
                     "version": rel.version,
                     "coreVersion": rel.version,
-                    "restarting": replaced_in_place
+                    "restarting": restarting,
+                    "msiLaunched": msi_launched
                 });
                 self.emit(format!("core-update:done:{payload}"));
-                if replaced_in_place {
+                if outcome == UpdateApplyOutcome::RelaunchScheduledBySelf {
                     tokio::time::sleep(Duration::from_millis(750)).await;
                     schedule_relaunch_and_exit(&target_exe);
                 }
@@ -8512,12 +8726,20 @@ pub fn patch_macos_info_plist(plist_xml: &str, new_version: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateApplyOutcome {
+    RelaunchScheduledBySelf,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    HandledByMsiInstaller,
+    ManualInstall,
+}
+
 fn apply_self_binary_update(
     exe_path: &Path,
     bytes: &[u8],
     asset_name: &str,
     target_version: &str,
-) -> Result<bool, String> {
+) -> Result<UpdateApplyOutcome, String> {
     let _ = target_version;
     let clean_name = Path::new(asset_name.trim())
         .file_name()
@@ -8535,7 +8757,7 @@ fn apply_self_binary_update(
             let _ = fs::remove_file(&tmp_path);
             if fs::write(&tmp_path, bytes).is_ok() && fs::rename(exe_path, &old_path).is_ok() {
                 if fs::rename(&tmp_path, exe_path).is_ok() {
-                    return Ok(true);
+                    return Ok(UpdateApplyOutcome::RelaunchScheduledBySelf);
                 }
                 let _ = fs::rename(&old_path, exe_path);
             }
@@ -8570,7 +8792,7 @@ fn apply_self_binary_update(
                 .map_err(|e| format!("Ошибка запроса прав администратора для обновления: {e}"))?;
             let _ = fs::remove_file(&staged);
             if status.success() && exe_path.exists() {
-                return Ok(true);
+                return Ok(UpdateApplyOutcome::RelaunchScheduledBySelf);
             }
             return Err(
                 "Не удалось заменить исполняемый файл (отказ UAC или файл заблокирован)"
@@ -8587,7 +8809,7 @@ fn apply_self_binary_update(
             if fs::write(&tmp_path, bytes).is_ok() {
                 let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
                 if fs::rename(&tmp_path, exe_path).is_ok() {
-                    return Ok(true);
+                    return Ok(UpdateApplyOutcome::RelaunchScheduledBySelf);
                 }
                 let _ = fs::remove_file(&tmp_path);
             }
@@ -8608,7 +8830,7 @@ fn apply_self_binary_update(
                 .map_err(|e| format!("Ошибка pkexec при обновлении: {e}"))?;
             let _ = fs::remove_file(&staged);
             if status.success() {
-                return Ok(true);
+                return Ok(UpdateApplyOutcome::RelaunchScheduledBySelf);
             }
             return Err("Не удалось обновить системный бинарный файл (отказ pkexec)".to_string());
         }
@@ -8669,7 +8891,7 @@ fn apply_self_binary_update(
                     .arg(sign_target)
                     .status();
             }
-            return Ok(true);
+            return Ok(UpdateApplyOutcome::RelaunchScheduledBySelf);
         }
     }
 
@@ -8684,17 +8906,36 @@ fn apply_self_binary_update(
     fs::write(&dest, bytes).map_err(|e| format!("Не удалось сохранить пакет обновления: {e}"))?;
     #[cfg(target_os = "windows")]
     if lower.ends_with(".msi") {
-        let _ = Command::new("msiexec")
-            .arg("/i")
-            .arg(&dest)
-            .arg("/passive")
-            .spawn();
+        use std::os::windows::process::CommandExt;
+        let script_path = updates_dir.join("apply-msi-update.ps1");
+        let log_path = updates_dir.join("msi-update.log");
+        let script = build_windows_msi_update_script(&dest, exe_path, &log_path);
+        let mut ps_bytes = Vec::with_capacity(3 + script.len());
+        ps_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        ps_bytes.extend_from_slice(script.as_bytes());
+        fs::write(&script_path, &ps_bytes)
+            .map_err(|e| format!("failed to write MSI updater script: {e}"))?;
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("failed to launch MSI updater: {e}"))?;
+        return Ok(UpdateApplyOutcome::HandledByMsiInstaller);
     }
     #[cfg(target_os = "macos")]
     if lower.ends_with(".dmg") {
         let _ = Command::new("/usr/bin/open").arg(&dest).spawn();
     }
-    Ok(false)
+    Ok(UpdateApplyOutcome::ManualInstall)
 }
 
 fn schedule_relaunch_and_exit(target_exe: &Path) {
@@ -8738,6 +8979,91 @@ fn build_windows_self_update_script(exe_q: &str, old_q: &str, staged_q: &str) ->
             exit 1 \
         }}"
     )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_msi_update_script(msi_path: &Path, target_exe: &Path, log_path: &Path) -> String {
+    let msi_q = msi_path.to_string_lossy().replace('\'', "''");
+    let exe_q = target_exe.to_string_lossy().replace('\'', "''");
+    let log_q = log_path.to_string_lossy().replace('\'', "''");
+    format!(
+        "Start-Sleep -Milliseconds 400\r\n\
+         $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '\"{msi_q}\"', '/passive', '/norestart') -Wait -PassThru\r\n\
+         $code = $p.ExitCode\r\n\
+         $ts = (Get-Date).ToString('o')\r\n\
+         try {{ Add-Content -LiteralPath '{log_q}' -Value \"$ts msiexec exit code: $code\" -Encoding UTF8 }} catch {{}}\r\n\
+         if ($code -eq 0 -or $code -eq 3010) {{\r\n\
+         \x20   Start-Sleep -Milliseconds 600\r\n\
+         \x20   if (-not (Get-Process -Name 'Tachyon' -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath '{exe_q}')) {{\r\n\
+         \x20       Start-Process -FilePath '{exe_q}'\r\n\
+         \x20   }}\r\n\
+         }}\r\n\
+         exit $code\r\n"
+    )
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TunReadiness {
+    configured: bool,
+    ready: bool,
+    passive_mode: bool,
+    last_error: Option<String>,
+}
+
+fn parse_tun_readiness_response(status: u16, body: &str) -> Option<TunReadiness> {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let doc: Value = serde_json::from_str(body).ok()?;
+    let configured = doc.get("configured").and_then(Value::as_bool)?;
+    let ready = doc.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    let passive_mode = doc
+        .get("passive_mode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let last_error = doc
+        .get("last_error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(TunReadiness {
+        configured,
+        ready,
+        passive_mode,
+        last_error,
+    })
+}
+
+async fn query_tun_readiness(secret: &str) -> Option<TunReadiness> {
+    let (status, body) = clash_api_request(API_PORT, secret, "GET", "/tachyon/tun/status", None)
+        .await
+        .ok()?;
+    parse_tun_readiness_response(status, &body)
+}
+
+fn classify_dns_query_response(
+    resp: Result<(u16, String), String>,
+) -> crate::recovery::DnsProbeResult {
+    match resp {
+        Err(_) => crate::recovery::DnsProbeResult::ApiError,
+        Ok((200, body)) => {
+            let has_answer = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("Answer")
+                        .and_then(Value::as_array)
+                        .map(|a| !a.is_empty())
+                })
+                .unwrap_or(false);
+            if has_answer {
+                crate::recovery::DnsProbeResult::Ok
+            } else {
+                crate::recovery::DnsProbeResult::NoAnswer
+            }
+        }
+        Ok(_) => crate::recovery::DnsProbeResult::NoAnswer,
+    }
 }
 
 async fn probe_outbound_tag_delay(secret: &str, tag: &str) -> Result<Option<u64>, ()> {
@@ -8794,18 +9120,40 @@ async fn probe_tunnel_health(
     }
 
     let mut any_api_reachable = false;
+    let mut primary_latency: Option<u64> = None;
+    let mut best_latency: Option<u64> = None;
+    let mut failed_tags: Vec<String> = Vec::new();
     for tag in targets {
         match probe_outbound_tag_delay(secret, tag).await {
-            Ok(Some(ms)) => return crate::recovery::ProbeResult::Healthy { latency_ms: ms },
+            Ok(Some(ms)) => {
+                any_api_reachable = true;
+                if has_primary && tag == "PROXY" {
+                    primary_latency = Some(ms);
+                }
+                best_latency = Some(best_latency.map_or(ms, |cur| cur.min(ms)));
+            }
             Ok(None) => {
                 any_api_reachable = true;
+                failed_tags.push(tag.to_string());
             }
-            Err(()) => {}
+            Err(()) => {
+                failed_tags.push(tag.to_string());
+            }
         }
     }
 
     if !any_api_reachable {
         crate::recovery::ProbeResult::LocalApiUnavailable
+    } else if failed_tags.is_empty() {
+        crate::recovery::ProbeResult::Healthy {
+            latency_ms: primary_latency.or(best_latency).unwrap_or(1),
+        }
+    } else if best_latency.is_some() {
+        crate::recovery::ProbeResult::PartialFailure {
+            latency_ms: primary_latency.or(best_latency).unwrap_or(1),
+            primary_ok: !has_primary || primary_latency.is_some(),
+            failed_tags,
+        }
     } else {
         crate::recovery::ProbeResult::OutboundFailed
     }
@@ -15377,6 +15725,7 @@ mod tests {
             vless: share_link.clone(),
             country: "us".to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -15680,6 +16029,7 @@ mod tests {
                 country: "nl".to_string(),
                 vless: vless_uri.to_string(),
                 sub_id: None,
+                group_id: None,
                 is_balancer: false,
                 balancer_mode: None,
                 member_count: None,
@@ -15783,6 +16133,7 @@ mod tests {
             country: "nl".to_string(),
             vless: encode_inline_node_uri(&anytls_ob),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -15955,6 +16306,7 @@ mod tests {
             country: "xx".to_string(),
             vless: bal_uri,
             sub_id: None,
+            group_id: None,
             is_balancer: true,
             balancer_mode: Some("stability".to_string()),
             member_count: Some(2),
@@ -16001,6 +16353,7 @@ mod tests {
             country: "de".to_string(),
             vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.20:443?security=tls&type=tcp&sni=de.example#DE".to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -16375,6 +16728,7 @@ IPv4 network interface information\n\
             vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&sni=example.com#Main".to_string(),
             country: "nl".to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -16388,6 +16742,7 @@ IPv4 network interface information\n\
             vless: "vless://22222222-2222-2222-2222-222222222222@198.51.100.20:443?security=tls&sni=de.example.com#DE".to_string(),
             country: "de".to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -16664,6 +17019,7 @@ Endpoint = 198.51.100.1:51820\n";
                 vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.30:443?security=tls&sni=ai.example.com#NL".to_string(),
                 country: "nl".to_string(),
                 sub_id: None,
+                group_id: None,
                 is_balancer: false,
                 balancer_mode: None,
                 member_count: None,
@@ -16758,6 +17114,7 @@ Endpoint = 198.51.100.1:51820\n";
             vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.31:443?security=tls&sni=stub.example.com#NL".to_string(),
             country: "nl".to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -16991,6 +17348,7 @@ Endpoint = 198.51.100.1:51820\n";
             country: "nl".to_string(),
             vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&type=tcp&sni=example.com#Main".to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -17004,6 +17362,7 @@ Endpoint = 198.51.100.1:51820\n";
             country: "xx".to_string(),
             vless: encode_inline_node_uri(&ts_node),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -17017,6 +17376,7 @@ Endpoint = 198.51.100.1:51820\n";
             country: "xx".to_string(),
             vless: encode_inline_node_uri(&ovpn_node),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -17031,6 +17391,7 @@ Endpoint = 198.51.100.1:51820\n";
             vless: "openconnect://webvpn%3D1@198.51.100.6:443?flavor=globalprotect#CorpGP"
                 .to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -17186,6 +17547,7 @@ Endpoint = 198.51.100.1:51820\n";
             country: "nl".to_string(),
             vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&type=tcp&sni=example.com#NL".to_string(),
             sub_id: None,
+            group_id: None,
             is_balancer: false,
             balancer_mode: None,
             member_count: None,
@@ -17634,5 +17996,287 @@ Endpoint = 198.51.100.1:51820\n";
         assert!(!script.contains(
             "Move-Item -LiteralPath 'C:\\Users\\u\\AppData\\Roaming\\Tachyon\\tachyon.update.exe'"
         ));
+    }
+
+    #[test]
+    fn should_apply_tls_record_fragment_skips_xhttp_vision_and_reality() {
+        let plain_tls_vless = json!({
+            "type": "vless",
+            "server": "198.51.100.10",
+            "server_port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "tls": { "enabled": true, "server_name": "example.com" }
+        });
+        assert!(VpnManager::should_apply_tls_record_fragment(
+            &plain_tls_vless,
+            "vless",
+            true
+        ));
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &plain_tls_vless,
+            "vless",
+            false
+        ));
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &plain_tls_vless,
+            "shadowsocks",
+            true
+        ));
+
+        let no_tls = json!({ "type": "vless", "server": "198.51.100.10", "server_port": 80 });
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &no_tls, "vless", true
+        ));
+
+        let disabled_tls = json!({
+            "type": "vmess",
+            "tls": { "enabled": false }
+        });
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &disabled_tls,
+            "vmess",
+            true
+        ));
+
+        let reality = json!({
+            "type": "vless",
+            "tls": { "enabled": true, "reality": { "enabled": true, "public_key": "abc" } }
+        });
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &reality, "vless", true
+        ));
+
+        let vision = json!({
+            "type": "vless",
+            "flow": "xtls-rprx-vision",
+            "tls": { "enabled": true }
+        });
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &vision, "vless", true
+        ));
+
+        let vision_upper = json!({
+            "type": "vless",
+            "flow": "XTLS-RPRX-VISION",
+            "tls": { "enabled": true }
+        });
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &vision_upper,
+            "vless",
+            true
+        ));
+
+        let xhttp = json!({
+            "type": "vless",
+            "transport": { "type": "xhttp", "path": "/api" },
+            "tls": { "enabled": true }
+        });
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &xhttp, "vless", true
+        ));
+
+        let splithttp = json!({
+            "type": "trojan",
+            "transport": { "type": "splithttp" },
+            "tls": { "enabled": true }
+        });
+        assert!(!VpnManager::should_apply_tls_record_fragment(
+            &splithttp, "trojan", true
+        ));
+
+        let (_, prepared_plain, _) = VpnManager::prepare_parsed_node(
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&type=tcp&sni=example.com#Plain",
+            "P",
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(prepared_plain["tls"]["record_fragment"], json!(true));
+
+        let (_, prepared_vision, _) = VpnManager::prepare_parsed_node(
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&flow=xtls-rprx-vision&type=tcp&sni=example.com#Vis",
+            "V",
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(prepared_vision["tls"].get("record_fragment").is_none());
+
+        let (_, prepared_xhttp, _) = VpnManager::prepare_parsed_node(
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=tls&type=xhttp&sni=example.com#XH",
+            "X",
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(prepared_xhttp["tls"].get("record_fragment").is_none());
+
+        let (_, prepared_reality, _) = VpnManager::prepare_parsed_node(
+            "vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?security=reality&pbk=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&sid=01ab&sni=example.com#Real",
+            "R",
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(prepared_reality["tls"].get("record_fragment").is_none());
+    }
+
+    #[test]
+    fn build_windows_msi_update_script_checks_exit_code_and_single_instance() {
+        let script = build_windows_msi_update_script(
+            Path::new(r"C:\Users\O'Neil\AppData\Local\Tachyon\updates\Tachyon.msi"),
+            Path::new(r"C:\Program Files\Tachyon\Tachyon.exe"),
+            Path::new(r"C:\Users\O'Neil\AppData\Local\Tachyon\updates\msi-update.log"),
+        );
+        assert!(script.contains("Start-Sleep -Milliseconds 400"));
+        assert!(script.contains("Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i',"));
+        assert!(script.contains(r"C:\Users\O''Neil\AppData\Local\Tachyon\updates\Tachyon.msi"));
+        assert!(script.contains("'/passive', '/norestart') -Wait -PassThru"));
+        assert!(script.contains("$code = $p.ExitCode"));
+        assert!(script.contains(r"C:\Users\O''Neil\AppData\Local\Tachyon\updates\msi-update.log"));
+        assert!(script.contains("$code -eq 0 -or $code -eq 3010"));
+        assert!(script.contains("Start-Sleep -Milliseconds 600"));
+        assert!(
+            script.contains("-not (Get-Process -Name 'Tachyon' -ErrorAction SilentlyContinue)")
+        );
+        assert!(
+            script.contains(r"(Test-Path -LiteralPath 'C:\Program Files\Tachyon\Tachyon.exe')")
+        );
+        assert!(script.contains(r"Start-Process -FilePath 'C:\Program Files\Tachyon\Tachyon.exe'"));
+        assert!(script.contains("exit $code"));
+    }
+
+    #[test]
+    fn classify_dns_query_response_distinguishes_ok_no_answer_and_api_error() {
+        assert_eq!(
+            classify_dns_query_response(Err("connection refused".to_string())),
+            crate::recovery::DnsProbeResult::ApiError
+        );
+        assert_eq!(
+            classify_dns_query_response(Ok((
+                200,
+                r#"{"Status":0,"Answer":[{"name":"cloudflare.com.","type":1,"data":"104.16.132.229"}]}"#.to_string()
+            ))),
+            crate::recovery::DnsProbeResult::Ok
+        );
+        assert_eq!(
+            classify_dns_query_response(Ok((200, r#"{"Status":0,"Answer":[]}"#.to_string()))),
+            crate::recovery::DnsProbeResult::NoAnswer
+        );
+        assert_eq!(
+            classify_dns_query_response(Ok((200, r#"{"Status":2}"#.to_string()))),
+            crate::recovery::DnsProbeResult::NoAnswer
+        );
+        assert_eq!(
+            classify_dns_query_response(Ok((500, r#"{"error":"boom"}"#.to_string()))),
+            crate::recovery::DnsProbeResult::NoAnswer
+        );
+        assert_eq!(
+            classify_dns_query_response(Ok((200, "not-json".to_string()))),
+            crate::recovery::DnsProbeResult::NoAnswer
+        );
+    }
+
+    #[test]
+    fn parse_tun_readiness_response_distinguishes_ready_passive_and_errors() {
+        let ready = parse_tun_readiness_response(
+            200,
+            r#"{"configured":true,"ready":true,"passive_mode":false,"last_error":null}"#,
+        )
+        .expect("ready status");
+        assert!(ready.configured && ready.ready && !ready.passive_mode);
+        assert_eq!(ready.last_error, None);
+
+        let passive = parse_tun_readiness_response(
+            200,
+            r#"{"configured":true,"ready":false,"passive_mode":true,"last_error":"Wintun adapter error"}"#,
+        )
+        .expect("passive status");
+        assert!(passive.configured && !passive.ready && passive.passive_mode);
+        assert_eq!(passive.last_error.as_deref(), Some("Wintun adapter error"));
+
+        assert!(parse_tun_readiness_response(404, "{}").is_none());
+        assert!(parse_tun_readiness_response(200, "{}").is_none());
+    }
+
+    #[test]
+    fn connect_options_parses_group_tags_in_extra_nodes_and_rules() {
+        let mgr = VpnManager::new(Arc::new(|_| {}));
+        let group_bal = BalancerPayload {
+            name: "Europe Pool".to_string(),
+            mode: "stability".to_string(),
+            url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: "3m".to_string(),
+            tolerance: 50,
+            pool: 2,
+            pool_tolerance: 80,
+            sticky_hash: vec!["domain".to_string()],
+            quota_mib: 0,
+            members: vec![
+                BalancerMember {
+                    name: "NL-1".to_string(),
+                    vless: "vless://11111111-1111-1111-1111-111111111111@198.51.100.21:443?security=tls&sni=nl1.example.com#NL1".to_string(),
+                    country: "nl".to_string(),
+                },
+                BalancerMember {
+                    name: "DE-1".to_string(),
+                    vless: "vless://22222222-2222-2222-2222-222222222222@198.51.100.22:443?security=tls&sni=de1.example.com#DE1".to_string(),
+                    country: "de".to_string(),
+                },
+            ],
+        };
+        let payload = json!({
+            "vless": "vless://33333333-3333-3333-3333-333333333333@198.51.100.10:443?security=tls&sni=main.example.com#Main",
+            "route": "selective",
+            "extraNodes": [
+                {
+                    "tag": "group_pool-1",
+                    "vless": encode_balancer_uri(&group_bal)
+                }
+            ],
+            "communityLists": [
+                { "name": "youtube", "action": "group_pool-1" },
+                { "name": "discord", "action": "group_missing" }
+            ],
+            "customRules": [
+                { "type": "domain", "value": "pool-site.org", "action": "group_pool-1" }
+            ]
+        })
+        .to_string();
+
+        let opts = ConnectOptions::parse(&payload).expect("ConnectOptions::parse GROUP_");
+        assert_eq!(opts.extra_nodes.len(), 1);
+        assert_eq!(opts.extra_nodes[0].tag, "GROUP_POOL-1");
+        assert_eq!(opts.community_lists[0].action, "GROUP_POOL-1");
+        assert_eq!(opts.community_lists[1].action, "GROUP_MISSING");
+        assert_eq!(opts.custom_rules[0].action, "GROUP_POOL-1");
+
+        let (cfg, has_node) = mgr.build_config(&opts).expect("build_config GROUP_");
+        assert!(has_node);
+        core_config::check_str(&cfg.to_string()).expect("check_str GROUP_");
+
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let group_ob = outbounds
+            .iter()
+            .find(|o| o["tag"] == "GROUP_POOL-1")
+            .expect("GROUP_POOL-1 outbound must exist");
+        assert_eq!(group_ob["type"], "urltest");
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r["domain_suffix"] == json!(["pool-site.org"]) && r["outbound"] == "GROUP_POOL-1"
+        }));
+        assert!(rules.iter().any(|r| {
+            r["outbound"] == "GROUP_POOL-1"
+                && r["rule_set"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "rs-youtube"))
+        }));
+        assert!(rules.iter().any(|r| {
+            r["outbound"] == "GLOBAL"
+                && r["rule_set"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "rs-discord"))
+        }));
     }
 }
