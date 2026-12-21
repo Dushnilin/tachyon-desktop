@@ -243,6 +243,7 @@ pub struct TachyonApp {
     pub config_revisions: Vec<crate::backup::ConfigRevisionMeta>,
     pub discovered_router: Option<crate::network_utils::DiscoveredTachyonRouter>,
     pub router_discovery_busy: bool,
+    vps_busy: bool,
     pub adblock_rules_input_state: Entity<InputState>,
     pub current_wifi_ssid: Option<String>,
     pub paused_by_home_wifi: bool,
@@ -1217,6 +1218,7 @@ impl TachyonApp {
             config_revisions: crate::backup::list_revisions(&crate::vpn::app_data_dir()),
             discovered_router: None,
             router_discovery_busy: false,
+            vps_busy: false,
             adblock_rules_input_state,
             current_wifi_ssid: None,
             paused_by_home_wifi: false,
@@ -1665,6 +1667,8 @@ impl TachyonApp {
                             .unwrap_or(self.tx_total);
                         self.rx_bps = rx;
                         self.tx_bps = tx;
+                        #[cfg(target_os = "macos")]
+                        crate::tray::record_rates(rx, tx);
                         self.rx_total = rxt;
                         self.tx_total = txt;
                         self.rx_history.push(rx);
@@ -1681,6 +1685,8 @@ impl TachyonApp {
                     {
                         // RTT «через туннель» — хранится отдельно, не затирает прямой пинг узла
                         self.live_rtt_ms = Some(ping);
+                        #[cfg(target_os = "macos")]
+                        crate::tray::record_rtt(ping);
                     }
                     if let Some(bal) = doc.get("balancer") {
                         self.live_balancer = Some(bal.clone());
@@ -1725,6 +1731,8 @@ impl TachyonApp {
                     let txt = parts[3].parse::<u64>().unwrap_or(0);
                     self.rx_bps = rx;
                     self.tx_bps = tx;
+                    #[cfg(target_os = "macos")]
+                    crate::tray::record_rates(rx, tx);
                     self.rx_total = rxt;
                     self.tx_total = txt;
                     self.rx_history.push(rx);
@@ -1759,11 +1767,46 @@ impl TachyonApp {
                         "Замер задержки завершён: {reach} из {total} доступно"
                     ));
                 }
+            } else if let Some(result) = msg.strip_prefix("vps:") {
+                self.vps_busy = false;
+                if let Some(url) = result.strip_prefix("qr:") {
+                    self.open_qr_modal(
+                        self.tr("Гостевая подписка", "Guest subscription").into(),
+                        url.into(),
+                        cx,
+                    );
+                } else if let Some(body) = result.strip_prefix("import:") {
+                    self.apply_subscription_result(body, true);
+                } else if let Some(error) = result.strip_prefix("error:") {
+                    self.show_error_toast(error.to_owned());
+                } else if result == "done" {
+                    self.show_toast(self.tr("Готово", "Done"));
+                }
             } else if let Some(sub_str) = msg
                 .strip_prefix("sub:result:")
                 .or_else(|| msg.strip_prefix("sub:"))
             {
                 self.handle_subscription_result(sub_str);
+            } else if msg == "tray:connect" || msg == "tray:disconnect" {
+                // Never invert a stale menu action or silently switch to Desync.
+                if msg == "tray:disconnect" && self.vpn_status == "connected" {
+                    self.toggle_connection();
+                } else if msg == "tray:connect"
+                    && !self.tray_busy()
+                    && matches!(self.vpn_status.as_str(), "disconnected" | "error")
+                {
+                    if self.state.active_server().is_some()
+                        || self.state.vpn_prefs.route == "desync"
+                    {
+                        self.toggle_connection();
+                    } else {
+                        crate::tray::show_from_tray();
+                        self.show_error_toast(
+                            self.tr("Сначала выберите сервер", "Select a server first")
+                                .to_owned(),
+                        );
+                    }
+                }
             } else if msg == "tray:toggle-vpn" {
                 self.toggle_connection();
             } else if msg == "tray:toggle-autostart" {
@@ -2530,11 +2573,30 @@ impl TachyonApp {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        crate::tray::update_connection(
+            &self.vpn_status,
+            self.tray_busy(),
+            self.watchdog_warning || self.tray_busy(),
+            self.current_tray_visual_state() == crate::tray::TrayVisualState::Error,
+            self.is_en(),
+        );
+        #[cfg(not(target_os = "macos"))]
         crate::tray::update_visual_status(self.current_tray_visual_state(), self.is_en());
 
         if needs_notify {
             cx.notify();
         }
+    }
+
+    fn tray_busy(&self) -> bool {
+        matches!(
+            self.vpn_status.as_str(),
+            "connecting" | "reconnecting" | "disconnecting"
+        ) || matches!(
+            self.recovery_state.as_str(),
+            "waiting_for_network" | "checking_tunnel" | "reconnecting" | "backoff"
+        )
     }
 
     fn current_tray_visual_state(&self) -> crate::tray::TrayVisualState {
@@ -3477,6 +3539,10 @@ impl TachyonApp {
     }
 
     fn handle_subscription_result(&mut self, sub_str: &str) {
+        self.apply_subscription_result(sub_str, false);
+    }
+
+    fn apply_subscription_result(&mut self, sub_str: &str, managed: bool) {
         let Ok(doc) = serde_json::from_str::<Value>(sub_str) else {
             return;
         };
@@ -3514,6 +3580,7 @@ impl TachyonApp {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| crate::vpn::is_remote_subscription_url(&url));
 
+        let previous = doc.get("previous").and_then(Value::as_str);
         let existing_sub_id = if is_remote_sub {
             self.state
                 .subscriptions
@@ -3521,6 +3588,22 @@ impl TachyonApp {
                 .find(|s| {
                     let su = s.url.trim();
                     su == url || (!resolved_url.is_empty() && su == resolved_url)
+                })
+                .or_else(|| {
+                    self.state
+                        .subscriptions
+                        .iter()
+                        .find(|s| managed && previous == Some(s.url.trim()))
+                })
+                .or_else(|| {
+                    if !managed {
+                        return None;
+                    }
+                    let id = crate::vpn::managed_binding(&url)?;
+                    self.state
+                        .subscriptions
+                        .iter()
+                        .find(|s| crate::vpn::managed_binding(s.url.trim()).as_ref() == Some(&id))
                 })
                 .map(|s| s.id.clone())
         } else {
@@ -3643,7 +3726,11 @@ impl TachyonApp {
                 .and_then(|m| serde_json::from_value::<SubscriptionMeta>(m.clone()).ok());
             let just_now_lbl = self.tr("только что", "just now").to_string();
             if let Some(existing) = self.state.subscriptions.iter_mut().find(|s| s.id == sid) {
-                existing.handle = handle.clone();
+                if managed {
+                    existing.url = url;
+                } else {
+                    existing.handle = handle.clone();
+                }
                 existing.count = imported_count;
                 existing.meta = meta;
                 existing.updated_at = just_now_lbl;
@@ -3670,10 +3757,10 @@ impl TachyonApp {
                 .iter()
                 .any(|s| s.id == self.state.active_id);
         if let Some(fid) = first_added_id
-            && (!was_updating_existing_sub || !active_still_exists)
+            && ((!was_updating_existing_sub && !managed) || !active_still_exists)
         {
             self.state.active_id = fid;
-            if self.auto_desync_fallback && self.state.vpn_prefs.route == "desync" {
+            if !managed && self.auto_desync_fallback && self.state.vpn_prefs.route == "desync" {
                 self.state.vpn_prefs.route = "all".to_string();
                 self.auto_desync_fallback = false;
             }
@@ -18593,7 +18680,38 @@ impl TachyonApp {
                                                 cx.notify();
                                             }))
                                             .child(self.tr("Подключить", "Add")),
-                                    ),
+                                    )
+                                    .when(cfg!(target_os = "macos"), |row| {
+                                        row.child(
+                                            div().id("btn-own-vps").px(px(10.0)).h(px(32.0))
+                                                .rounded(px(6.0)).bg(t.bg_elev).cursor_pointer()
+                                                .flex().items_center().text_color(t.text)
+                                                .text_size(px(11.5))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.vps_busy {
+                                                        return;
+                                                    }
+                                                    #[cfg(target_os = "macos")]
+                                                    {
+                                                        this.vps_busy = true;
+                                                        let en = this.is_en();
+                                                        let queue = this.event_queue.clone();
+                                                        this.rt.spawn(async move {
+                                                            let event = crate::vpn::run_vps_wizard(en).await;
+                                                            if let Ok(mut q) = queue.lock() {
+                                                                q.push(event);
+                                                            }
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if self.vps_busy {
+                                                    self.tr("VPS: выполняется…", "VPS: working…")
+                                                } else {
+                                                    self.tr("Свой VPS", "My VPS")
+                                                }),
+                                        )
+                                    }),
                             )
                             .when(!self.state.node_groups.is_empty(), |el| {
                                 el.child(

@@ -1176,9 +1176,6 @@ mod imp {
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod imp {
-    use std::sync::{Arc, Mutex};
-
-    use super::TrayVisualState;
 
     static LOCK_FILE: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
@@ -1204,24 +1201,41 @@ mod imp {
         true
     }
 
-    pub fn init(_event_queue: Arc<Mutex<Vec<String>>>) {}
-    pub fn register_main_window() {}
-    pub fn toggle_maximize_window() -> bool {
-        false
+    #[cfg(target_os = "macos")]
+    pub use super::macos::*;
+
+    #[cfg(not(target_os = "macos"))]
+    pub use fallback::*;
+
+    #[cfg(not(target_os = "macos"))]
+    mod fallback {
+        use super::super::{Arc, Mutex, TrayVisualState};
+        pub fn init(_event_queue: Arc<Mutex<Vec<String>>>) {}
+        pub fn register_main_window() {}
+        pub fn toggle_maximize_window() -> bool {
+            false
+        }
+        pub fn is_supported() -> bool {
+            false
+        }
+        pub fn hide_to_tray() -> bool {
+            false
+        }
+        #[allow(dead_code)]
+        pub fn show_from_tray() {}
+        pub fn update_visual_status(_state: TrayVisualState, _is_en: bool) {}
+        pub fn shutdown() {}
     }
-    pub fn is_supported() -> bool {
-        false
-    }
-    pub fn hide_to_tray() -> bool {
-        false
-    }
-    #[allow(dead_code)]
-    pub fn show_from_tray() {}
-    pub fn update_visual_status(_state: TrayVisualState, _is_en: bool) {}
-    pub fn shutdown() {}
     pub fn set_global_hotkey(_enabled: bool) {}
     pub fn set_autostart_state(_enabled: bool) {}
 }
+
+#[cfg(target_os = "macos")]
+#[path = "tray_macos.rs"]
+mod macos;
+
+#[cfg(target_os = "macos")]
+pub use macos::{record_rates, record_rtt, update_connection};
 
 pub fn set_autostart_state(enabled: bool) {
     imp::set_autostart_state(enabled);
