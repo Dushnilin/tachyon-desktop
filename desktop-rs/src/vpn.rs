@@ -5675,6 +5675,14 @@ impl VpnManager {
         #[cfg(target_os = "windows")]
         refresh_cached_windows_phys_ifindex();
 
+        // Collect Kill Switch allowlist BEFORE starting the new TUN/FakeIP engine so
+        // system DNS has not been hijacked into 198.18.0.0/15 yet.
+        let pre_start_ks = if opts.kill_switch {
+            collect_kill_switch_allowlist(&cfg_val, &opts.dns_bootstrap)
+        } else {
+            KillSwitchAllowlist::default()
+        };
+
         self.emit_vpn(json!({
             "state": "connecting",
             "stage": if opts.proxy_mode || opts.block_only { "core" } else { "tun" }
@@ -5893,8 +5901,25 @@ impl VpnManager {
         flush_os_dns();
 
         if opts.kill_switch {
-            let allowed = collect_kill_switch_allowed_ips(&cfg_val, &opts.dns_bootstrap);
-            apply_kill_switch_with_allowed(true, &allowed);
+            let post_start_ks = collect_kill_switch_allowlist(&cfg_val, &opts.dns_bootstrap);
+            let (merged_ips, unresolved_hosts) =
+                merge_kill_switch_allowlists(&cfg_val, &pre_start_ks, &post_start_ks);
+            if !unresolved_hosts.is_empty() {
+                let msg = format!(
+                    "kill_switch: unresolved server hosts: {}",
+                    unresolved_hosts.join(", ")
+                );
+                self.append_log_line("WARN", &msg);
+            }
+            if has_node && !cfg_has_any_resolved_server_ip(&cfg_val, &merged_ips) {
+                self.append_log_line(
+                    "WARN",
+                    "kill_switch: skipping firewall block rules because no active node server IP could be resolved",
+                );
+                apply_kill_switch(false);
+            } else {
+                apply_kill_switch_with_allowed(true, &merged_ips);
+            }
         } else {
             apply_kill_switch(false);
         }
@@ -14237,32 +14262,287 @@ pub fn compute_kill_switch_windows_remote_cidrs(allowed_ips: &[String]) -> Vec<S
     compute_ipv4_complement_cidrs(&excluded)
 }
 
-fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<String> {
+#[derive(Debug, Default, Clone)]
+struct KillSwitchAllowlist {
+    ips: Vec<String>,
+    unresolved_server_hosts: Vec<String>,
+}
+
+fn kill_switch_host_ip_cache() -> &'static Mutex<HashMap<String, Vec<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_kill_switch_host_ips(host: &str, ips: &[String]) {
+    let key = host.trim().to_ascii_lowercase();
+    if key.is_empty() || ips.is_empty() {
+        return;
+    }
+    let mut cache = kill_switch_host_ip_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = cache.entry(key).or_default();
+    for ip in ips {
+        if !entry.contains(ip) {
+            entry.push(ip.clone());
+        }
+    }
+    if entry.len() > 8 {
+        let excess = entry.len() - 8;
+        entry.drain(0..excess);
+    }
+}
+
+fn cached_kill_switch_host_ips(host: &str) -> Vec<String> {
+    let key = host.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    kill_switch_host_ip_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn build_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard recursive query
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Some(pkt)
+}
+
+fn parse_dns_a_response(resp: &[u8], expected_txid: u16) -> Vec<IpAddr> {
+    if resp.len() < 12 {
+        return Vec::new();
+    }
+    let txid = u16::from_be_bytes([resp[0], resp[1]]);
+    if txid != expected_txid {
+        return Vec::new();
+    }
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000F) != 0 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(resp, off) else {
+            return Vec::new();
+        };
+        if next + 4 > resp.len() {
+            return Vec::new();
+        }
+        off = next + 4;
+    }
     let mut out = Vec::new();
-    let mut push_host = |s: &str| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(resp, off) else {
+            break;
+        };
+        if next + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let rclass = u16::from_be_bytes([resp[next + 2], resp[next + 3]]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > resp.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                resp[rdata_start],
+                resp[rdata_start + 1],
+                resp[rdata_start + 2],
+                resp[rdata_start + 3],
+            ));
+            if !is_fake_or_tun_ip(ip) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        off = rdata_end;
+    }
+    out
+}
+
+fn resolve_ipv4_via_udp_dns(host: &str, dns_server_ip: IpAddr, timeout: Duration) -> Vec<IpAddr> {
+    let txid = ((std::process::id() as u16) ^ 0x5A3C).wrapping_add(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.subsec_nanos() & 0xFFFF) as u16)
+            .unwrap_or(1),
+    );
+    let Some(query) = build_dns_a_query(host, txid) else {
+        return Vec::new();
+    };
+    let bind_addr = match dns_server_ip {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    let Ok(sock) = std::net::UdpSocket::bind(bind_addr) else {
+        return Vec::new();
+    };
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+    let target = SocketAddr::new(dns_server_ip, 53);
+    if sock.send_to(&query, target).is_err() {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 512];
+    let Ok((n, _)) = sock.recv_from(&mut buf) else {
+        return Vec::new();
+    };
+    parse_dns_a_response(&buf[..n], txid)
+}
+
+fn extract_host_only(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let host = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or(trimmed);
+    host.strip_prefix('[')
+        .and_then(|s| s.split_once(']').map(|(ip, _)| ip))
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host))
+        .trim()
+        .to_string()
+}
+
+fn collect_server_hosts(cfg: &Value) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut push = |raw: &str| {
+        let host = extract_host_only(raw);
+        if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
             return;
         }
-        if let Ok(ip) = trimmed.parse::<IpAddr>() {
-            if !is_fake_or_tun_ip(ip) {
-                let s_ip = ip.to_string();
-                if !out.contains(&s_ip) {
-                    out.push(s_ip);
-                }
+        if !hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(&host)) {
+            hosts.push(host);
+        }
+    };
+    if let Some(obs) = cfg.get("outbounds").and_then(Value::as_array) {
+        for ob in obs {
+            let ob_type = ob.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(ob_type, "direct" | "block" | "dns" | "selector" | "urltest" | "xray_balancer") {
+                continue;
             }
-        } else if let Ok(addrs) = (trimmed, 443).to_socket_addrs() {
-            for sa in addrs.take(4) {
-                if !is_fake_or_tun_ip(sa.ip()) {
-                    let s_ip = sa.ip().to_string();
-                    if !out.contains(&s_ip) {
-                        out.push(s_ip);
+            if let Some(srv) = ob.get("server").and_then(Value::as_str) {
+                push(srv);
+            }
+            if let Some(addr) = ob.get("address").and_then(Value::as_str) {
+                push(addr);
+            }
+        }
+    }
+    if let Some(eps) = cfg.get("endpoints").and_then(Value::as_array) {
+        for ep in eps {
+            if let Some(peers) = ep.get("peers").and_then(Value::as_array) {
+                for p in peers {
+                    if let Some(addr) = p.get("address").and_then(Value::as_str) {
+                        push(addr);
                     }
                 }
             }
         }
+    }
+    hosts
+}
+
+fn resolve_host_for_kill_switch(host: &str, dns_bootstrap: &str) -> Vec<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        if !is_fake_or_tun_ip(ip) {
+            return vec![ip.to_string()];
+        }
+        return Vec::new();
+    }
+    let mut fresh = Vec::new();
+    if let Ok(addrs) = (trimmed, 443).to_socket_addrs() {
+        for sa in addrs.take(8) {
+            if !is_fake_or_tun_ip(sa.ip()) {
+                let s_ip = sa.ip().to_string();
+                if !fresh.contains(&s_ip) {
+                    fresh.push(s_ip);
+                }
+            }
+        }
+    }
+    if fresh.is_empty() {
+        let mut fallback_dns: Vec<IpAddr> = Vec::new();
+        let boot_host = extract_host_only(dns_bootstrap);
+        if let Ok(ip) = boot_host.parse::<IpAddr>()
+            && !is_fake_or_tun_ip(ip)
+        {
+            fallback_dns.push(ip);
+        }
+        for def in ["1.1.1.1", "8.8.8.8"] {
+            if let Ok(ip) = def.parse::<IpAddr>()
+                && !fallback_dns.contains(&ip)
+            {
+                fallback_dns.push(ip);
+            }
+        }
+        for dns_ip in fallback_dns {
+            for ip in resolve_ipv4_via_udp_dns(trimmed, dns_ip, Duration::from_millis(800)) {
+                let s_ip = ip.to_string();
+                if !fresh.contains(&s_ip) {
+                    fresh.push(s_ip);
+                }
+            }
+            if !fresh.is_empty() {
+                break;
+            }
+        }
+    }
+    if !fresh.is_empty() {
+        cache_kill_switch_host_ips(trimmed, &fresh);
+    }
+    let mut merged = fresh;
+    for cached in cached_kill_switch_host_ips(trimmed) {
+        if !merged.contains(&cached) {
+            merged.push(cached);
+        }
+    }
+    merged
+}
+
+fn collect_kill_switch_allowlist(cfg: &Value, dns_bootstrap: &str) -> KillSwitchAllowlist {
+    let mut out = KillSwitchAllowlist::default();
+    let mut push_ip = |ip_str: String| {
+        if !out.ips.contains(&ip_str) {
+            out.ips.push(ip_str);
+        }
     };
-    push_host(dns_bootstrap);
+    for ip_str in resolve_host_for_kill_switch(dns_bootstrap, dns_bootstrap) {
+        push_ip(ip_str);
+    }
     if let Some(dns_servers) = cfg
         .get("dns")
         .and_then(|d| d.get("servers"))
@@ -14278,37 +14558,77 @@ fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<Stri
                 if trimmed == "local" || trimmed == "fakeip" || trimmed.starts_with("rcode://") {
                     continue;
                 }
-                let host = trimmed
-                    .split_once("://")
-                    .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
-                    .unwrap_or(trimmed);
-                let host = host
-                    .strip_prefix('[')
-                    .and_then(|s| s.split_once(']').map(|(ip, _)| ip))
-                    .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
-                push_host(host);
-            }
-        }
-    }
-    if let Some(obs) = cfg.get("outbounds").and_then(Value::as_array) {
-        for ob in obs {
-            if let Some(srv) = ob.get("server").and_then(Value::as_str) {
-                push_host(srv);
-            }
-        }
-    }
-    if let Some(eps) = cfg.get("endpoints").and_then(Value::as_array) {
-        for ep in eps {
-            if let Some(peers) = ep.get("peers").and_then(Value::as_array) {
-                for p in peers {
-                    if let Some(addr) = p.get("address").and_then(Value::as_str) {
-                        push_host(addr);
-                    }
+                let host = extract_host_only(trimmed);
+                for ip_str in resolve_host_for_kill_switch(&host, dns_bootstrap) {
+                    push_ip(ip_str);
                 }
             }
         }
     }
+    for host in collect_server_hosts(cfg) {
+        let resolved = resolve_host_for_kill_switch(&host, dns_bootstrap);
+        if resolved.is_empty() {
+            out.unresolved_server_hosts.push(host);
+        } else {
+            for ip_str in resolved {
+                push_ip(ip_str);
+            }
+        }
+    }
     out
+}
+
+fn merge_kill_switch_allowlists(
+    cfg: &Value,
+    pre: &KillSwitchAllowlist,
+    post: &KillSwitchAllowlist,
+) -> (Vec<String>, Vec<String>) {
+    let mut merged = pre.ips.clone();
+    for ip in &post.ips {
+        if !merged.contains(ip) {
+            merged.push(ip.clone());
+        }
+    }
+    let mut unresolved = Vec::new();
+    for host in collect_server_hosts(cfg) {
+        if host.parse::<IpAddr>().is_ok() {
+            continue;
+        }
+        let still_unresolved = pre.unresolved_server_hosts.contains(&host)
+            && post.unresolved_server_hosts.contains(&host)
+            && cached_kill_switch_host_ips(&host).is_empty();
+        if still_unresolved {
+            unresolved.push(host);
+        }
+    }
+    (merged, unresolved)
+}
+
+fn cfg_has_any_resolved_server_ip(cfg: &Value, allowed_ips: &[String]) -> bool {
+    let hosts = collect_server_hosts(cfg);
+    if hosts.is_empty() {
+        return true;
+    }
+    for host in &hosts {
+        if let Ok(ip) = host.parse::<IpAddr>()
+            && !is_fake_or_tun_ip(ip)
+            && allowed_ips.contains(&ip.to_string())
+        {
+            return true;
+        }
+        if cached_kill_switch_host_ips(host)
+            .iter()
+            .any(|ip| allowed_ips.contains(ip))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn collect_kill_switch_allowed_ips(cfg: &Value, dns_bootstrap: &str) -> Vec<String> {
+    collect_kill_switch_allowlist(cfg, dns_bootstrap).ips
 }
 
 pub fn apply_kill_switch_with_allowed(enable: bool, allowed_ips: &[String]) {
@@ -18577,5 +18897,84 @@ Endpoint = 198.51.100.1:51820\n";
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v == "rs-discord"))
         }));
+    }
+
+    #[test]
+    fn kill_switch_dns_a_parser_handles_compressed_names() {
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x1234u16.to_be_bytes()); // txid
+        resp.extend_from_slice(&0x8180u16.to_be_bytes()); // response, no error
+        resp.extend_from_slice(&1u16.to_be_bytes()); // qdcount = 1
+        resp.extend_from_slice(&2u16.to_be_bytes()); // ancount = 2
+        resp.extend_from_slice(&0u16.to_be_bytes()); // nscount
+        resp.extend_from_slice(&0u16.to_be_bytes()); // arcount
+        // question: vless.example.invalid
+        for lbl in ["vless", "example", "invalid"] {
+            resp.push(lbl.len() as u8);
+            resp.extend_from_slice(lbl.as_bytes());
+        }
+        resp.push(0);
+        resp.extend_from_slice(&1u16.to_be_bytes()); // A
+        resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+        // answer 1: pointer to 12, A = 194.55.10.20
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&60u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[194, 55, 10, 20]);
+        // answer 2: FakeIP 198.18.0.5 must be filtered out
+        resp.extend_from_slice(&[0xC0, 0x0C]);
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes());
+        resp.extend_from_slice(&60u32.to_be_bytes());
+        resp.extend_from_slice(&4u16.to_be_bytes());
+        resp.extend_from_slice(&[198, 18, 0, 5]);
+
+        let parsed = parse_dns_a_response(&resp, 0x1234);
+        assert_eq!(parsed, vec![IpAddr::V4(std::net::Ipv4Addr::new(194, 55, 10, 20))]);
+        assert!(parse_dns_a_response(&resp, 0x9999).is_empty());
+    }
+
+    #[test]
+    fn kill_switch_merge_preserves_pre_start_and_cached_node_ip() {
+        let host = "ks-cache-test-node.invalid";
+        let node_ip = "194.55.10.20".to_string();
+        cache_kill_switch_host_ips(host, &[node_ip.clone()]);
+        let cfg = json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "node-1",
+                "server": host,
+                "server_port": 443
+            }]
+        });
+        let pre = KillSwitchAllowlist {
+            ips: vec![node_ip.clone()],
+            unresolved_server_hosts: Vec::new(),
+        };
+        let post = KillSwitchAllowlist {
+            ips: Vec::new(),
+            unresolved_server_hosts: vec![host.to_string()],
+        };
+        let (merged, unresolved) = merge_kill_switch_allowlists(&cfg, &pre, &post);
+        assert!(merged.contains(&node_ip));
+        assert!(unresolved.is_empty());
+        assert!(cfg_has_any_resolved_server_ip(&cfg, &merged));
+
+        let blocked = compute_kill_switch_windows_remote_cidrs(&merged);
+        let target: std::net::Ipv4Addr = node_ip.parse().unwrap();
+        let target_u32 = u32::from(target);
+        for cidr in blocked {
+            let (net_s, pfx_s) = cidr.split_once('/').unwrap();
+            let net_u32 = u32::from(net_s.parse::<std::net::Ipv4Addr>().unwrap());
+            let pfx: u32 = pfx_s.parse().unwrap();
+            let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
+            assert_ne!(
+                target_u32 & mask,
+                net_u32 & mask,
+                "node IP {node_ip} must be excluded from blocked CIDR {cidr}"
+            );
+        }
     }
 }
