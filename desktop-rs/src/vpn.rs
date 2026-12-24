@@ -2009,7 +2009,7 @@ impl VpnManager {
         *slot = Some(tx.clone());
         drop(slot);
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let (net_tx, mut net_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::network_monitor::NetworkEvent>();
@@ -2017,7 +2017,10 @@ impl VpnManager {
             let tx_net = tx.clone();
             rt.spawn(async move {
                 let _keep_stop = _stop_tx;
+                #[cfg(target_os = "macos")]
                 crate::network_monitor::spawn_macos_network_monitor(net_tx, stop_rx);
+                #[cfg(target_os = "windows")]
+                crate::network_monitor::spawn_windows_network_monitor(net_tx, stop_rx);
                 while let Some(ev) = net_rx.recv().await {
                     if tx_net
                         .send(crate::recovery::RecoveryEvent::NetworkChanged {
@@ -8791,11 +8794,21 @@ fn apply_self_binary_update(
             let staged = app_data_dir().join("tachyon.update.exe");
             fs::write(&staged, bytes)
                 .map_err(|e| format!("Не удалось записать обновление во временный каталог: {e}"))?;
+            let expected_sha = compute_sha256_hex(bytes);
+            use std::os::windows::fs::OpenOptionsExt;
             use std::os::windows::process::CommandExt;
+            // Держим дескриптор с FILE_SHARE_READ до завершения elevated-копирования,
+            // чтобы исключить подмену файла между проверкой хэша и запуском.
+            let staged_lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&staged)
+                .map_err(|e| format!("Не удалось заблокировать файл обновления: {e}"))?;
             let exe_q = exe_path.to_string_lossy().replace('\'', "''");
             let old_q = old_path.to_string_lossy().replace('\'', "''");
             let staged_q = staged.to_string_lossy().replace('\'', "''");
-            let inner_cmd = build_windows_self_update_script(&exe_q, &old_q, &staged_q);
+            let inner_cmd =
+                build_windows_self_update_script(&exe_q, &old_q, &staged_q, &expected_sha);
             let utf16: Vec<u8> = inner_cmd
                 .encode_utf16()
                 .flat_map(|c| c.to_le_bytes())
@@ -8815,6 +8828,7 @@ fn apply_self_binary_update(
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .map_err(|e| format!("Ошибка запроса прав администратора для обновления: {e}"))?;
+            drop(staged_lock);
             let _ = fs::remove_file(&staged);
             if status.success() && exe_path.exists() {
                 return Ok(UpdateApplyOutcome::RelaunchScheduledBySelf);
@@ -8934,7 +8948,8 @@ fn apply_self_binary_update(
         use std::os::windows::process::CommandExt;
         let script_path = updates_dir.join("apply-msi-update.ps1");
         let log_path = updates_dir.join("msi-update.log");
-        let script = build_windows_msi_update_script(&dest, exe_path, &log_path);
+        let expected_sha = compute_sha256_hex(bytes);
+        let script = build_windows_msi_update_script(&dest, exe_path, &log_path, &expected_sha);
         let mut ps_bytes = Vec::with_capacity(3 + script.len());
         ps_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         ps_bytes.extend_from_slice(script.as_bytes());
@@ -8987,16 +9002,37 @@ fn schedule_relaunch_and_exit(target_exe: &Path) {
     std::process::exit(0);
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn compute_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+}
+
 #[cfg(any(target_os = "windows", test))]
-fn build_windows_self_update_script(exe_q: &str, old_q: &str, staged_q: &str) -> String {
+fn build_windows_self_update_script(
+    exe_q: &str,
+    old_q: &str,
+    staged_q: &str,
+    expected_sha256: &str,
+) -> String {
+    let sha_q = expected_sha256.trim().to_ascii_lowercase();
     format!(
         "$ErrorActionPreference='Stop'; \
         try {{ \
+            $item = Get-Item -LiteralPath '{staged_q}' -Force; \
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ exit 2 }}; \
+            $actual = (Get-FileHash -LiteralPath '{staged_q}' -Algorithm SHA256).Hash; \
+            if (-not $actual -or $actual -ine '{sha_q}') {{ exit 2 }}; \
             Move-Item -LiteralPath '{exe_q}' -Destination '{old_q}' -Force; \
             Copy-Item -LiteralPath '{staged_q}' -Destination '{exe_q}' -Force; \
             try {{ Unblock-File -LiteralPath '{exe_q}' -ErrorAction SilentlyContinue }} catch {{}}; \
-            & icacls.exe '{exe_q}' /reset /Q | Out-Null; \
-            Remove-Item -LiteralPath '{staged_q}' -Force -ErrorAction SilentlyContinue \
+            & icacls.exe '{exe_q}' /reset /Q | Out-Null \
         }} catch {{ \
             if (-not (Test-Path -LiteralPath '{exe_q}') -and (Test-Path -LiteralPath '{old_q}')) {{ \
                 Move-Item -LiteralPath '{old_q}' -Destination '{exe_q}' -Force \
@@ -9007,12 +9043,33 @@ fn build_windows_self_update_script(exe_q: &str, old_q: &str, staged_q: &str) ->
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn build_windows_msi_update_script(msi_path: &Path, target_exe: &Path, log_path: &Path) -> String {
+fn build_windows_msi_update_script(
+    msi_path: &Path,
+    target_exe: &Path,
+    log_path: &Path,
+    expected_sha256: &str,
+) -> String {
     let msi_q = msi_path.to_string_lossy().replace('\'', "''");
     let exe_q = target_exe.to_string_lossy().replace('\'', "''");
     let log_q = log_path.to_string_lossy().replace('\'', "''");
+    let sha_q = expected_sha256.trim().to_ascii_lowercase();
     format!(
         "Start-Sleep -Milliseconds 400\r\n\
+         try {{\r\n\
+         \x20   $msiItem = Get-Item -LiteralPath '{msi_q}' -Force\r\n\
+         \x20   if ($msiItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {{\r\n\
+         \x20       Add-Content -LiteralPath '{log_q}' -Value \"$(Get-Date -Format o) msi is a reparse point\" -Encoding UTF8\r\n\
+         \x20       exit 2\r\n\
+         \x20   }}\r\n\
+         \x20   $actualHash = (Get-FileHash -LiteralPath '{msi_q}' -Algorithm SHA256).Hash\r\n\
+         \x20   if (-not $actualHash -or $actualHash -ine '{sha_q}') {{\r\n\
+         \x20       Add-Content -LiteralPath '{log_q}' -Value \"$(Get-Date -Format o) msi sha256 mismatch\" -Encoding UTF8\r\n\
+         \x20       exit 2\r\n\
+         \x20   }}\r\n\
+         }} catch {{\r\n\
+         \x20   try {{ Add-Content -LiteralPath '{log_q}' -Value \"$(Get-Date -Format o) msi verify error: $($_.Exception.Message)\" -Encoding UTF8 }} catch {{}}\r\n\
+         \x20   exit 2\r\n\
+         }}\r\n\
          $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '\"{msi_q}\"', '/passive', '/norestart') -Wait -PassThru\r\n\
          $code = $p.ExitCode\r\n\
          $ts = (Get-Date).ToString('o')\r\n\
@@ -9312,19 +9369,208 @@ fn terminate_pid(pid: u32) {
     }
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_tachyon_wintun_iface_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.starts_with("tachyon") || low.starts_with("wintun")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_orphaned_tachyon_route(
+    prefix_len: u8,
+    dest: IpAddr,
+    next_hop: IpAddr,
+    iface_name: Option<&str>,
+) -> bool {
+    let _ = prefix_len;
+    if dest.is_loopback() {
+        return false;
+    }
+    let is_tun_gw = match next_hop {
+        IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::new(172, 19, 0, 1),
+        IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1),
+    };
+    if is_tun_gw {
+        return true;
+    }
+    iface_name.is_some_and(is_tachyon_wintun_iface_name)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn should_reset_tcp_row_on_tun_stop(
+    local_ip: std::net::Ipv4Addr,
+    remote_ip: std::net::Ipv4Addr,
+    state: u32,
+) -> bool {
+    const MIB_TCP_STATE_ESTAB: u32 = 5;
+    if state != MIB_TCP_STATE_ESTAB || local_ip.is_loopback() || remote_ip.is_loopback() {
+        return false;
+    }
+    let lo = local_ip.octets();
+    let ro = remote_ip.octets();
+    let local_on_tun = lo[0] == 172 && lo[1] == 19 && lo[2] == 0;
+    let remote_in_fakeip = ro[0] == 198 && (ro[1] == 18 || ro[1] == 19);
+    local_on_tun || remote_in_fakeip
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_orphaned_wintun_routes_native() -> bool {
+    use core::ffi::c_void;
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        DeleteIpForwardEntry2, FreeMibTable, GetIfTable2, GetIpForwardTable2, MIB_IF_TABLE2,
+        MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
+
+    fn decode_addr(sa: &SOCKADDR_INET) -> Option<IpAddr> {
+        let family = unsafe { sa.si_family };
+        if family == AF_INET {
+            let raw = unsafe { sa.Ipv4.sin_addr.S_un.S_addr };
+            Some(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())))
+        } else if family == AF_INET6 {
+            let octets = unsafe { sa.Ipv6.sin6_addr.u.Byte };
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        } else {
+            None
+        }
+    }
+
+    let mut if_names: HashMap<u64, String> = HashMap::new();
+    let mut if_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut if_ptr) } == NO_ERROR && !if_ptr.is_null() {
+        let count = unsafe { (*if_ptr).NumEntries as usize };
+        let rows = unsafe { std::slice::from_raw_parts((*if_ptr).Table.as_ptr(), count) };
+        for row in rows {
+            let luid = unsafe { row.InterfaceLuid.Value };
+            let len = row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Alias.len());
+            if_names.insert(luid, String::from_utf16_lossy(&row.Alias[..len]));
+        }
+        unsafe { FreeMibTable(if_ptr.cast::<c_void>()) };
+    }
+
+    let mut fwd_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_UNSPEC, &mut fwd_ptr) } != NO_ERROR || fwd_ptr.is_null() {
+        return false;
+    }
+    let count = unsafe { (*fwd_ptr).NumEntries as usize };
+    let rows = unsafe { std::slice::from_raw_parts((*fwd_ptr).Table.as_ptr(), count) };
+    for row in rows {
+        let Some(dest) = decode_addr(&row.DestinationPrefix.Prefix) else {
+            continue;
+        };
+        let Some(next_hop) = decode_addr(&row.NextHop) else {
+            continue;
+        };
+        let luid = unsafe { row.InterfaceLuid.Value };
+        let alias = if_names.get(&luid).map(String::as_str);
+        if is_orphaned_tachyon_route(row.DestinationPrefix.PrefixLength, dest, next_hop, alias) {
+            unsafe {
+                let _ = DeleteIpForwardEntry2(row);
+            }
+        }
+    }
+    unsafe { FreeMibTable(fwd_ptr.cast::<c_void>()) };
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn reset_stale_tun_tcp_connections_windows() {
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, SetTcpEntry, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
+
+    let mut size: u32 = 0;
+    let _ = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if size == 0 {
+        return;
+    }
+    for _ in 0..3 {
+        let mut buf = vec![0u8; size as usize];
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if rc != NO_ERROR || buf.len() < std::mem::size_of::<u32>() {
+            return;
+        }
+        let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>()) };
+        let count = table.dwNumEntries as usize;
+        let header_size = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        let needed = header_size.saturating_add(count.saturating_mul(row_size));
+        if needed > buf.len() {
+            return;
+        }
+        let rows = unsafe { std::slice::from_raw_parts(table.table.as_ptr(), count) };
+        for row in rows {
+            let local_ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            let remote_ip = Ipv4Addr::from(row.dwRemoteAddr.to_ne_bytes());
+            if should_reset_tcp_row_on_tun_stop(local_ip, remote_ip, row.dwState) {
+                let del_row = MIB_TCPROW_LH {
+                    Anonymous: MIB_TCPROW_LH_0 {
+                        dwState: MIB_TCP_STATE_DELETE_TCB,
+                    },
+                    dwLocalAddr: row.dwLocalAddr,
+                    dwLocalPort: row.dwLocalPort,
+                    dwRemoteAddr: row.dwRemoteAddr,
+                    dwRemotePort: row.dwRemotePort,
+                };
+                unsafe {
+                    let _ = SetTcpEntry(&del_row);
+                }
+            }
+        }
+        return;
+    }
+}
+
 fn cleanup_orphaned_wintun_routes() {
     #[cfg(target_os = "windows")]
     {
         if read_core_pid_file().is_some_and(is_pid_alive) {
             return;
         }
-        use std::os::windows::process::CommandExt;
-        for prefix in [("0.0.0.0", "128.0.0.0"), ("128.0.0.0", "128.0.0.0")] {
-            let _ = Command::new("route")
-                .args(["delete", prefix.0, "mask", prefix.1, "172.19.0.1"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+        if !cleanup_orphaned_wintun_routes_native() {
+            use std::os::windows::process::CommandExt;
+            for prefix in [("0.0.0.0", "128.0.0.0"), ("128.0.0.0", "128.0.0.0")] {
+                let _ = Command::new("route")
+                    .args(["delete", prefix.0, "mask", prefix.1, "172.19.0.1"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
         }
+        reset_stale_tun_tcp_connections_windows();
     }
 }
 
@@ -9905,8 +10151,111 @@ fn sanitize_helper_root_config(root: &mut Value, base_dir: &Path) -> Result<(), 
 }
 
 #[cfg(target_os = "windows")]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn service_ipc_dir_sddl() -> &'static str {
+    // Полный доступ только SYSTEM и Administrators; интерактивный пользователь — только чтение.
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;IU)"
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn service_ipc_file_sddl() -> &'static str {
+    "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;IU)"
+}
+
+#[cfg(target_os = "windows")]
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(target_os = "windows")]
+fn apply_path_sddl(path: &Path, sddl: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
+    }
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl_defaulted: i32 = 0;
+    let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    let dacl_ok = unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+    };
+    if dacl_ok == 0 || dacl_present == 0 || dacl_ptr.is_null() {
+        unsafe {
+            let _ = LocalFree(sd);
+        }
+        return Err("GetSecurityDescriptorDacl failed".to_string());
+    }
+
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl_ptr,
+            std::ptr::null(),
+        )
+    };
+    unsafe {
+        let _ = LocalFree(sd);
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(format!("SetNamedSecurityInfoW error={rc}"));
+    }
+    Ok(())
+}
+
 fn load_and_validate_windows_helper_config(cfg_str: &str) -> Result<(Value, PathBuf), String> {
     use std::ffi::OsStr;
+    #[cfg(target_os = "windows")]
+    {
+        let raw_path = Path::new(cfg_str);
+        if is_reparse_point(raw_path) {
+            return Err("Файл конфигурации не должен быть символьной ссылкой".to_string());
+        }
+        if let Some(parent) = raw_path.parent()
+            && is_reparse_point(parent)
+        {
+            return Err("Каталог конфигурации не должен быть символьной ссылкой".to_string());
+        }
+    }
     let canon = fs::canonicalize(cfg_str)
         .map_err(|e| format!("Не найден файл конфигурации {cfg_str}: {e}"))?;
     if canon.file_name() != Some(OsStr::new("config.json")) {
@@ -9992,6 +10341,14 @@ mod windows_helper {
     }
 
     fn read_endpoint(path: &Path) -> Option<HelperEndpoint> {
+        if super::is_reparse_point(path) {
+            return None;
+        }
+        if let Some(parent) = path.parent()
+            && super::is_reparse_point(parent)
+        {
+            return None;
+        }
         let raw = fs::read_to_string(path).ok()?;
         let ep: HelperEndpoint = serde_json::from_str(raw.trim()).ok()?;
         if ep.port == 0 || ep.token.is_empty() {
@@ -10000,16 +10357,44 @@ mod windows_helper {
         Some(ep)
     }
 
-    fn write_endpoint_atomic(path: &Path, ep: &HelperEndpoint) -> std::io::Result<()> {
+    fn write_endpoint_atomic(
+        path: &Path,
+        ep: &HelperEndpoint,
+        harden_acl: bool,
+    ) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
+            if super::is_reparse_point(parent) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "IPC directory must not be a reparse point",
+                ));
+            }
             fs::create_dir_all(parent)?;
+            if harden_acl {
+                let _ = super::apply_path_sddl(parent, super::service_ipc_dir_sddl());
+            }
+        }
+        if super::is_reparse_point(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "IPC file must not be a reparse point",
+            ));
         }
         let body = serde_json::to_string(ep).unwrap_or_default();
         let tmp = path.with_extension("json.tmp");
+        if super::is_reparse_point(&tmp) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "IPC temp file must not be a reparse point",
+            ));
+        }
         fs::write(&tmp, body.as_bytes())?;
         if fs::rename(&tmp, path).is_err() {
             fs::write(path, body.as_bytes())?;
             let _ = fs::remove_file(&tmp);
+        }
+        if harden_acl {
+            let _ = super::apply_path_sddl(path, super::service_ipc_file_sddl());
         }
         Ok(())
     }
@@ -10391,7 +10776,8 @@ mod windows_helper {
                     "session".to_string()
                 },
             };
-            if write_endpoint_atomic(&ipc_path, &ep).is_err() {
+            let harden_acl = is_service && super::is_current_process_elevated();
+            if write_endpoint_atomic(&ipc_path, &ep, harden_acl).is_err() {
                 return 1;
             }
 
@@ -10678,7 +11064,19 @@ mod windows_helper {
             "actions=",
             "restart/3000/restart/5000/restart/10000",
         ]);
+        let _ = run_sc(&["failureflag", SERVICE_NAME, "1"]);
         if !run_sc(&["start", SERVICE_NAME]) {
+            return 1;
+        }
+        let mut started_ok = false;
+        for _ in 0..10 {
+            if service_status().0 {
+                started_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        if !started_ok {
             return 1;
         }
         0
@@ -14447,7 +14845,10 @@ fn collect_server_hosts(cfg: &Value) -> Vec<String> {
     if let Some(obs) = cfg.get("outbounds").and_then(Value::as_array) {
         for ob in obs {
             let ob_type = ob.get("type").and_then(Value::as_str).unwrap_or("");
-            if matches!(ob_type, "direct" | "block" | "dns" | "selector" | "urltest" | "xray_balancer") {
+            if matches!(
+                ob_type,
+                "direct" | "block" | "dns" | "selector" | "urltest" | "xray_balancer"
+            ) {
                 continue;
             }
             if let Some(srv) = ob.get("server").and_then(Value::as_str) {
@@ -18604,11 +19005,17 @@ Endpoint = 198.51.100.1:51820\n";
 
     #[test]
     fn windows_self_update_script_copies_and_resets_program_files_acls() {
+        let test_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let script = build_windows_self_update_script(
             r"C:\Program Files\Tachyon\Tachyon.exe",
             r"C:\Program Files\Tachyon\Tachyon.exe.old",
             r"C:\Users\u\AppData\Roaming\Tachyon\tachyon.update.exe",
+            test_sha,
         );
+        assert!(script.contains("ReparsePoint"));
+        assert!(script.contains("Get-FileHash"));
+        assert!(script.contains(test_sha));
+        assert!(script.contains("exit 2"));
         assert!(script.contains("Copy-Item -LiteralPath"));
         assert!(script.contains("Unblock-File -LiteralPath"));
         assert!(script.contains("icacls.exe 'C:\\Program Files\\Tachyon\\Tachyon.exe' /reset /Q"));
@@ -18742,12 +19149,18 @@ Endpoint = 198.51.100.1:51820\n";
 
     #[test]
     fn build_windows_msi_update_script_checks_exit_code_and_single_instance() {
+        let test_sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         let script = build_windows_msi_update_script(
             Path::new(r"C:\Users\O'Neil\AppData\Local\Tachyon\updates\Tachyon.msi"),
             Path::new(r"C:\Program Files\Tachyon\Tachyon.exe"),
             Path::new(r"C:\Users\O'Neil\AppData\Local\Tachyon\updates\msi-update.log"),
+            test_sha,
         );
         assert!(script.contains("Start-Sleep -Milliseconds 400"));
+        assert!(script.contains("ReparsePoint"));
+        assert!(script.contains("Get-FileHash"));
+        assert!(script.contains(test_sha));
+        assert!(script.contains("exit 2"));
         assert!(script.contains("Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i',"));
         assert!(script.contains(r"C:\Users\O''Neil\AppData\Local\Tachyon\updates\Tachyon.msi"));
         assert!(script.contains("'/passive', '/norestart') -Wait -PassThru"));
@@ -18763,6 +19176,92 @@ Endpoint = 198.51.100.1:51820\n";
         );
         assert!(script.contains(r"Start-Process -FilePath 'C:\Program Files\Tachyon\Tachyon.exe'"));
         assert!(script.contains("exit $code"));
+    }
+
+    #[test]
+    fn orphaned_tachyon_route_matches_tun_gateways_and_preserves_physical_default() {
+        assert!(is_orphaned_tachyon_route(
+            1,
+            "0.0.0.0".parse().unwrap(),
+            "172.19.0.1".parse().unwrap(),
+            Some("Ethernet")
+        ));
+        assert!(is_orphaned_tachyon_route(
+            1,
+            "::".parse().unwrap(),
+            "fdfe:dcba:9876::1".parse().unwrap(),
+            None
+        ));
+        assert!(is_orphaned_tachyon_route(
+            24,
+            "198.18.0.0".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            Some("Tachyon")
+        ));
+        assert!(!is_orphaned_tachyon_route(
+            0,
+            "0.0.0.0".parse().unwrap(),
+            "192.168.1.1".parse().unwrap(),
+            Some("Ethernet")
+        ));
+        assert!(!is_orphaned_tachyon_route(
+            0,
+            "0.0.0.0".parse().unwrap(),
+            "10.8.0.1".parse().unwrap(),
+            Some("wg0")
+        ));
+        assert!(!is_orphaned_tachyon_route(
+            32,
+            "127.0.0.1".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            Some("Tachyon")
+        ));
+    }
+
+    #[test]
+    fn stale_tun_tcp_reset_targets_only_established_tun_and_fakeip_sessions() {
+        use std::net::Ipv4Addr;
+        assert!(should_reset_tcp_row_on_tun_stop(
+            Ipv4Addr::new(172, 19, 0, 2),
+            Ipv4Addr::new(93, 184, 216, 34),
+            5
+        ));
+        assert!(should_reset_tcp_row_on_tun_stop(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(198, 18, 0, 12),
+            5
+        ));
+        assert!(!should_reset_tcp_row_on_tun_stop(
+            Ipv4Addr::new(172, 19, 0, 2),
+            Ipv4Addr::new(93, 184, 216, 34),
+            2
+        ));
+        assert!(!should_reset_tcp_row_on_tun_stop(
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(198, 18, 0, 12),
+            5
+        ));
+        assert!(!should_reset_tcp_row_on_tun_stop(
+            Ipv4Addr::new(192, 168, 1, 10),
+            Ipv4Addr::new(1, 1, 1, 1),
+            5
+        ));
+    }
+
+    #[test]
+    fn service_ipc_sddl_restricts_writes_to_system_and_admins() {
+        let dir_sddl = service_ipc_dir_sddl();
+        let file_sddl = service_ipc_file_sddl();
+        assert!(dir_sddl.starts_with("D:P("));
+        assert!(dir_sddl.contains("FA;;;SY"));
+        assert!(dir_sddl.contains("FA;;;BA"));
+        assert!(dir_sddl.contains("FR;;;IU"));
+        assert!(!dir_sddl.contains("WD") && !dir_sddl.contains("AU"));
+        assert!(file_sddl.starts_with("D:P("));
+        assert!(file_sddl.contains("FA;;;SY"));
+        assert!(file_sddl.contains("FA;;;BA"));
+        assert!(file_sddl.contains("FR;;;IU"));
+        assert!(!file_sddl.contains("WD") && !file_sddl.contains("AU"));
     }
 
     #[test]
@@ -18932,7 +19431,10 @@ Endpoint = 198.51.100.1:51820\n";
         resp.extend_from_slice(&[198, 18, 0, 5]);
 
         let parsed = parse_dns_a_response(&resp, 0x1234);
-        assert_eq!(parsed, vec![IpAddr::V4(std::net::Ipv4Addr::new(194, 55, 10, 20))]);
+        assert_eq!(
+            parsed,
+            vec![IpAddr::V4(std::net::Ipv4Addr::new(194, 55, 10, 20))]
+        );
         assert!(parse_dns_a_response(&resp, 0x9999).is_empty());
     }
 
@@ -18940,7 +19442,7 @@ Endpoint = 198.51.100.1:51820\n";
     fn kill_switch_merge_preserves_pre_start_and_cached_node_ip() {
         let host = "ks-cache-test-node.invalid";
         let node_ip = "194.55.10.20".to_string();
-        cache_kill_switch_host_ips(host, &[node_ip.clone()]);
+        cache_kill_switch_host_ips(host, std::slice::from_ref(&node_ip));
         let cfg = json!({
             "outbounds": [{
                 "type": "vless",

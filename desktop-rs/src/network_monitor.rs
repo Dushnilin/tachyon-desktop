@@ -1,4 +1,4 @@
-//! Network path snapshot diffing, event debouncing, and macOS network/wake monitoring.
+//! Network path snapshot diffing, event debouncing, and OS network/wake monitoring.
 //!
 //! Callbacks only enqueue events into a channel — they never start or stop the VPN directly.
 
@@ -24,7 +24,10 @@ pub enum NetworkChangeKind {
     WakeVerify,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkEvent {
     pub snapshot: NetworkSnapshot,
@@ -172,13 +175,19 @@ pub struct ScutilKeyOutput {
     pub stdout: String,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotTracker {
     last_valid: Option<NetworkSnapshot>,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 impl SnapshotTracker {
     pub fn new(initial: Option<NetworkSnapshot>) -> Self {
         Self {
@@ -186,6 +195,7 @@ impl SnapshotTracker {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn last_valid(&self) -> Option<&NetworkSnapshot> {
         self.last_valid.as_ref()
     }
@@ -224,7 +234,10 @@ impl SnapshotTracker {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn sanitize_netmon_error(raw: &str) -> String {
     let mut out = String::new();
     for word in raw.split_whitespace() {
@@ -439,6 +452,144 @@ enum RawMonitorSignal {
         wake: bool,
     },
     WakeSignal,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WinInterfaceSample {
+    pub luid: u64,
+    pub alias: String,
+    pub description: String,
+    pub if_type: u32,
+    pub oper_up: bool,
+    pub metric_v4: u32,
+    pub metric_v6: u32,
+    pub local_ips: Vec<IpAddr>,
+    pub dns_servers: Vec<IpAddr>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WinDefaultRouteSample {
+    pub interface_luid: u64,
+    pub next_hop: IpAddr,
+    pub metric: u32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_windows_usable_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() && !v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback() && !v6.is_unspecified() && !is_link_local && !v6.is_multicast()
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_windows_usable_dns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            // Filter default Windows site-local IPv6 DNS placeholders (`fec0:0:0:ffff::/64`).
+            let is_fec0_placeholder =
+                segs[0] == 0xfec0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0xffff;
+            !v6.is_loopback() && !v6.is_unspecified() && !is_link_local && !is_fec0_placeholder
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn build_windows_network_snapshot(
+    interfaces: &[WinInterfaceSample],
+    default_routes: &[WinDefaultRouteSample],
+) -> NetworkSnapshot {
+    use std::collections::HashMap;
+
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+    let mut active_ifaces: HashMap<u64, &WinInterfaceSample> = HashMap::new();
+    for iface in interfaces {
+        if !iface.oper_up || iface.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        if is_own_tunnel_interface(&iface.alias) || is_own_tunnel_interface(&iface.description) {
+            continue;
+        }
+        active_ifaces.insert(iface.luid, iface);
+    }
+
+    let mut best: Option<(u32, u8, u64, &WinInterfaceSample)> = None;
+    let mut valid_routes: Vec<&WinDefaultRouteSample> = Vec::new();
+    for route in default_routes {
+        if route.next_hop.is_unspecified() {
+            continue;
+        }
+        let Some(iface) = active_ifaces.get(&route.interface_luid).copied() else {
+            continue;
+        };
+        valid_routes.push(route);
+        let iface_metric = if route.next_hop.is_ipv4() {
+            iface.metric_v4
+        } else {
+            iface.metric_v6
+        };
+        let total_metric = route.metric.saturating_add(iface_metric);
+        let family_rank = u8::from(route.next_hop.is_ipv6());
+        let key = (total_metric, family_rank, iface.luid);
+        if best.is_none_or(|(bm, bf, bl, _)| key < (bm, bf, bl)) {
+            best = Some((key.0, key.1, key.2, iface));
+        }
+    }
+
+    let Some((_, _, best_luid, best_iface)) = best else {
+        return NetworkSnapshot::default();
+    };
+
+    let mut gateways = Vec::new();
+    for route in &valid_routes {
+        if route.interface_luid == best_luid {
+            gateways.push(route.next_hop);
+        }
+    }
+    for route in &valid_routes {
+        if route.interface_luid != best_luid {
+            gateways.push(route.next_hop);
+        }
+    }
+
+    let local_ips: Vec<IpAddr> = best_iface
+        .local_ips
+        .iter()
+        .copied()
+        .filter(|ip| is_windows_usable_local_ip(*ip))
+        .collect();
+    let dns_servers: Vec<IpAddr> = best_iface
+        .dns_servers
+        .iter()
+        .copied()
+        .filter(|ip| is_windows_usable_dns_ip(*ip))
+        .collect();
+    let iface_name = if !best_iface.alias.trim().is_empty() {
+        best_iface.alias.trim().to_string()
+    } else {
+        best_iface.description.trim().to_string()
+    };
+
+    NetworkSnapshot {
+        interface: (!iface_name.is_empty()).then_some(iface_name),
+        gateways,
+        local_ips,
+        dns_servers,
+        path_available: true,
+    }
+    .normalized()
 }
 
 #[cfg(target_os = "macos")]
@@ -830,6 +981,413 @@ pub fn spawn_macos_network_monitor(
     });
 }
 
+#[cfg(target_os = "windows")]
+mod windows_netmon {
+    use core::ffi::c_void;
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        CancelMibChangeNotify2, FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIfTable2, GetIpForwardTable2,
+        GetIpInterfaceTable, GetUnicastIpAddressTable, IP_ADAPTER_ADDRESSES_LH, MIB_IF_TABLE2,
+        MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE,
+        MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+        NotifyIpInterfaceChange, NotifyRouteChange2, NotifyUnicastIpAddressChange,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
+    };
+
+    use super::{
+        NetworkEvent, SnapshotTracker, WinDefaultRouteSample, WinInterfaceSample,
+        build_windows_network_snapshot,
+    };
+
+    struct MibTableGuard<T>(*mut T);
+
+    impl<T> Drop for MibTableGuard<T> {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    FreeMibTable(self.0.cast::<c_void>());
+                }
+            }
+        }
+    }
+
+    struct NotifyCtx {
+        tx: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    struct MibNotifyGuard {
+        handles: Vec<isize>,
+        ctx_ptr: *mut NotifyCtx,
+    }
+
+    // `Notify*Change2` handles and `Arc<NotifyCtx>` are thread-agnostic and
+    // safely cancelled/freed on whichever worker thread drops the guard.
+    unsafe impl Send for MibNotifyGuard {}
+
+    impl Drop for MibNotifyGuard {
+        fn drop(&mut self) {
+            for raw in self.handles.drain(..) {
+                if raw != 0 {
+                    unsafe {
+                        let _ = CancelMibChangeNotify2(raw as HANDLE);
+                    }
+                }
+            }
+            if !self.ctx_ptr.is_null() {
+                unsafe {
+                    drop(Arc::from_raw(self.ctx_ptr));
+                }
+                self.ctx_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    fn register_mib_notifications(tx: tokio::sync::mpsc::UnboundedSender<()>) -> MibNotifyGuard {
+        let ctx = Arc::new(NotifyCtx { tx });
+        let ctx_ptr = Arc::into_raw(ctx) as *mut NotifyCtx;
+        let mut handles = Vec::with_capacity(3);
+
+        let mut h_route: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            NotifyRouteChange2(
+                AF_UNSPEC,
+                Some(on_route_change),
+                ctx_ptr.cast::<c_void>(),
+                0,
+                &mut h_route,
+            )
+        } == NO_ERROR
+            && !h_route.is_null()
+        {
+            handles.push(h_route as isize);
+        }
+
+        let mut h_iface: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(on_interface_change),
+                ctx_ptr.cast::<c_void>(),
+                0,
+                &mut h_iface,
+            )
+        } == NO_ERROR
+            && !h_iface.is_null()
+        {
+            handles.push(h_iface as isize);
+        }
+
+        let mut h_addr: HANDLE = std::ptr::null_mut();
+        if unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(on_unicast_change),
+                ctx_ptr.cast::<c_void>(),
+                0,
+                &mut h_addr,
+            )
+        } == NO_ERROR
+            && !h_addr.is_null()
+        {
+            handles.push(h_addr as isize);
+        }
+
+        MibNotifyGuard { handles, ctx_ptr }
+    }
+
+    unsafe extern "system" fn on_route_change(
+        caller_context: *const c_void,
+        _row: *const MIB_IPFORWARD_ROW2,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !caller_context.is_null() {
+            let ctx = unsafe { &*(caller_context as *const NotifyCtx) };
+            let _ = ctx.tx.send(());
+        }
+    }
+
+    unsafe extern "system" fn on_interface_change(
+        caller_context: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !caller_context.is_null() {
+            let ctx = unsafe { &*(caller_context as *const NotifyCtx) };
+            let _ = ctx.tx.send(());
+        }
+    }
+
+    unsafe extern "system" fn on_unicast_change(
+        caller_context: *const c_void,
+        _row: *const MIB_UNICASTIPADDRESS_ROW,
+        _notification_type: MIB_NOTIFICATION_TYPE,
+    ) {
+        if !caller_context.is_null() {
+            let ctx = unsafe { &*(caller_context as *const NotifyCtx) };
+            let _ = ctx.tx.send(());
+        }
+    }
+
+    fn decode_utf16_nul(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    unsafe fn decode_sockaddr_inet(addr: &SOCKADDR_INET) -> Option<IpAddr> {
+        let family = unsafe { addr.si_family };
+        if family == AF_INET {
+            let raw = unsafe { addr.Ipv4.sin_addr.S_un.S_addr };
+            Some(IpAddr::V4(Ipv4Addr::from(
+                u32::from_ne_bytes(raw.to_ne_bytes()).to_be(),
+            )))
+        } else if family == AF_INET6 {
+            let octets = unsafe { addr.Ipv6.sin6_addr.u.Byte };
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn decode_sockaddr_ptr(sa: *const SOCKADDR) -> Option<IpAddr> {
+        if sa.is_null() {
+            return None;
+        }
+        let family = unsafe { (*sa).sa_family };
+        if family == AF_INET {
+            let v4 = unsafe { &*(sa as *const SOCKADDR_IN) };
+            let octets = unsafe { v4.sin_addr.S_un.S_addr.to_ne_bytes() };
+            Some(IpAddr::V4(Ipv4Addr::from(octets)))
+        } else if family == AF_INET6 {
+            let v6 = unsafe { &*(sa as *const SOCKADDR_IN6) };
+            let octets = unsafe { v6.sin6_addr.u.Byte };
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        } else {
+            None
+        }
+    }
+
+    pub fn collect_windows_network_snapshot_result() -> Result<super::NetworkSnapshot, String> {
+        let mut if_table_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        let rc = unsafe { GetIfTable2(&mut if_table_ptr) };
+        if rc != NO_ERROR || if_table_ptr.is_null() {
+            return Err(format!("GetIfTable2 error={rc}"));
+        }
+        let _if_guard = MibTableGuard(if_table_ptr);
+
+        let mut iface_map: HashMap<u64, WinInterfaceSample> = HashMap::new();
+        let if_count = unsafe { (*if_table_ptr).NumEntries as usize };
+        let if_rows =
+            unsafe { std::slice::from_raw_parts((*if_table_ptr).Table.as_ptr(), if_count) };
+        for row in if_rows {
+            let luid = unsafe { row.InterfaceLuid.Value };
+            iface_map.insert(
+                luid,
+                WinInterfaceSample {
+                    luid,
+                    alias: decode_utf16_nul(&row.Alias),
+                    description: decode_utf16_nul(&row.Description),
+                    if_type: row.Type,
+                    oper_up: row.OperStatus == IfOperStatusUp,
+                    metric_v4: 0,
+                    metric_v6: 0,
+                    local_ips: Vec::new(),
+                    dns_servers: Vec::new(),
+                },
+            );
+        }
+
+        let mut ip_if_ptr: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
+        let rc_ipif = unsafe { GetIpInterfaceTable(AF_UNSPEC, &mut ip_if_ptr) };
+        if rc_ipif == NO_ERROR && !ip_if_ptr.is_null() {
+            let _ipif_guard = MibTableGuard(ip_if_ptr);
+            let count = unsafe { (*ip_if_ptr).NumEntries as usize };
+            let rows = unsafe { std::slice::from_raw_parts((*ip_if_ptr).Table.as_ptr(), count) };
+            for row in rows {
+                let luid = unsafe { row.InterfaceLuid.Value };
+                if let Some(entry) = iface_map.get_mut(&luid) {
+                    if row.Family == AF_INET {
+                        entry.metric_v4 = row.Metric;
+                    } else if row.Family == AF_INET6 {
+                        entry.metric_v6 = row.Metric;
+                    }
+                }
+            }
+        }
+
+        let mut uni_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+        let rc_uni = unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut uni_ptr) };
+        if rc_uni == NO_ERROR && !uni_ptr.is_null() {
+            let _uni_guard = MibTableGuard(uni_ptr);
+            let count = unsafe { (*uni_ptr).NumEntries as usize };
+            let rows = unsafe { std::slice::from_raw_parts((*uni_ptr).Table.as_ptr(), count) };
+            for row in rows {
+                let luid = unsafe { row.InterfaceLuid.Value };
+                if let Some(entry) = iface_map.get_mut(&luid)
+                    && let Some(ip) = unsafe { decode_sockaddr_inet(&row.Address) }
+                {
+                    entry.local_ips.push(ip);
+                }
+            }
+        }
+
+        // Collect per-adapter DNS server list via GetAdaptersAddresses.
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
+        let mut buf_len: u32 = 16 * 1024;
+        for _ in 0..3 {
+            let mut buf = vec![0u8; buf_len as usize];
+            let rc_aa = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_UNSPEC),
+                    flags,
+                    std::ptr::null(),
+                    buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                    &mut buf_len,
+                )
+            };
+            if rc_aa == ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            if rc_aa == NO_ERROR {
+                let mut cur = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+                while !cur.is_null() {
+                    let adapter = unsafe { &*cur };
+                    let luid = unsafe { adapter.Luid.Value };
+                    if let Some(entry) = iface_map.get_mut(&luid) {
+                        let mut dns = adapter.FirstDnsServerAddress;
+                        while !dns.is_null() {
+                            let dns_ref = unsafe { &*dns };
+                            if let Some(ip) =
+                                unsafe { decode_sockaddr_ptr(dns_ref.Address.lpSockaddr) }
+                            {
+                                entry.dns_servers.push(ip);
+                            }
+                            dns = dns_ref.Next;
+                        }
+                    }
+                    cur = adapter.Next;
+                }
+            }
+            break;
+        }
+
+        let mut fwd_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        let rc_fwd = unsafe { GetIpForwardTable2(AF_UNSPEC, &mut fwd_ptr) };
+        if rc_fwd != NO_ERROR || fwd_ptr.is_null() {
+            return Err(format!("GetIpForwardTable2 error={rc_fwd}"));
+        }
+        let _fwd_guard = MibTableGuard(fwd_ptr);
+        let fwd_count = unsafe { (*fwd_ptr).NumEntries as usize };
+        let fwd_rows = unsafe { std::slice::from_raw_parts((*fwd_ptr).Table.as_ptr(), fwd_count) };
+        let mut default_routes = Vec::new();
+        for row in fwd_rows {
+            if row.DestinationPrefix.PrefixLength != 0 {
+                continue;
+            }
+            let luid = unsafe { row.InterfaceLuid.Value };
+            if let Some(next_hop) = unsafe { decode_sockaddr_inet(&row.NextHop) } {
+                default_routes.push(WinDefaultRouteSample {
+                    interface_luid: luid,
+                    next_hop,
+                    metric: row.Metric,
+                });
+            }
+        }
+
+        let interfaces: Vec<WinInterfaceSample> = iface_map.into_values().collect();
+        Ok(build_windows_network_snapshot(&interfaces, &default_routes))
+    }
+
+    pub fn spawn_windows_network_monitor(
+        tx: tokio::sync::mpsc::UnboundedSender<NetworkEvent>,
+        mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        tokio::spawn(async move {
+            let (sig_tx, mut sig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let initial_ok = tokio::task::spawn_blocking(collect_windows_network_snapshot_result)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let mut tracker = SnapshotTracker::new(initial_ok);
+
+            let _notify_guard = register_mib_notifications(sig_tx.clone());
+
+            let mut pending: Option<NetworkEvent> = None;
+            let debounce = Duration::from_millis(1500);
+            let debounce_timer = tokio::time::sleep(Duration::from_secs(86400));
+            tokio::pin!(debounce_timer);
+            let mut poll_tick = tokio::time::interval(Duration::from_secs(3));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_wall = std::time::SystemTime::now();
+
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ev = sig_rx.recv() => {
+                        if ev.is_none() {
+                            break;
+                        }
+                        let res = tokio::task::spawn_blocking(collect_windows_network_snapshot_result)
+                            .await
+                            .unwrap_or_else(|_| Err("iphlpapi join=panic".to_string()));
+                        if let Some(mut net_ev) = tracker.apply_sample(res, false) {
+                            if let Some(prev) = pending.take() {
+                                net_ev.wake = net_ev.wake || prev.wake;
+                            }
+                            pending = Some(net_ev);
+                            debounce_timer.as_mut().reset(tokio::time::Instant::now() + debounce);
+                        }
+                    }
+                    _ = poll_tick.tick() => {
+                        let now_wall = std::time::SystemTime::now();
+                        let wall_delta = now_wall.duration_since(last_wall).unwrap_or_default();
+                        last_wall = now_wall;
+                        let wake = wall_delta >= Duration::from_secs(10);
+                        let res = tokio::task::spawn_blocking(collect_windows_network_snapshot_result)
+                            .await
+                            .unwrap_or_else(|_| Err("iphlpapi join=panic".to_string()));
+                        if let Some(mut net_ev) = tracker.apply_sample(res, wake) {
+                            if let Some(prev) = pending.take() {
+                                net_ev.wake = net_ev.wake || prev.wake;
+                            }
+                            pending = Some(net_ev);
+                            debounce_timer.as_mut().reset(tokio::time::Instant::now() + debounce);
+                        }
+                    }
+                    _ = &mut debounce_timer, if pending.is_some() => {
+                        if let Some(net_ev) = pending.take()
+                            && tx.send(net_ev).is_err()
+                        {
+                            break;
+                        }
+                        debounce_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(86400));
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn spawn_windows_network_monitor(
+    tx: tokio::sync::mpsc::UnboundedSender<NetworkEvent>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    windows_netmon::spawn_windows_network_monitor(tx, stop_rx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1070,5 +1628,127 @@ mod tests {
     fn macos_real_scutil_collector_runs_cleanly() {
         let res = collect_macos_network_snapshot_result();
         assert!(res.is_ok(), "real scutil collector failed: {res:?}");
+    }
+
+    #[test]
+    fn windows_snapshot_filters_own_wintun_and_picks_lowest_metric_external_route() {
+        let interfaces = vec![
+            WinInterfaceSample {
+                luid: 10,
+                alias: "Tachyon".to_string(),
+                description: "Wintun Userspace Tunnel".to_string(),
+                if_type: 53,
+                oper_up: true,
+                metric_v4: 1,
+                metric_v6: 1,
+                local_ips: vec![ip4(172, 19, 0, 1)],
+                dns_servers: vec![ip4(172, 19, 0, 2)],
+            },
+            WinInterfaceSample {
+                luid: 20,
+                alias: "Wi-Fi".to_string(),
+                description: "Intel Wi-Fi 6".to_string(),
+                if_type: 71,
+                oper_up: true,
+                metric_v4: 35,
+                metric_v6: 35,
+                local_ips: vec![ip4(192, 168, 1, 44)],
+                dns_servers: vec![ip4(192, 168, 1, 1), ip4(1, 1, 1, 1)],
+            },
+            WinInterfaceSample {
+                luid: 30,
+                alias: "Ethernet".to_string(),
+                description: "Realtek PCIe".to_string(),
+                if_type: 6,
+                oper_up: true,
+                metric_v4: 15,
+                metric_v6: 15,
+                local_ips: vec![ip4(10, 0, 0, 12)],
+                dns_servers: vec![ip4(10, 0, 0, 1)],
+            },
+        ];
+        let routes = vec![
+            WinDefaultRouteSample {
+                interface_luid: 10,
+                next_hop: ip4(172, 19, 0, 1),
+                metric: 0,
+            },
+            WinDefaultRouteSample {
+                interface_luid: 20,
+                next_hop: ip4(192, 168, 1, 1),
+                metric: 0,
+            },
+            WinDefaultRouteSample {
+                interface_luid: 30,
+                next_hop: ip4(10, 0, 0, 1),
+                metric: 10,
+            },
+        ];
+        let snap = build_windows_network_snapshot(&interfaces, &routes);
+        assert!(snap.path_available);
+        assert_eq!(snap.interface.as_deref(), Some("Ethernet"));
+        assert_eq!(snap.local_ips, vec![ip4(10, 0, 0, 12)]);
+        assert_eq!(snap.dns_servers, vec![ip4(10, 0, 0, 1)]);
+        assert_eq!(snap.gateways, vec![ip4(10, 0, 0, 1), ip4(192, 168, 1, 1)]);
+    }
+
+    #[test]
+    fn windows_snapshot_filters_site_local_fec0_dns_and_link_local_ips() {
+        let fec0_dns: IpAddr = "fec0:0:0:ffff::1".parse().unwrap();
+        let fe80_ip: IpAddr = "fe80::1234".parse().unwrap();
+        let interfaces = vec![WinInterfaceSample {
+            luid: 42,
+            alias: "Ethernet".to_string(),
+            description: "LAN".to_string(),
+            if_type: 6,
+            oper_up: true,
+            metric_v4: 10,
+            metric_v6: 10,
+            local_ips: vec![ip4(169, 254, 1, 5), fe80_ip, ip4(192, 168, 50, 10)],
+            dns_servers: vec![fec0_dns, fe80_ip, ip4(192, 168, 50, 1), ip4(8, 8, 8, 8)],
+        }];
+        let routes = vec![WinDefaultRouteSample {
+            interface_luid: 42,
+            next_hop: ip4(192, 168, 50, 1),
+            metric: 0,
+        }];
+        let snap = build_windows_network_snapshot(&interfaces, &routes);
+        assert!(snap.path_available);
+        assert_eq!(snap.local_ips, vec![ip4(192, 168, 50, 10)]);
+        assert_eq!(
+            snap.dns_servers,
+            vec![ip4(192, 168, 50, 1), ip4(8, 8, 8, 8)]
+        );
+    }
+
+    #[test]
+    fn windows_snapshot_reports_route_lost_when_only_wintun_present() {
+        let interfaces = vec![WinInterfaceSample {
+            luid: 10,
+            alias: "tachyon-tun".to_string(),
+            description: "Wintun".to_string(),
+            if_type: 53,
+            oper_up: true,
+            metric_v4: 1,
+            metric_v6: 1,
+            local_ips: vec![ip4(172, 19, 0, 1)],
+            dns_servers: vec![ip4(172, 19, 0, 2)],
+        }];
+        let routes = vec![WinDefaultRouteSample {
+            interface_luid: 10,
+            next_hop: ip4(172, 19, 0, 1),
+            metric: 0,
+        }];
+        let snap = build_windows_network_snapshot(&interfaces, &routes);
+        assert!(!snap.path_available);
+        assert!(snap.interface.is_none());
+        assert!(snap.gateways.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_real_iphlpapi_collector_runs_cleanly() {
+        let res = windows_netmon::collect_windows_network_snapshot_result();
+        assert!(res.is_ok(), "real iphlpapi collector failed: {res:?}");
     }
 }

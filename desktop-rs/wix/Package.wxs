@@ -84,7 +84,13 @@
                           Account="LocalSystem"
                           ErrorControl="normal"
                           Arguments="--windows-service"
-                          Vital="no" />
+                          Vital="no">
+            <util:ServiceConfig FirstFailureActionType="restart"
+                                SecondFailureActionType="restart"
+                                ThirdFailureActionType="restart"
+                                RestartServiceDelayInSeconds="5"
+                                ResetPeriodInDays="1" />
+          </ServiceInstall>
           <ServiceControl Id="TachyonServiceControl"
                           Name="TachyonService"
                           Start="install"
