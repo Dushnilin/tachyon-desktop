@@ -10150,7 +10150,6 @@ fn sanitize_helper_root_config(root: &mut Value, base_dir: &Path) -> Result<(), 
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn service_ipc_dir_sddl() -> &'static str {
     // Полный доступ только SYSTEM и Administrators; интерактивный пользователь — только чтение.
@@ -10242,19 +10241,17 @@ fn apply_path_sddl(path: &Path, sddl: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn load_and_validate_windows_helper_config(cfg_str: &str) -> Result<(Value, PathBuf), String> {
     use std::ffi::OsStr;
-    #[cfg(target_os = "windows")]
+    let raw_path = Path::new(cfg_str);
+    if is_reparse_point(raw_path) {
+        return Err("Файл конфигурации не должен быть символьной ссылкой".to_string());
+    }
+    if let Some(parent) = raw_path.parent()
+        && is_reparse_point(parent)
     {
-        let raw_path = Path::new(cfg_str);
-        if is_reparse_point(raw_path) {
-            return Err("Файл конфигурации не должен быть символьной ссылкой".to_string());
-        }
-        if let Some(parent) = raw_path.parent()
-            && is_reparse_point(parent)
-        {
-            return Err("Каталог конфигурации не должен быть символьной ссылкой".to_string());
-        }
+        return Err("Каталог конфигурации не должен быть символьной ссылкой".to_string());
     }
     let canon = fs::canonicalize(cfg_str)
         .map_err(|e| format!("Не найден файл конфигурации {cfg_str}: {e}"))?;
@@ -19005,6 +19002,10 @@ Endpoint = 198.51.100.1:51820\n";
 
     #[test]
     fn windows_self_update_script_copies_and_resets_program_files_acls() {
+        assert_eq!(
+            compute_sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
         let test_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let script = build_windows_self_update_script(
             r"C:\Program Files\Tachyon\Tachyon.exe",
