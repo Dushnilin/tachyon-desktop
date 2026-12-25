@@ -1920,6 +1920,7 @@ pub struct VpnManager {
     recovery_tx:
         Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::recovery::RecoveryEvent>>>>,
     recovery_probe_targets: Arc<Mutex<(bool, Vec<String>, bool)>>,
+    loopback_ntp: Arc<Mutex<Option<crate::ntp_fallback::LoopbackNtpGuard>>>,
     send_js: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -1985,6 +1986,7 @@ impl VpnManager {
             connect_gen: Arc::new(AtomicU64::new(0)),
             recovery_tx: Arc::new(Mutex::new(None)),
             recovery_probe_targets: Arc::new(Mutex::new((false, Vec::new(), false))),
+            loopback_ntp: Arc::new(Mutex::new(None)),
             send_js,
         }
     }
@@ -3375,11 +3377,17 @@ impl VpnManager {
             // Если фильтры отсекли все узлы — используем полный список (как в Android),
             // чтобы подключение не оставалось без рабочих узлов.
             let any_pass = candidates.iter().any(|c| c.4);
+            let mut member_entries: Vec<(String, String)> = Vec::new();
             for (m_tag, is_ep, val, host, passes) in candidates {
                 if any_pass && !passes {
                     used_tags.remove(&m_tag);
                     continue;
                 }
+                let node_type = val
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if let Some(h) = host {
                     hosts.push(h);
                 }
@@ -3388,10 +3396,10 @@ impl VpnManager {
                 } else {
                     ob_list.push(val);
                 }
-                member_tags.push(m_tag);
+                member_entries.push((m_tag, node_type));
             }
 
-            if member_tags.is_empty() {
+            if member_entries.is_empty() {
                 return Err("В балансировщике нет рабочих узлов".to_string());
             }
 
@@ -3400,6 +3408,11 @@ impl VpnManager {
                 .as_deref()
                 .map(normalize_balancer_mode)
                 .unwrap_or_else(|| normalize_balancer_mode(&bal.mode));
+
+            if effective_mode == "failover" {
+                diversify_failover_member_order(&mut member_entries);
+            }
+            member_tags.extend(member_entries.into_iter().map(|(t, _)| t));
 
             // Глобальные настройки клиента имеют приоритет над значениями, сохранёнными в
             // самом балансировщике при его создании, поэтому изменения применяются сразу.
@@ -5458,7 +5471,7 @@ impl VpnManager {
                 && !opts.block_only
             {
                 let suppress_fake_ip = eng.suppress_fake_ip;
-                let (cfg_val, has_node) =
+                let (mut cfg_val, has_node) =
                     match self.build_config_with_fakeip_override(&opts, suppress_fake_ip) {
                         Ok(res) => res,
                         Err(e) => {
@@ -5466,6 +5479,8 @@ impl VpnManager {
                             return;
                         }
                     };
+                self.apply_vmess_loopback_ntp_if_needed(&mut cfg_val, opts.ntp_enabled)
+                    .await;
                 let plan =
                     Self::query_reload_plan_for_config(&self.secret, &eng.running_config, &cfg_val)
                         .await;
@@ -5657,7 +5672,7 @@ impl VpnManager {
             flush_os_dns();
         }
 
-        let (cfg_val, has_node) =
+        let (mut cfg_val, has_node) =
             match self.build_config_with_fakeip_override(&opts, suppress_fake_ip) {
                 Ok(res) => res,
                 Err(e) => {
@@ -5672,6 +5687,8 @@ impl VpnManager {
                     return;
                 }
             };
+        self.apply_vmess_loopback_ntp_if_needed(&mut cfg_val, opts.ntp_enabled)
+            .await;
         let cfg_text = serde_json::to_string_pretty(&cfg_val).unwrap_or_default();
         let _ = write_private_file(&cfg_path, cfg_text.as_bytes());
 
@@ -5965,6 +5982,23 @@ impl VpnManager {
         }
     }
 
+    async fn apply_vmess_loopback_ntp_if_needed(&self, cfg_val: &mut Value, ntp_enabled: bool) {
+        if crate::ntp_fallback::should_enable_loopback_ntp(cfg_val, ntp_enabled)
+            && let Some(guard) = crate::ntp_fallback::maybe_start_loopback_ntp(None).await
+        {
+            cfg_val["ntp"] = json!({
+                "enabled": true,
+                "server": "127.0.0.1",
+                "server_port": guard.port(),
+                "interval": "30m",
+                "write_to_system": false
+            });
+            *self.loopback_ntp.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+        } else {
+            *self.loopback_ntp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     pub async fn disconnect(&self) {
         let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.push_recovery_event(crate::recovery::RecoveryEvent::UserDisconnect {
@@ -5981,6 +6015,7 @@ impl VpnManager {
                 eng.stop().await;
             }
         }
+        *self.loopback_ntp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if was_proxy || proxy_points_to_us() {
             set_system_proxy(false);
         }
@@ -16291,6 +16326,33 @@ impl VpnManager {
     }
 }
 
+fn is_datagram_protocol_type(node_type: &str) -> bool {
+    matches!(
+        node_type.trim().to_ascii_lowercase().as_str(),
+        "hysteria2" | "hysteria" | "tuic" | "wireguard" | "amneziawg" | "awg" | "juicity"
+    )
+}
+
+/// Ставит на первую резервную позицию (`index 1`) узел другого класса транспорта
+/// (datagram <-> stream), чтобы при недоступности основного пути первым проверялся
+/// альтернативный протокол вместо повторов того же класса.
+fn diversify_failover_member_order(members: &mut Vec<(String, String)>) {
+    if members.len() < 3 {
+        return;
+    }
+    let first_dgram = is_datagram_protocol_type(&members[0].1);
+    if let Some(idx) = members
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, (_, t))| (is_datagram_protocol_type(t) != first_dgram).then_some(i))
+        && idx > 1
+    {
+        let item = members.remove(idx);
+        members.insert(1, item);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19263,6 +19325,74 @@ Endpoint = 198.51.100.1:51820\n";
         assert!(file_sddl.contains("FA;;;BA"));
         assert!(file_sddl.contains("FR;;;IU"));
         assert!(!file_sddl.contains("WD") && !file_sddl.contains("AU"));
+    }
+
+    #[test]
+    fn failover_diversifies_first_fallback_stream_to_datagram() {
+        let mut members = vec![
+            ("vless-1".to_string(), "vless".to_string()),
+            ("vless-2".to_string(), "vless".to_string()),
+            ("hy2-1".to_string(), "hysteria2".to_string()),
+            ("trojan-1".to_string(), "trojan".to_string()),
+        ];
+        diversify_failover_member_order(&mut members);
+        let tags: Vec<&str> = members.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(tags, vec!["vless-1", "hy2-1", "vless-2", "trojan-1"]);
+    }
+
+    #[test]
+    fn failover_diversifies_first_fallback_datagram_to_stream() {
+        let mut members = vec![
+            ("awg-1".to_string(), "amneziawg".to_string()),
+            ("hy2-1".to_string(), "hysteria2".to_string()),
+            ("vless-1".to_string(), "vless".to_string()),
+        ];
+        diversify_failover_member_order(&mut members);
+        let tags: Vec<&str> = members.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(tags, vec!["awg-1", "vless-1", "hy2-1"]);
+    }
+
+    #[test]
+    fn failover_diversify_noop_for_short_or_homogeneous_lists() {
+        let mut short = vec![
+            ("vless-1".to_string(), "vless".to_string()),
+            ("hy2-1".to_string(), "hysteria2".to_string()),
+        ];
+        diversify_failover_member_order(&mut short);
+        assert_eq!(short[0].0, "vless-1");
+        assert_eq!(short[1].0, "hy2-1");
+
+        let mut homo = vec![
+            ("v1".to_string(), "vless".to_string()),
+            ("v2".to_string(), "trojan".to_string()),
+            ("v3".to_string(), "vmess".to_string()),
+        ];
+        diversify_failover_member_order(&mut homo);
+        let tags: Vec<&str> = homo.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(tags, vec!["v1", "v2", "v3"]);
+    }
+
+    #[test]
+    fn core_config_accepts_loopback_ntp_with_custom_port() {
+        let cfg = json!({
+            "log": { "level": "warn" },
+            "ntp": {
+                "enabled": true,
+                "server": "127.0.0.1",
+                "server_port": 12345,
+                "interval": "30m",
+                "write_to_system": false
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" }
+            ]
+        });
+        let raw = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            core_config::check_str(&raw).is_ok(),
+            "core_config rejected loopback ntp config: {:?}",
+            core_config::check_str(&raw)
+        );
     }
 
     #[test]

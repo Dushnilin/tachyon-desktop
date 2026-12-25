@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::io::{self, Read};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use core_runtime::http_client::Url;
@@ -33,6 +36,199 @@ impl HttpResponse {
 
 const MAX_CHUNK_HEADER_LEN: usize = 1024;
 const MAX_CONNECT_HEADER_LEN: usize = 8192;
+const DNS_RACE_HEAD_START: Duration = Duration::from_millis(250);
+const RESOLVED_IP_CACHE_TTL: Duration = Duration::from_secs(3600);
+const RESOLVED_IP_CACHE_MAX: usize = 128;
+
+#[derive(Clone, Debug)]
+struct CachedIpEntry {
+    ip: IpAddr,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ResolvedIpCache {
+    entries: HashMap<String, CachedIpEntry>,
+}
+
+impl ResolvedIpCache {
+    fn get_at(&self, host: &str, now: Instant) -> Option<IpAddr> {
+        let key = host.to_ascii_lowercase();
+        let entry = self.entries.get(&key)?;
+        if entry.expires_at > now {
+            Some(entry.ip)
+        } else {
+            None
+        }
+    }
+
+    fn insert_at(&mut self, host: &str, ip: IpAddr, now: Instant) {
+        let key = host.to_ascii_lowercase();
+        self.entries.retain(|_, v| v.expires_at > now);
+        if self.entries.len() >= RESOLVED_IP_CACHE_MAX
+            && !self.entries.contains_key(&key)
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            key,
+            CachedIpEntry {
+                ip,
+                expires_at: now + RESOLVED_IP_CACHE_TTL,
+            },
+        );
+    }
+}
+
+fn resolved_ip_cache() -> &'static Mutex<ResolvedIpCache> {
+    static CACHE: OnceLock<Mutex<ResolvedIpCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ResolvedIpCache::default()))
+}
+
+fn cached_ip_get(host: &str) -> Option<IpAddr> {
+    resolved_ip_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get_at(host, Instant::now()))
+}
+
+fn cached_ip_set(host: &str, ip: IpAddr) {
+    if let Ok(mut c) = resolved_ip_cache().lock() {
+        c.insert_at(host, ip, Instant::now());
+    }
+}
+
+fn build_dial_candidates(fresh: &[IpAddr], cached: Option<IpAddr>, port: u16) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(fresh.len() + usize::from(cached.is_some()));
+    for &ip in fresh {
+        let sa = SocketAddr::new(ip, port);
+        if !out.contains(&sa) {
+            out.push(sa);
+        }
+    }
+    if let Some(ip) = cached {
+        let sa = SocketAddr::new(ip, port);
+        if !out.contains(&sa) {
+            out.push(sa);
+        }
+    }
+    out
+}
+
+async fn try_connect_addrs(addrs: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
+    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no resolved addresses");
+    let total = addrs.len();
+    for (idx, &addr) in addrs.iter().enumerate() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TCP connect timeout",
+            ));
+        }
+        // Не даём первому недоступному адресу (например IPv6 без маршрута) съесть весь таймаут.
+        let budget = if idx + 1 < total {
+            rem.min(Duration::from_millis(1200))
+        } else {
+            rem
+        };
+        match tokio::time::timeout(budget, TcpStream::connect(addr)).await {
+            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Err(e)) => last_err = e,
+            Err(_) => {
+                last_err = io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout");
+                if idx + 1 == total {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn connect_direct_with_dns_race(
+    raw_host: &str,
+    port: u16,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    if let Ok(ip) = raw_host.parse::<IpAddr>() {
+        return tokio::time::timeout(timeout, TcpStream::connect(SocketAddr::new(ip, port)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout"))?;
+    }
+
+    let cached_ip = cached_ip_get(raw_host);
+    let Some(cached) = cached_ip else {
+        let resolved = tokio::time::timeout(timeout, tokio::net::lookup_host((raw_host, port)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timeout"))??;
+        let fresh: Vec<IpAddr> = resolved.map(|sa| sa.ip()).collect();
+        let candidates = build_dial_candidates(&fresh, None, port);
+        let tcp = try_connect_addrs(&candidates, deadline).await?;
+        if let Ok(peer) = tcp.peer_addr() {
+            cached_ip_set(raw_host, peer.ip());
+        }
+        return Ok(tcp);
+    };
+
+    // Даём системному DNS 250 мс форы; если он задерживается, пробуем последний рабочий IP,
+    // сохраняя исходный домен для SNI и заголовка Host.
+    let head_start = DNS_RACE_HEAD_START.min(timeout);
+    let mut lookup = Box::pin(tokio::net::lookup_host((raw_host, port)));
+    match tokio::time::timeout(head_start, &mut lookup).await {
+        Ok(Ok(resolved)) => {
+            let fresh: Vec<IpAddr> = resolved.map(|sa| sa.ip()).collect();
+            let candidates = build_dial_candidates(&fresh, Some(cached), port);
+            let tcp = try_connect_addrs(&candidates, deadline).await?;
+            if let Ok(peer) = tcp.peer_addr() {
+                cached_ip_set(raw_host, peer.ip());
+            }
+            Ok(tcp)
+        }
+        Ok(Err(_)) => {
+            let tcp = try_connect_addrs(&[SocketAddr::new(cached, port)], deadline).await?;
+            if let Ok(peer) = tcp.peer_addr() {
+                cached_ip_set(raw_host, peer.ip());
+            }
+            Ok(tcp)
+        }
+        Err(_) => {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let cached_budget = rem.min(Duration::from_secs(3));
+            if let Ok(Ok(tcp)) = tokio::time::timeout(
+                cached_budget,
+                TcpStream::connect(SocketAddr::new(cached, port)),
+            )
+            .await
+            {
+                return Ok(tcp);
+            }
+            let rem_after = deadline.saturating_duration_since(Instant::now());
+            if rem_after.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TCP connect timeout",
+                ));
+            }
+            let resolved = tokio::time::timeout(rem_after, lookup)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timeout"))??;
+            let fresh: Vec<IpAddr> = resolved.map(|sa| sa.ip()).collect();
+            let candidates = build_dial_candidates(&fresh, None, port);
+            let tcp = try_connect_addrs(&candidates, deadline).await?;
+            if let Ok(peer) = tcp.peer_addr() {
+                cached_ip_set(raw_host, peer.ip());
+            }
+            Ok(tcp)
+        }
+    }
+}
 const CLASH_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 fn format_host_port_for_http(host: &str, port: u16) -> String {
@@ -115,9 +311,7 @@ async fn connect_stream(
             Ok(Box::new(tcp))
         }
     } else {
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect((raw_host, url.port)))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timeout"))??;
+        let tcp = connect_direct_with_dns_race(raw_host, url.port, timeout).await?;
         let _ = tcp.set_nodelay(true);
         if url.secure {
             tokio::time::timeout(timeout, wrap_probe_stream(tcp, raw_host))
@@ -1365,5 +1559,80 @@ mod tests {
             .expect("close");
         assert!(eof.is_none());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn build_dial_candidates_orders_fresh_then_cached_deduplicated() {
+        let ip1: IpAddr = "1.1.1.1".parse().unwrap();
+        let ip2: IpAddr = "8.8.8.8".parse().unwrap();
+        let ip3: IpAddr = "9.9.9.9".parse().unwrap();
+        let out = build_dial_candidates(&[ip1, ip2, ip1], Some(ip3), 443);
+        assert_eq!(
+            out,
+            vec![
+                SocketAddr::new(ip1, 443),
+                SocketAddr::new(ip2, 443),
+                SocketAddr::new(ip3, 443),
+            ]
+        );
+        let dedup = build_dial_candidates(&[ip1, ip2], Some(ip2), 443);
+        assert_eq!(
+            dedup,
+            vec![SocketAddr::new(ip1, 443), SocketAddr::new(ip2, 443)]
+        );
+    }
+
+    #[test]
+    fn resolved_ip_cache_respects_ttl_and_eviction() {
+        let mut cache = ResolvedIpCache::default();
+        let now = Instant::now();
+        let ip0: IpAddr = "10.0.0.1".parse().unwrap();
+        cache.insert_at("Example.COM", ip0, now);
+        assert_eq!(cache.get_at("example.com", now), Some(ip0));
+        assert_eq!(
+            cache.get_at("example.com", now + RESOLVED_IP_CACHE_TTL),
+            None
+        );
+
+        let mut full = ResolvedIpCache::default();
+        for i in 0..=RESOLVED_IP_CACHE_MAX {
+            let ip: IpAddr = format!("192.0.2.{}", (i % 250) + 1).parse().unwrap();
+            full.insert_at(
+                &format!("h{i}.example"),
+                ip,
+                now + Duration::from_secs(i as u64),
+            );
+        }
+        assert_eq!(full.entries.len(), RESOLVED_IP_CACHE_MAX);
+        assert_eq!(
+            full.get_at("h0.example", now + Duration::from_secs(10)),
+            None
+        );
+        assert!(
+            full.get_at(
+                &format!("h{RESOLVED_IP_CACHE_MAX}.example"),
+                now + Duration::from_secs(RESOLVED_IP_CACHE_MAX as u64)
+            )
+            .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_direct_with_dns_race_connects_loopback_and_caches_ip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let stream = connect_direct_with_dns_race("localhost", port, Duration::from_secs(5))
+            .await
+            .expect("connect localhost");
+        assert!(stream.peer_addr().unwrap().ip().is_loopback());
+        let cached = cached_ip_get("localhost");
+        assert!(cached.is_some_and(|ip| ip.is_loopback()));
+        drop(stream);
+        let _ = accept_task.await;
     }
 }

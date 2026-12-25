@@ -10,6 +10,7 @@ mod icons;
 mod ipc;
 mod network_monitor;
 mod network_utils;
+mod ntp_fallback;
 mod privacy;
 mod qr;
 mod recovery;
