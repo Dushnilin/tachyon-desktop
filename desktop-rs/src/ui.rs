@@ -3402,82 +3402,128 @@ impl TachyonApp {
         });
     }
 
-    pub fn import_conf_file_dialog(&mut self) {
+    pub fn import_conf_file_dialog(&mut self, cx: &mut Context<Self>) {
         let eq = self.event_queue.clone();
         let is_en = self.is_en();
-        std::thread::spawn(move || {
-            let paths = pick_conf_files_native();
-            if paths.is_empty() {
-                return;
-            }
-            let mut items: Vec<(String, String)> = Vec::new();
-            let mut errs: Vec<String> = Vec::new();
-            for path in paths {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("AWG Config")
-                    .to_string();
-                match read_text_file_smart(&path) {
-                    Ok(content) if !content.trim().is_empty() => {
-                        items.push((stem, content));
+        #[cfg(target_os = "linux")]
+        {
+            let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some(
+                    self.tr(
+                        "Выберите файл конфигурации (.conf)",
+                        "Select configuration file (.conf)",
+                    )
+                    .into(),
+                ),
+            });
+            cx.background_executor()
+                .spawn(async move {
+                    match rx.await {
+                        Ok(Ok(Some(paths))) => process_picked_conf_paths(paths, &eq, is_en),
+                        Ok(Ok(None)) => {}
+                        Ok(Err(_)) | Err(_) => {
+                            let filter = LinuxFileFilter {
+                                label: "Tachyon",
+                                patterns: &[
+                                    "*.conf",
+                                    "*.ovpn",
+                                    "*.json",
+                                    "*.txt",
+                                    "*.tachyon-bundle",
+                                    "*.tachyon-req",
+                                ],
+                            };
+                            match pick_linux_open_files_cli(true, &filter) {
+                                NativeFilePickOutcome::Selected(paths) => {
+                                    process_picked_conf_paths(paths, &eq, is_en);
+                                }
+                                NativeFilePickOutcome::Cancelled => {}
+                                NativeFilePickOutcome::Unavailable => {
+                                    if let Ok(mut g) = eq.lock() {
+                                        g.push(format!(
+                                            "conf:import-err:{}",
+                                            linux_file_dialog_unavailable_msg(is_en, true)
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    Ok(_) => errs.push(format!("{stem}: empty file")),
-                    Err(e) => errs.push(format!("{stem}: {e}")),
-                }
-            }
-            if !items.is_empty()
-                && let Ok(payload) = serde_json::to_string(&items)
-                && let Ok(mut g) = eq.lock()
-            {
-                g.push(format!("conf:import-items:{payload}"));
-            } else if !errs.is_empty()
-                && let Ok(mut g) = eq.lock()
-            {
-                let msg = if is_en {
-                    format!("Failed to read .conf: {}", errs.join("; "))
-                } else {
-                    format!("Ошибка чтения .conf: {}", errs.join("; "))
-                };
-                g.push(format!("conf:import-err:{msg}"));
-            }
-        });
+                })
+                .detach();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cx;
+            std::thread::spawn(move || {
+                let paths = pick_conf_files_native();
+                process_picked_conf_paths(paths, &eq, is_en);
+            });
+        }
     }
 
-    pub fn import_qr_png_dialog(&mut self) {
+    pub fn import_qr_png_dialog(&mut self, cx: &mut Context<Self>) {
         let eq = self.event_queue.clone();
         let is_en = self.is_en();
-        std::thread::spawn(move || {
-            let Some(path) = pick_qr_png_native() else {
-                return;
-            };
-            let result = fs::read(&path)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .and_then(|bytes| crate::qr::decode_qr_png(&bytes));
-            if let Ok(mut g) = eq.lock() {
-                match result {
-                    Ok(payload) if !payload.trim().is_empty() => {
-                        g.push(format!("qr:decoded:{}", payload.trim()));
+        #[cfg(target_os = "linux")]
+        {
+            let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(
+                    self.tr("Выберите QR-изображение (.png)", "Select QR image (.png)")
+                        .into(),
+                ),
+            });
+            cx.background_executor()
+                .spawn(async move {
+                    match rx.await {
+                        Ok(Ok(Some(paths))) => {
+                            if let Some(path) = paths.into_iter().next() {
+                                process_picked_qr_path(&path, &eq, is_en);
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(_)) | Err(_) => {
+                            let filter = LinuxFileFilter {
+                                label: "QR Images",
+                                patterns: &["*.png"],
+                            };
+                            match pick_linux_open_files_cli(false, &filter) {
+                                NativeFilePickOutcome::Selected(paths) => {
+                                    if let Some(path) = paths.into_iter().next() {
+                                        process_picked_qr_path(&path, &eq, is_en);
+                                    }
+                                }
+                                NativeFilePickOutcome::Cancelled => {}
+                                NativeFilePickOutcome::Unavailable => {
+                                    if let Ok(mut g) = eq.lock() {
+                                        g.push(format!(
+                                            "conf:import-err:{}",
+                                            linux_file_dialog_unavailable_msg(is_en, false)
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    Ok(_) => g.push(format!(
-                        "conf:import-err:{}",
-                        if is_en {
-                            "Empty QR payload"
-                        } else {
-                            "Пустой QR-код"
-                        }
-                    )),
-                    Err(e) => g.push(format!(
-                        "conf:import-err:{}",
-                        if is_en {
-                            format!("QR decode failed: {e}")
-                        } else {
-                            format!("Ошибка распознавания QR: {e}")
-                        }
-                    )),
-                }
-            }
-        });
+                })
+                .detach();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cx;
+            std::thread::spawn(move || {
+                let Some(path) = pick_qr_png_native() else {
+                    return;
+                };
+                process_picked_qr_path(&path, &eq, is_en);
+            });
+        }
     }
 
     pub fn trigger_router_discovery(&mut self) {
@@ -6908,7 +6954,7 @@ impl TachyonApp {
                                                     .items_center()
                                                     .gap(px(4.0))
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.import_conf_file_dialog();
+                                                        this.import_conf_file_dialog(cx);
                                                         cx.notify();
                                                     }))
                                                     .child(
@@ -10198,7 +10244,7 @@ impl TachyonApp {
                                             .items_center()
                                             .gap(px(6.0))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.import_conf_file_dialog();
+                                                this.import_conf_file_dialog(cx);
                                                 cx.notify();
                                             }))
                                             .child(
@@ -10269,7 +10315,7 @@ impl TachyonApp {
                                             .items_center()
                                             .gap(px(6.0))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.import_qr_png_dialog();
+                                                this.import_qr_png_dialog(cx);
                                                 cx.notify();
                                             }))
                                             .child(
@@ -19994,6 +20040,275 @@ pub fn parse_picked_paths_output(raw: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn process_picked_conf_paths(paths: Vec<PathBuf>, eq: &Arc<Mutex<Vec<String>>>, is_en: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut items: Vec<(String, String)> = Vec::new();
+    let mut errs: Vec<String> = Vec::new();
+    for path in paths {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("AWG Config")
+            .to_string();
+        match read_text_file_smart(&path) {
+            Ok(content) if !content.trim().is_empty() => {
+                items.push((stem, content));
+            }
+            Ok(_) => errs.push(format!("{stem}: empty file")),
+            Err(e) => errs.push(format!("{stem}: {e}")),
+        }
+    }
+    if !items.is_empty()
+        && let Ok(payload) = serde_json::to_string(&items)
+        && let Ok(mut g) = eq.lock()
+    {
+        g.push(format!("conf:import-items:{payload}"));
+    } else if !errs.is_empty()
+        && let Ok(mut g) = eq.lock()
+    {
+        let msg = if is_en {
+            format!("Failed to read .conf: {}", errs.join("; "))
+        } else {
+            format!("Ошибка чтения .conf: {}", errs.join("; "))
+        };
+        g.push(format!("conf:import-err:{msg}"));
+    }
+}
+
+fn process_picked_qr_path(path: &std::path::Path, eq: &Arc<Mutex<Vec<String>>>, is_en: bool) {
+    let result = fs::read(path)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .and_then(|bytes| crate::qr::decode_qr_png(&bytes));
+    if let Ok(mut g) = eq.lock() {
+        match result {
+            Ok(payload) if !payload.trim().is_empty() => {
+                g.push(format!("qr:decoded:{}", payload.trim()));
+            }
+            Ok(_) => g.push(format!(
+                "conf:import-err:{}",
+                if is_en {
+                    "Empty QR payload"
+                } else {
+                    "Пустой QR-код"
+                }
+            )),
+            Err(e) => g.push(format!(
+                "conf:import-err:{}",
+                if is_en {
+                    format!("QR decode failed: {e}")
+                } else {
+                    format!("Ошибка распознавания QR: {e}")
+                }
+            )),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum NativeFilePickOutcome {
+    Selected(Vec<PathBuf>),
+    Cancelled,
+    Unavailable,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) struct LinuxFileFilter<'a> {
+    pub label: &'a str,
+    pub patterns: &'a [&'a str],
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum LinuxDialogExit {
+    Selected(Vec<PathBuf>),
+    Cancelled,
+    TryNext,
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn build_linux_open_dialog_candidates(
+    multiple: bool,
+    filter: &LinuxFileFilter<'_>,
+    start_dir: &str,
+) -> Vec<(&'static str, Vec<String>)> {
+    let joined = filter.patterns.join(" ");
+    let kdialog_filter = format!("{joined}|{}\n*|All files", filter.label);
+    let zenity_filter = format!("--file-filter={} | {joined}", filter.label);
+
+    let mut kdialog_args = vec!["--getopenfilename".to_string()];
+    if multiple {
+        kdialog_args.push("--multiple".to_string());
+        kdialog_args.push("--separate-output".to_string());
+    }
+    kdialog_args.push(start_dir.to_string());
+    kdialog_args.push(kdialog_filter);
+
+    let mut zenity_args = vec!["--file-selection".to_string()];
+    if multiple {
+        zenity_args.push("--multiple".to_string());
+        zenity_args.push("--separator=\n".to_string());
+    }
+    zenity_args.push(zenity_filter.clone());
+    zenity_args.push("--file-filter=All files | *".to_string());
+
+    let qarma_args = zenity_args.clone();
+
+    let mut yad_args = vec!["--file".to_string()];
+    if multiple {
+        yad_args.push("--multiple".to_string());
+        yad_args.push("--separator=\n".to_string());
+    }
+    yad_args.push(zenity_filter);
+    yad_args.push("--file-filter=All files | *".to_string());
+
+    vec![
+        ("kdialog", kdialog_args),
+        ("zenity", zenity_args),
+        ("qarma", qarma_args),
+        ("yad", yad_args),
+    ]
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn build_linux_save_dialog_candidates(
+    default_name: &str,
+    ext: &str,
+    start_dir: &str,
+) -> Vec<(&'static str, Vec<String>)> {
+    let full_path = if start_dir.is_empty() {
+        default_name.to_string()
+    } else {
+        format!("{}/{default_name}", start_dir.trim_end_matches('/'))
+    };
+    let kdialog_args = vec![
+        "--getsavefilename".to_string(),
+        full_path.clone(),
+        format!("*.{ext}|Tachyon File\n*|All files"),
+    ];
+    // Флаг --confirm-overwrite удалён в zenity 4.x (GTK4).
+    let zenity_args = vec![
+        "--file-selection".to_string(),
+        "--save".to_string(),
+        format!("--filename={full_path}"),
+    ];
+    let qarma_args = zenity_args.clone();
+    let yad_args = vec![
+        "--file".to_string(),
+        "--save".to_string(),
+        format!("--filename={full_path}"),
+    ];
+    vec![
+        ("kdialog", kdialog_args),
+        ("zenity", zenity_args),
+        ("qarma", qarma_args),
+        ("yad", yad_args),
+    ]
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn classify_linux_dialog_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> LinuxDialogExit {
+    match exit_code {
+        Some(0) => {
+            let paths = parse_picked_paths_output(stdout);
+            if paths.is_empty() {
+                LinuxDialogExit::Cancelled
+            } else {
+                LinuxDialogExit::Selected(paths)
+            }
+        }
+        Some(1) => {
+            let err_low = stderr.to_ascii_lowercase();
+            let fatal = [
+                "unknown option",
+                "unrecognized option",
+                "cannot open display",
+                "failed to open display",
+                "unable to init",
+                "no display",
+                "cannot initialize",
+            ];
+            if fatal.iter().any(|needle| err_low.contains(needle)) {
+                LinuxDialogExit::TryNext
+            } else {
+                LinuxDialogExit::Cancelled
+            }
+        }
+        _ => LinuxDialogExit::TryNext,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_file_dialog_unavailable_msg(is_en: bool, paste_hint: bool) -> String {
+    if is_en {
+        if paste_hint {
+            "File dialog unavailable. Install xdg-desktop-portal (or kdialog/zenity), or paste the .conf text directly into the input field.".to_string()
+        } else {
+            "File dialog unavailable. Install xdg-desktop-portal (or kdialog/zenity).".to_string()
+        }
+    } else if paste_hint {
+        "Файловый диалог недоступен. Установите xdg-desktop-portal (или kdialog/zenity) либо вставьте содержимое .conf прямо в поле ввода.".to_string()
+    } else {
+        "Файловый диалог недоступен. Установите xdg-desktop-portal (или kdialog/zenity)."
+            .to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_dialog_start_dir() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_dialog_candidates(
+    candidates: Vec<(&'static str, Vec<String>)>,
+) -> NativeFilePickOutcome {
+    for (bin, args) in candidates {
+        match Command::new(bin).args(&args).output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                match classify_linux_dialog_output(out.status.code(), &stdout, &stderr) {
+                    LinuxDialogExit::Selected(paths) => {
+                        return NativeFilePickOutcome::Selected(paths);
+                    }
+                    LinuxDialogExit::Cancelled => return NativeFilePickOutcome::Cancelled,
+                    LinuxDialogExit::TryNext => continue,
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    NativeFilePickOutcome::Unavailable
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pick_linux_open_files_cli(
+    multiple: bool,
+    filter: &LinuxFileFilter<'_>,
+) -> NativeFilePickOutcome {
+    let start_dir = linux_dialog_start_dir();
+    run_linux_dialog_candidates(build_linux_open_dialog_candidates(
+        multiple, filter, &start_dir,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pick_linux_save_file_cli(default_name: &str, ext: &str) -> NativeFilePickOutcome {
+    let start_dir = linux_dialog_start_dir();
+    run_linux_dialog_candidates(build_linux_save_dialog_candidates(
+        default_name,
+        ext,
+        &start_dir,
+    ))
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn pick_conf_files_native() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -20003,22 +20318,6 @@ fn pick_conf_files_native() -> Vec<PathBuf> {
         if let Ok(out) = Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", ps])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return parse_picked_paths_output(&text);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(out) = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--multiple",
-                "--separator=\n",
-                "--file-filter=Tachyon | *.conf *.ovpn *.json *.txt *.tachyon-bundle *.tachyon-req",
-                "--file-filter=All files | *",
-            ])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -20041,6 +20340,7 @@ return outText"#;
     Vec::new()
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn pick_qr_png_native() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -20050,16 +20350,6 @@ fn pick_qr_png_native() -> Option<PathBuf> {
         if let Ok(out) = Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", ps])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return parse_picked_paths_output(&text).into_iter().next();
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(out) = Command::new("zenity")
-            .args(["--file-selection", "--file-filter=*.png"])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -20306,12 +20596,16 @@ fn matches_log_display_filter(line: &str, query: &str, hide_noise: bool) -> bool
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{
-        adaptive_card_width, balancer_mode_short_label, collect_tunnel_country_codes,
-        compare_servers_by_sort, connect_stage_label, decode_text_bytes_smart, format_bytes_human,
-        is_auto_country, is_valid_time_window, mask_secret, matches_log_display_filter,
-        parse_custom_rule_entries, parse_duration_secs, parse_picked_paths_output,
-        reset_desync_tcp_tls, reset_desync_udp_quic, select_fastest_node_id,
+        LinuxDialogExit, LinuxFileFilter, adaptive_card_width, balancer_mode_short_label,
+        build_linux_open_dialog_candidates, build_linux_save_dialog_candidates,
+        classify_linux_dialog_output, collect_tunnel_country_codes, compare_servers_by_sort,
+        connect_stage_label, decode_text_bytes_smart, format_bytes_human, is_auto_country,
+        is_valid_time_window, mask_secret, matches_log_display_filter, parse_custom_rule_entries,
+        parse_duration_secs, parse_picked_paths_output, reset_desync_tcp_tls,
+        reset_desync_udp_quic, select_fastest_node_id,
     };
     use crate::state::{DesyncPrefs, ServerNode, VpnPrefs};
     use crate::vpn::{BalancerMember, BalancerPayload, encode_balancer_uri};
@@ -20453,6 +20747,74 @@ mod tests {
         assert_eq!(decode_text_bytes_smart(&utf8_bom), "[I]");
         let utf16_le = [0xFF, 0xFE, b'[', 0, b'I', 0, b']', 0];
         assert_eq!(decode_text_bytes_smart(&utf16_le), "[I]");
+    }
+
+    #[test]
+    fn linux_open_dialog_candidates_cover_kdialog_zenity_qarma_yad() {
+        let filter = LinuxFileFilter {
+            label: "Tachyon",
+            patterns: &["*.conf", "*.ovpn"],
+        };
+        let cands = build_linux_open_dialog_candidates(true, &filter, "/home/user");
+        let names: Vec<&str> = cands.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["kdialog", "zenity", "qarma", "yad"]);
+        assert!(cands[0].1.iter().any(|a| a == "--getopenfilename"));
+        assert!(cands[0].1.iter().any(|a| a == "--multiple"));
+        assert!(cands[0].1.iter().any(|a| a == "--separate-output"));
+        assert!(cands[1].1.iter().any(|a| a.contains("*.conf *.ovpn")));
+        assert!(cands[3].1.iter().any(|a| a == "--file"));
+    }
+
+    #[test]
+    fn linux_save_dialog_candidates_omit_removed_zenity_confirm_overwrite() {
+        let cands = build_linux_save_dialog_candidates("req.tachyon-req", "tachyon-req", "/tmp");
+        let names: Vec<&str> = cands.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["kdialog", "zenity", "qarma", "yad"]);
+        for (name, args) in &cands {
+            assert!(
+                !args.iter().any(|a| a == "--confirm-overwrite"),
+                "{name} must not pass removed --confirm-overwrite"
+            );
+        }
+        assert!(cands[0].1.iter().any(|a| a == "/tmp/req.tachyon-req"));
+        assert!(
+            cands[1]
+                .1
+                .iter()
+                .any(|a| a == "--filename=/tmp/req.tachyon-req")
+        );
+    }
+
+    #[test]
+    fn linux_dialog_exit_classification_distinguishes_cancel_selection_and_tool_errors() {
+        assert_eq!(
+            classify_linux_dialog_output(Some(0), "/home/u/wg0.conf\n", ""),
+            LinuxDialogExit::Selected(vec![PathBuf::from("/home/u/wg0.conf")])
+        );
+        assert_eq!(
+            classify_linux_dialog_output(Some(0), "\n", ""),
+            LinuxDialogExit::Cancelled
+        );
+        assert_eq!(
+            classify_linux_dialog_output(Some(1), "", ""),
+            LinuxDialogExit::Cancelled
+        );
+        assert_eq!(
+            classify_linux_dialog_output(Some(1), "", "zenity: unknown option --confirm-overwrite"),
+            LinuxDialogExit::TryNext
+        );
+        assert_eq!(
+            classify_linux_dialog_output(Some(1), "", "Error: cannot open display"),
+            LinuxDialogExit::TryNext
+        );
+        assert_eq!(
+            classify_linux_dialog_output(Some(2), "", ""),
+            LinuxDialogExit::TryNext
+        );
+        assert_eq!(
+            classify_linux_dialog_output(None, "", ""),
+            LinuxDialogExit::TryNext
+        );
     }
 
     fn make_test_node(

@@ -4133,28 +4133,49 @@ impl TachyonApp {
         let json_text = built.json_text.clone();
         let eq = self.event_queue.clone();
         let is_en = self.is_en();
+        #[cfg(target_os = "linux")]
+        {
+            let file_name = format!("{req_id}.tachyon-req");
+            let start_dir = std::env::var("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let rx = cx.prompt_for_new_path(&start_dir, Some(&file_name));
+            cx.background_executor()
+                .spawn(async move {
+                    let chosen = match rx.await {
+                        Ok(Ok(Some(path))) => Some(path),
+                        Ok(Ok(None)) => None,
+                        Ok(Err(_)) | Err(_) => {
+                            match crate::ui::pick_linux_save_file_cli(&file_name, "tachyon-req") {
+                                crate::ui::NativeFilePickOutcome::Selected(paths) => {
+                                    paths.into_iter().next()
+                                }
+                                crate::ui::NativeFilePickOutcome::Cancelled => None,
+                                crate::ui::NativeFilePickOutcome::Unavailable => {
+                                    if let Ok(mut g) = eq.lock() {
+                                        g.push(format!(
+                                            "device:bundle:err:{}",
+                                            crate::ui::linux_file_dialog_unavailable_msg(
+                                                is_en, false
+                                            )
+                                        ));
+                                    }
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    if let Some(path) = chosen {
+                        write_enroll_request_file(&path, &json_text, &eq, is_en);
+                    }
+                })
+                .detach();
+        }
+        #[cfg(not(target_os = "linux"))]
         std::thread::spawn(move || {
             let file_name = format!("{req_id}.tachyon-req");
             if let Some(path) = pick_save_enroll_file_native(&file_name, "tachyon-req") {
-                match std::fs::write(&path, json_text.as_bytes()) {
-                    Ok(()) => {
-                        if let Ok(mut g) = eq.lock() {
-                            let msg = if is_en {
-                                format!("Saved {}", path.display())
-                            } else {
-                                format!("Сохранено: {}", path.display())
-                            };
-                            g.push(format!("toast:{msg}"));
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut g) = eq.lock() {
-                            g.push(format!(
-                                "device:bundle:err:Ошибка сохранения .tachyon-req: {e}"
-                            ));
-                        }
-                    }
-                }
+                write_enroll_request_file(&path, &json_text, &eq, is_en);
             }
         });
 
@@ -4170,30 +4191,67 @@ impl TachyonApp {
         self.show_toast(self.enroll_status_msg.clone());
     }
 
-    pub fn import_encrypted_bundle_dialog(&mut self) {
+    pub fn import_encrypted_bundle_dialog(&mut self, cx: &mut Context<Self>) {
         let eq = self.event_queue.clone();
-        std::thread::spawn(move || {
-            let Some(path) = pick_bundle_file_native() else {
-                return;
-            };
-            match std::fs::read_to_string(&path) {
-                Ok(content) if !content.trim().is_empty() => {
-                    if let Ok(mut g) = eq.lock() {
-                        g.push(format!("device:bundle:loaded:{}", content.trim()));
+        let is_en = self.is_en();
+        #[cfg(target_os = "linux")]
+        {
+            let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(
+                    self.tr("Выберите .tachyon-bundle", "Select .tachyon-bundle")
+                        .into(),
+                ),
+            });
+            cx.background_executor()
+                .spawn(async move {
+                    match rx.await {
+                        Ok(Ok(Some(paths))) => {
+                            if let Some(path) = paths.into_iter().next() {
+                                process_picked_bundle_path(&path, &eq);
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(_)) | Err(_) => {
+                            let filter = crate::ui::LinuxFileFilter {
+                                label: "Tachyon Bundle",
+                                patterns: &["*.tachyon-bundle", "*.json"],
+                            };
+                            match crate::ui::pick_linux_open_files_cli(false, &filter) {
+                                crate::ui::NativeFilePickOutcome::Selected(paths) => {
+                                    if let Some(path) = paths.into_iter().next() {
+                                        process_picked_bundle_path(&path, &eq);
+                                    }
+                                }
+                                crate::ui::NativeFilePickOutcome::Cancelled => {}
+                                crate::ui::NativeFilePickOutcome::Unavailable => {
+                                    if let Ok(mut g) = eq.lock() {
+                                        g.push(format!(
+                                            "device:bundle:err:{}",
+                                            crate::ui::linux_file_dialog_unavailable_msg(
+                                                is_en, false
+                                            )
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                Ok(_) => {
-                    if let Ok(mut g) = eq.lock() {
-                        g.push("device:bundle:err:Выбран пустой файл .tachyon-bundle".to_string());
-                    }
-                }
-                Err(e) => {
-                    if let Ok(mut g) = eq.lock() {
-                        g.push(format!("device:bundle:err:Ошибка чтения файла: {e}"));
-                    }
-                }
-            }
-        });
+                })
+                .detach();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (cx, is_en);
+            std::thread::spawn(move || {
+                let Some(path) = pick_bundle_file_native() else {
+                    return;
+                };
+                process_picked_bundle_path(&path, &eq);
+            });
+        }
     }
 
     pub fn import_encrypted_bundle_str(&mut self, raw: &str) {
@@ -4820,7 +4878,7 @@ impl TachyonApp {
                                                     .text_size(px(11.0))
                                                     .text_color(t.accent)
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.import_encrypted_bundle_dialog();
+                                                        this.import_encrypted_bundle_dialog(cx);
                                                         cx.notify();
                                                     }))
                                                     .child(self.tr(
@@ -5009,6 +5067,57 @@ fn open_external_url(raw_url: &str) {
     }
 }
 
+fn write_enroll_request_file(
+    path: &std::path::Path,
+    json_text: &str,
+    eq: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    is_en: bool,
+) {
+    match std::fs::write(path, json_text.as_bytes()) {
+        Ok(()) => {
+            if let Ok(mut g) = eq.lock() {
+                let msg = if is_en {
+                    format!("Saved {}", path.display())
+                } else {
+                    format!("Сохранено: {}", path.display())
+                };
+                g.push(format!("toast:{msg}"));
+            }
+        }
+        Err(e) => {
+            if let Ok(mut g) = eq.lock() {
+                g.push(format!(
+                    "device:bundle:err:Ошибка сохранения .tachyon-req: {e}"
+                ));
+            }
+        }
+    }
+}
+
+fn process_picked_bundle_path(
+    path: &std::path::Path,
+    eq: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    match std::fs::read_to_string(path) {
+        Ok(content) if !content.trim().is_empty() => {
+            if let Ok(mut g) = eq.lock() {
+                g.push(format!("device:bundle:loaded:{}", content.trim()));
+            }
+        }
+        Ok(_) => {
+            if let Ok(mut g) = eq.lock() {
+                g.push("device:bundle:err:Выбран пустой файл .tachyon-bundle".to_string());
+            }
+        }
+        Err(e) => {
+            if let Ok(mut g) = eq.lock() {
+                g.push(format!("device:bundle:err:Ошибка чтения файла: {e}"));
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn pick_bundle_file_native() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -5018,22 +5127,6 @@ fn pick_bundle_file_native() -> Option<std::path::PathBuf> {
         if let Ok(out) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", ps])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !text.is_empty() {
-                return Some(std::path::PathBuf::from(text));
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(out) = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--file-filter=Tachyon Bundle | *.tachyon-bundle *.json",
-                "--file-filter=All files | *",
-            ])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -5058,6 +5151,7 @@ fn pick_bundle_file_native() -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn pick_save_enroll_file_native(default_name: &str, ext: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -5071,25 +5165,6 @@ fn pick_save_enroll_file_native(default_name: &str, ext: &str) -> Option<std::pa
         if let Ok(out) = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", &ps])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !text.is_empty() {
-                return Some(std::path::PathBuf::from(text));
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = ext;
-        if let Ok(out) = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                "--filename",
-                default_name,
-            ])
             .output()
         {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
