@@ -20308,7 +20308,7 @@ pub(crate) fn pick_linux_save_file_cli(default_name: &str, ext: &str) -> NativeF
     ))
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
 fn pick_conf_files_native() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -20340,7 +20340,7 @@ return outText"#;
     Vec::new()
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
 fn pick_qr_png_native() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {

@@ -5117,7 +5117,7 @@ fn process_picked_bundle_path(
     }
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
 fn pick_bundle_file_native() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -5151,7 +5151,7 @@ fn pick_bundle_file_native() -> Option<std::path::PathBuf> {
     None
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(not(target_os = "linux"))]
 fn pick_save_enroll_file_native(default_name: &str, ext: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
