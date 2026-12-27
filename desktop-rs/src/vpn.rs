@@ -5488,6 +5488,14 @@ impl VpnManager {
                 if plan.mode == "noop" || !plan.changed {
                     eng.running_config = cfg_val;
                     eng.has_node = has_node;
+                    self.sync_kill_switch_for_config(
+                        &eng.running_config,
+                        &opts.dns_bootstrap,
+                        opts.kill_switch,
+                        has_node,
+                        None,
+                    )
+                    .await;
                     *self
                         .recovery_probe_targets
                         .lock()
@@ -5526,6 +5534,17 @@ impl VpnManager {
                 }
 
                 if plan.in_place {
+                    let pre_reload_ks = if opts.kill_switch {
+                        let cfg_clone = cfg_val.clone();
+                        let boot_clone = opts.dns_bootstrap.clone();
+                        tokio::task::spawn_blocking(move || {
+                            collect_kill_switch_allowlist(&cfg_clone, &boot_clone)
+                        })
+                        .await
+                        .ok()
+                    } else {
+                        None
+                    };
                     let cfg_text = serde_json::to_string_pretty(&cfg_val).unwrap_or_default();
                     let _ = write_private_file(&cfg_path, cfg_text.as_bytes());
 
@@ -5590,6 +5609,14 @@ impl VpnManager {
                         .await;
                         eng.running_config = cfg_val;
                         eng.has_node = has_node;
+                        self.sync_kill_switch_for_config(
+                            &eng.running_config,
+                            &opts.dns_bootstrap,
+                            opts.kill_switch,
+                            has_node,
+                            pre_reload_ks,
+                        )
+                        .await;
                         *self
                             .recovery_probe_targets
                             .lock()
@@ -5646,11 +5673,21 @@ impl VpnManager {
             let mut guard = self.engine.lock().await;
             if let Some(mut old) = guard.take() {
                 let was_proxy = old.proxy_mode;
+                let was_block_only = old.block_only;
                 old.stop().await;
                 if was_proxy || proxy_points_to_us() {
                     set_system_proxy(false);
                 }
                 apply_kill_switch(false);
+                #[cfg(target_os = "windows")]
+                if !was_proxy && !was_block_only && !opts.proxy_mode && !opts.block_only {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        wait_for_windows_wintun_teardown(Duration::from_millis(1200));
+                    })
+                    .await;
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = was_block_only;
             }
         }
 
@@ -5695,11 +5732,25 @@ impl VpnManager {
         #[cfg(target_os = "windows")]
         refresh_cached_windows_phys_ifindex();
 
-        // Collect Kill Switch allowlist BEFORE starting the new TUN/FakeIP engine so
-        // system DNS has not been hijacked into 198.18.0.0/15 yet.
+        // Collect Kill Switch allowlist (or quickly warm host IP cache) BEFORE starting
+        // the new TUN/FakeIP engine so system DNS has not been hijacked into 198.18.0.0/15 yet.
         let pre_start_ks = if opts.kill_switch {
-            collect_kill_switch_allowlist(&cfg_val, &opts.dns_bootstrap)
+            let cfg_clone = cfg_val.clone();
+            let boot_clone = opts.dns_bootstrap.clone();
+            tokio::task::spawn_blocking(move || {
+                collect_kill_switch_allowlist(&cfg_clone, &boot_clone)
+            })
+            .await
+            .unwrap_or_default()
         } else {
+            let cfg_clone = cfg_val.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                tokio::task::spawn_blocking(move || {
+                    warm_kill_switch_host_cache_fast(&cfg_clone);
+                }),
+            )
+            .await;
             KillSwitchAllowlist::default()
         };
 
@@ -5732,11 +5783,29 @@ impl VpnManager {
             }
             match core_runtime::start(&cfg_val).await {
                 Ok(mut bx) => {
-                    let passive_tun_err = if !opts.proxy_mode && !opts.block_only {
+                    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+                    let mut passive_tun_err = if !opts.proxy_mode && !opts.block_only {
                         detect_passive_tun_error(&cfg_val)
                     } else {
                         None
                     };
+                    #[cfg(target_os = "windows")]
+                    if passive_tun_err.is_none() && !opts.proxy_mode && !opts.block_only {
+                        let cfg_clone = cfg_val.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            ensure_windows_tun_configured(&cfg_clone)
+                        })
+                        .await
+                        {
+                            Ok(Ok(Some(note))) => self.append_log_line("INFO", &note),
+                            Ok(Ok(None)) => {}
+                            Ok(Err(err_msg)) => passive_tun_err = Some(err_msg),
+                            Err(join_err) => {
+                                passive_tun_err =
+                                    Some(format!("Ошибка проверки Wintun-адаптера: {join_err}"))
+                            }
+                        }
+                    }
 
                     if let Some(tun_err) = passive_tun_err {
                         bx.shutdown_wait().await;
@@ -5920,29 +5989,14 @@ impl VpnManager {
         }
         flush_os_dns();
 
-        if opts.kill_switch {
-            let post_start_ks = collect_kill_switch_allowlist(&cfg_val, &opts.dns_bootstrap);
-            let (merged_ips, unresolved_hosts) =
-                merge_kill_switch_allowlists(&cfg_val, &pre_start_ks, &post_start_ks);
-            if !unresolved_hosts.is_empty() {
-                let msg = format!(
-                    "kill_switch: unresolved server hosts: {}",
-                    unresolved_hosts.join(", ")
-                );
-                self.append_log_line("WARN", &msg);
-            }
-            if has_node && !cfg_has_any_resolved_server_ip(&cfg_val, &merged_ips) {
-                self.append_log_line(
-                    "WARN",
-                    "kill_switch: skipping firewall block rules because no active node server IP could be resolved",
-                );
-                apply_kill_switch(false);
-            } else {
-                apply_kill_switch_with_allowed(true, &merged_ips);
-            }
-        } else {
-            apply_kill_switch(false);
-        }
+        self.sync_kill_switch_for_config(
+            &cfg_val,
+            &opts.dns_bootstrap,
+            opts.kill_switch,
+            has_node,
+            Some(pre_start_ks),
+        )
+        .await;
 
         if opts.block_only {
             self.push_recovery_event(crate::recovery::RecoveryEvent::StartCompleted {
@@ -6064,6 +6118,87 @@ impl VpnManager {
         }
     }
 
+    async fn sync_kill_switch_for_config(
+        &self,
+        cfg_val: &Value,
+        dns_bootstrap: &str,
+        kill_switch: bool,
+        has_node: bool,
+        pre_start_ks: Option<KillSwitchAllowlist>,
+    ) {
+        if !kill_switch {
+            let _ = tokio::task::spawn_blocking(|| {
+                apply_kill_switch(false);
+            })
+            .await;
+            return;
+        }
+        let cfg_clone = cfg_val.clone();
+        let boot_clone = dns_bootstrap.to_string();
+        let decision = tokio::task::spawn_blocking(move || {
+            let post_start_ks = collect_kill_switch_allowlist(&cfg_clone, &boot_clone);
+            decide_kill_switch_apply(
+                &cfg_clone,
+                true,
+                has_node,
+                pre_start_ks.as_ref(),
+                &post_start_ks,
+            )
+        })
+        .await;
+        match decision {
+            Ok(KillSwitchApplyDecision::Disable) => {
+                let _ = tokio::task::spawn_blocking(|| {
+                    apply_kill_switch(false);
+                })
+                .await;
+            }
+            Ok(KillSwitchApplyDecision::SkipUnresolved { unresolved_hosts }) => {
+                if !unresolved_hosts.is_empty() {
+                    let msg = format!(
+                        "kill_switch: unresolved server hosts: {}",
+                        unresolved_hosts.join(", ")
+                    );
+                    self.append_log_line("WARN", &msg);
+                }
+                self.append_log_line(
+                    "WARN",
+                    "kill_switch: skipping firewall block rules because no active node server IP could be resolved",
+                );
+                let _ = tokio::task::spawn_blocking(|| {
+                    apply_kill_switch(false);
+                })
+                .await;
+            }
+            Ok(KillSwitchApplyDecision::Enable {
+                allowed_ips,
+                unresolved_hosts,
+            }) => {
+                if !unresolved_hosts.is_empty() {
+                    let msg = format!(
+                        "kill_switch: unresolved server hosts: {}",
+                        unresolved_hosts.join(", ")
+                    );
+                    self.append_log_line("WARN", &msg);
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    apply_kill_switch_with_allowed(true, &allowed_ips);
+                })
+                .await;
+            }
+            Err(_) => {
+                self.append_log_line(
+                    "WARN",
+                    "kill_switch: allowlist task panicked, disabling firewall block rules",
+                );
+                let _ = tokio::task::spawn_blocking(|| {
+                    apply_kill_switch(false);
+                })
+                .await;
+            }
+        }
+    }
+
     async fn resolve_tun_readiness(
         &self,
         proxy_mode: bool,
@@ -6088,6 +6223,30 @@ impl VpnManager {
                     .unwrap_or_else(|| "TUN-интерфейс не готов (пассивный режим)".to_string());
                 self.append_log_line("WARN", &format!("TUN readiness warning: {detail}"));
                 return (false, true, Some(detail));
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(expected) = extract_expected_windows_tun_v4(cfg_val) {
+                let state =
+                    tokio::task::spawn_blocking(move || inspect_windows_tun_state(&expected))
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some(st) = state {
+                    let missing = windows_tun_missing_requirements(
+                        st.has_expected_ip,
+                        st.has_route_0,
+                        st.has_route_128,
+                        expected.auto_route,
+                    );
+                    if !missing.is_empty() {
+                        let detail = format!(
+                            "Wintun-адаптер (if_index={}, alias='{}') не получил IPv4 или маршруты (ip_missing={}, route_0_missing={}, route_128_missing={})",
+                            st.if_index, st.alias, missing.ip, missing.route_0, missing.route_128
+                        );
+                        self.append_log_line("WARN", &format!("TUN readiness warning: {detail}"));
+                        return (false, true, Some(detail));
+                    }
+                }
             }
             return (true, false, None);
         }
@@ -9411,6 +9570,441 @@ fn is_tachyon_wintun_iface_name(name: &str) -> bool {
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_tachyon_wintun_iface(alias: &str, description: &str) -> bool {
+    let a = alias.trim().to_ascii_lowercase();
+    let d = description.trim().to_ascii_lowercase();
+    a.starts_with("tachyon")
+        || a.starts_with("wintun")
+        || d.contains("tachyon tunnel")
+        || d.contains("wintun")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpectedWindowsTunV4 {
+    ip: std::net::Ipv4Addr,
+    prefix_len: u8,
+    mtu: u32,
+    auto_route: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowsTunMissing {
+    ip: bool,
+    route_0: bool,
+    route_128: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl WindowsTunMissing {
+    fn is_empty(&self) -> bool {
+        !self.ip && !self.route_0 && !self.route_128
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn prefix_to_ipv4_netmask(prefix: u8) -> std::net::Ipv4Addr {
+    let bits = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix.min(32))
+    };
+    std::net::Ipv4Addr::from(bits)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn parse_ipv4_cidr_str(raw: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let (ip_s, pfx_s) = raw.trim().split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_s.trim().parse().ok()?;
+    let pfx: u8 = pfx_s.trim().parse().ok()?;
+    if pfx > 32 {
+        return None;
+    }
+    Some((ip, pfx))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn extract_expected_windows_tun_v4(cfg: &Value) -> Option<ExpectedWindowsTunV4> {
+    let inbounds = cfg.get("inbounds")?.as_array()?;
+    let tun = inbounds
+        .iter()
+        .find(|inb| inb.get("type").and_then(Value::as_str) == Some("tun"))?;
+    let mut found = None;
+    if let Some(arr) = tun.get("address").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && let Some(cidr) = parse_ipv4_cidr_str(s)
+            {
+                found = Some(cidr);
+                break;
+            }
+        }
+    }
+    if found.is_none() {
+        if let Some(s) = tun.get("inet4_address").and_then(Value::as_str) {
+            found = parse_ipv4_cidr_str(s);
+        } else if let Some(arr) = tun.get("inet4_address").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str()
+                    && let Some(cidr) = parse_ipv4_cidr_str(s)
+                {
+                    found = Some(cidr);
+                    break;
+                }
+            }
+        }
+    }
+    let (ip, prefix_len) = found?;
+    let mtu = tun
+        .get("mtu")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(1280, 9000))
+        .unwrap_or(1500);
+    let auto_route = tun
+        .get("auto_route")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Some(ExpectedWindowsTunV4 {
+        ip,
+        prefix_len,
+        mtu,
+        auto_route,
+    })
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn windows_tun_missing_requirements(
+    has_expected_ip: bool,
+    has_route_0: bool,
+    has_route_128: bool,
+    auto_route: bool,
+) -> WindowsTunMissing {
+    WindowsTunMissing {
+        ip: !has_expected_ip,
+        route_0: auto_route && !has_route_0,
+        route_128: auto_route && !has_route_128,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn build_windows_tun_repair_netsh_commands(
+    if_index: u32,
+    expected: &ExpectedWindowsTunV4,
+    missing: WindowsTunMissing,
+) -> Vec<Vec<String>> {
+    let mut cmds = Vec::new();
+    let idx_str = if_index.to_string();
+    if missing.ip {
+        let mask = prefix_to_ipv4_netmask(expected.prefix_len);
+        cmds.push(vec![
+            "interface".to_string(),
+            "ipv4".to_string(),
+            "set".to_string(),
+            "address".to_string(),
+            format!("name={if_index}"),
+            "source=static".to_string(),
+            format!("addr={}", expected.ip),
+            format!("mask={mask}"),
+        ]);
+        cmds.push(vec![
+            "interface".to_string(),
+            "ipv4".to_string(),
+            "set".to_string(),
+            "subinterface".to_string(),
+            idx_str.clone(),
+            format!("mtu={}", expected.mtu),
+            "store=active".to_string(),
+        ]);
+    }
+    let gw_str = expected.ip.to_string();
+    if missing.route_0 {
+        cmds.push(vec![
+            "interface".to_string(),
+            "ipv4".to_string(),
+            "add".to_string(),
+            "route".to_string(),
+            "0.0.0.0/1".to_string(),
+            idx_str.clone(),
+            gw_str.clone(),
+            "metric=1".to_string(),
+            "store=active".to_string(),
+        ]);
+    }
+    if missing.route_128 {
+        cmds.push(vec![
+            "interface".to_string(),
+            "ipv4".to_string(),
+            "add".to_string(),
+            "route".to_string(),
+            "128.0.0.0/1".to_string(),
+            idx_str,
+            gw_str,
+            "metric=1".to_string(),
+            "store=active".to_string(),
+        ]);
+    }
+    cmds
+}
+
+#[cfg(target_os = "windows")]
+fn decode_utf16_nul_local(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug)]
+struct WindowsTunRuntimeState {
+    if_index: u32,
+    #[allow(dead_code)]
+    luid: u64,
+    alias: String,
+    #[allow(dead_code)]
+    description: String,
+    #[allow(dead_code)]
+    oper_up: bool,
+    has_expected_ip: bool,
+    has_route_0: bool,
+    has_route_128: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_windows_tun_state(expected: &ExpectedWindowsTunV4) -> Option<WindowsTunRuntimeState> {
+    use core::ffi::c_void;
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, GetIpForwardTable2, GetUnicastIpAddressTable, MIB_IF_TABLE2,
+        MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let mut if_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut if_ptr) } != NO_ERROR || if_ptr.is_null() {
+        return None;
+    }
+    let mut best: Option<(u8, u32, u64, String, String, bool)> = None;
+    let count = unsafe { (*if_ptr).NumEntries as usize };
+    let rows = unsafe { std::slice::from_raw_parts((*if_ptr).Table.as_ptr(), count) };
+    for row in rows {
+        let alias = decode_utf16_nul_local(&row.Alias);
+        let desc = decode_utf16_nul_local(&row.Description);
+        if !is_tachyon_wintun_iface(&alias, &desc) {
+            continue;
+        }
+        let oper_up = row.OperStatus == IfOperStatusUp;
+        let is_tachyon_desc = desc.to_ascii_lowercase().contains("tachyon");
+        let rank = if oper_up && is_tachyon_desc {
+            3
+        } else if oper_up {
+            2
+        } else if is_tachyon_desc {
+            1
+        } else {
+            0
+        };
+        let luid = unsafe { row.InterfaceLuid.Value };
+        if best.as_ref().is_none_or(|b| rank > b.0) {
+            best = Some((rank, row.InterfaceIndex, luid, alias, desc, oper_up));
+        }
+    }
+    unsafe { FreeMibTable(if_ptr.cast::<c_void>()) };
+
+    let (_, if_index, luid, alias, description, oper_up) = best?;
+
+    let mut has_expected_ip = false;
+    let mut uni_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    if unsafe { GetUnicastIpAddressTable(AF_INET, &mut uni_ptr) } == NO_ERROR && !uni_ptr.is_null()
+    {
+        let ucount = unsafe { (*uni_ptr).NumEntries as usize };
+        let urows = unsafe { std::slice::from_raw_parts((*uni_ptr).Table.as_ptr(), ucount) };
+        for row in urows {
+            if unsafe { row.InterfaceLuid.Value } != luid {
+                continue;
+            }
+            if unsafe { row.Address.si_family } == AF_INET {
+                let raw = unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr };
+                let ip = Ipv4Addr::from(raw.to_ne_bytes());
+                if ip == expected.ip && row.OnLinkPrefixLength == expected.prefix_len {
+                    has_expected_ip = true;
+                    break;
+                }
+            }
+        }
+        unsafe { FreeMibTable(uni_ptr.cast::<c_void>()) };
+    }
+
+    let mut has_route_0 = false;
+    let mut has_route_128 = false;
+    let mut fwd_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIpForwardTable2(AF_INET, &mut fwd_ptr) } == NO_ERROR && !fwd_ptr.is_null() {
+        let fcount = unsafe { (*fwd_ptr).NumEntries as usize };
+        let frows = unsafe { std::slice::from_raw_parts((*fwd_ptr).Table.as_ptr(), fcount) };
+        for row in frows {
+            if unsafe { row.InterfaceLuid.Value } != luid {
+                continue;
+            }
+            if row.DestinationPrefix.PrefixLength != 1 {
+                continue;
+            }
+            if unsafe { row.DestinationPrefix.Prefix.si_family } == AF_INET {
+                let raw = unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr };
+                let net = Ipv4Addr::from(raw.to_ne_bytes());
+                if net == Ipv4Addr::new(0, 0, 0, 0) {
+                    has_route_0 = true;
+                } else if net == Ipv4Addr::new(128, 0, 0, 0) {
+                    has_route_128 = true;
+                }
+            }
+        }
+        unsafe { FreeMibTable(fwd_ptr.cast::<c_void>()) };
+    }
+
+    Some(WindowsTunRuntimeState {
+        if_index,
+        luid,
+        alias,
+        description,
+        oper_up,
+        has_expected_ip,
+        has_route_0,
+        has_route_128,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_windows_wintun_teardown(timeout: Duration) {
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut still_up = false;
+        let mut if_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+        if unsafe { GetIfTable2(&mut if_ptr) } == NO_ERROR && !if_ptr.is_null() {
+            let count = unsafe { (*if_ptr).NumEntries as usize };
+            let rows = unsafe { std::slice::from_raw_parts((*if_ptr).Table.as_ptr(), count) };
+            for row in rows {
+                if row.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                let alias = decode_utf16_nul_local(&row.Alias);
+                let desc = decode_utf16_nul_local(&row.Description);
+                if is_tachyon_wintun_iface(&alias, &desc) {
+                    still_up = true;
+                    break;
+                }
+            }
+            unsafe { FreeMibTable(if_ptr.cast::<c_void>()) };
+        }
+        if !still_up || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(75));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_netsh_windows_retry(args: &[String], attempts: usize, delay_ms: u64) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let mut last_err = String::new();
+    for attempt in 0..attempts.max(1) {
+        match Command::new("netsh")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    format!("exit {}", out.status)
+                };
+                last_err = format!("netsh {} failed: {detail}", args.join(" "));
+            }
+            Err(e) => {
+                last_err = format!("netsh {} spawn error: {e}", args.join(" "));
+            }
+        }
+        if attempt + 1 < attempts.max(1) {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_tun_configured(cfg: &Value) -> Result<Option<String>, String> {
+    let Some(expected) = extract_expected_windows_tun_v4(cfg) else {
+        return Ok(None);
+    };
+    let mut state = None;
+    for attempt in 0..6 {
+        state = inspect_windows_tun_state(&expected);
+        if state.is_some() {
+            break;
+        }
+        if attempt + 1 < 6 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    let Some(initial) = state else {
+        return Ok(None);
+    };
+    let missing = windows_tun_missing_requirements(
+        initial.has_expected_ip,
+        initial.has_route_0,
+        initial.has_route_128,
+        expected.auto_route,
+    );
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let cmds = build_windows_tun_repair_netsh_commands(initial.if_index, &expected, missing);
+    for cmd in cmds {
+        if let Err(err) = run_netsh_windows_retry(&cmd, 5, 150) {
+            let _ = err;
+        }
+    }
+    let mut after = initial.clone();
+    for attempt in 0..3 {
+        if let Some(st) = inspect_windows_tun_state(&expected) {
+            after = st;
+            let rem = windows_tun_missing_requirements(
+                after.has_expected_ip,
+                after.has_route_0,
+                after.has_route_128,
+                expected.auto_route,
+            );
+            if rem.is_empty() {
+                return Ok(Some(format!(
+                    "windows_tun: repaired missing IP/routes on if_index={} alias='{}'",
+                    after.if_index, after.alias
+                )));
+            }
+        }
+        if attempt + 1 < 3 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    Err(format!(
+        "Wintun-адаптер (if_index={}, alias='{}') остался без IPv4/маршрутов после настройки",
+        after.if_index, after.alias
+    ))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn is_orphaned_tachyon_route(
     prefix_len: u8,
     dest: IpAddr,
@@ -9473,19 +10067,16 @@ fn cleanup_orphaned_wintun_routes_native() -> bool {
         }
     }
 
-    let mut if_names: HashMap<u64, String> = HashMap::new();
+    let mut if_names: HashMap<u64, (String, String)> = HashMap::new();
     let mut if_ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     if unsafe { GetIfTable2(&mut if_ptr) } == NO_ERROR && !if_ptr.is_null() {
         let count = unsafe { (*if_ptr).NumEntries as usize };
         let rows = unsafe { std::slice::from_raw_parts((*if_ptr).Table.as_ptr(), count) };
         for row in rows {
             let luid = unsafe { row.InterfaceLuid.Value };
-            let len = row
-                .Alias
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(row.Alias.len());
-            if_names.insert(luid, String::from_utf16_lossy(&row.Alias[..len]));
+            let alias = decode_utf16_nul_local(&row.Alias);
+            let desc = decode_utf16_nul_local(&row.Description);
+            if_names.insert(luid, (alias, desc));
         }
         unsafe { FreeMibTable(if_ptr.cast::<c_void>()) };
     }
@@ -9504,8 +10095,12 @@ fn cleanup_orphaned_wintun_routes_native() -> bool {
             continue;
         };
         let luid = unsafe { row.InterfaceLuid.Value };
-        let alias = if_names.get(&luid).map(String::as_str);
-        if is_orphaned_tachyon_route(row.DestinationPrefix.PrefixLength, dest, next_hop, alias) {
+        let entry = if_names.get(&luid);
+        let alias = entry.map(|(a, _)| a.as_str());
+        let matches_desc = entry.is_some_and(|(a, d)| is_tachyon_wintun_iface(a, d));
+        if is_orphaned_tachyon_route(row.DestinationPrefix.PrefixLength, dest, next_hop, alias)
+            || (!dest.is_loopback() && matches_desc)
+        {
             unsafe {
                 let _ = DeleteIpForwardEntry2(row);
             }
@@ -10633,6 +11228,10 @@ mod windows_helper {
         if let Some(mut old) = prev {
             old.shutdown_wait().await;
             super::cleanup_orphaned_wintun_routes();
+            let _ = tokio::task::spawn_blocking(|| {
+                super::wait_for_windows_wintun_teardown(Duration::from_millis(1200));
+            })
+            .await;
         }
 
         let mut bx = core_runtime::start(&root)
@@ -10642,6 +11241,24 @@ mod windows_helper {
             bx.shutdown_wait().await;
             super::cleanup_orphaned_wintun_routes();
             return Err(msg);
+        }
+        let root_for_check = root.clone();
+        match tokio::task::spawn_blocking(move || {
+            super::ensure_windows_tun_configured(&root_for_check)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(msg)) => {
+                bx.shutdown_wait().await;
+                super::cleanup_orphaned_wintun_routes();
+                return Err(msg);
+            }
+            Err(join_err) => {
+                bx.shutdown_wait().await;
+                super::cleanup_orphaned_wintun_routes();
+                return Err(format!("Ошибка проверки Wintun-адаптера: {join_err}"));
+            }
         }
         super::flush_os_dns();
         *engine.lock().await = Some(bx);
@@ -14889,6 +15506,23 @@ fn collect_server_hosts(cfg: &Value) -> Vec<String> {
             if let Some(addr) = ob.get("address").and_then(Value::as_str) {
                 push(addr);
             }
+            if let Some(dl) = ob.get("transport").and_then(|t| t.get("download_settings")) {
+                if let Some(srv) = dl.get("server").and_then(Value::as_str) {
+                    push(srv);
+                }
+                if let Some(addr) = dl.get("address").and_then(Value::as_str) {
+                    push(addr);
+                }
+            }
+            if let Some(addr) = ob
+                .get("transport")
+                .and_then(|t| t.get("extra"))
+                .and_then(|e| e.get("downloadSettings"))
+                .and_then(|dl| dl.get("address"))
+                .and_then(Value::as_str)
+            {
+                push(addr);
+            }
         }
     }
     if let Some(eps) = cfg.get("endpoints").and_then(Value::as_array) {
@@ -14898,11 +15532,43 @@ fn collect_server_hosts(cfg: &Value) -> Vec<String> {
                     if let Some(addr) = p.get("address").and_then(Value::as_str) {
                         push(addr);
                     }
+                    if let Some(srv) = p.get("server").and_then(Value::as_str) {
+                        push(srv);
+                    }
                 }
             }
         }
     }
     hosts
+}
+
+fn warm_kill_switch_host_cache_fast(cfg: &Value) {
+    for host in collect_server_hosts(cfg) {
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if !is_fake_or_tun_ip(ip) {
+                cache_kill_switch_host_ips(trimmed, &[ip.to_string()]);
+            }
+            continue;
+        }
+        let mut fresh = Vec::new();
+        if let Ok(addrs) = (trimmed, 443).to_socket_addrs() {
+            for sa in addrs.take(8) {
+                if !is_fake_or_tun_ip(sa.ip()) {
+                    let s_ip = sa.ip().to_string();
+                    if !fresh.contains(&s_ip) {
+                        fresh.push(s_ip);
+                    }
+                }
+            }
+        }
+        if !fresh.is_empty() {
+            cache_kill_switch_host_ips(trimmed, &fresh);
+        }
+    }
 }
 
 fn resolve_host_for_kill_switch(host: &str, dns_bootstrap: &str) -> Vec<String> {
@@ -15057,6 +15723,40 @@ fn cfg_has_any_resolved_server_ip(cfg: &Value, allowed_ips: &[String]) -> bool {
         }
     }
     false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KillSwitchApplyDecision {
+    Disable,
+    Enable {
+        allowed_ips: Vec<String>,
+        unresolved_hosts: Vec<String>,
+    },
+    SkipUnresolved {
+        unresolved_hosts: Vec<String>,
+    },
+}
+
+fn decide_kill_switch_apply(
+    cfg_val: &Value,
+    kill_switch: bool,
+    has_node: bool,
+    pre: Option<&KillSwitchAllowlist>,
+    post: &KillSwitchAllowlist,
+) -> KillSwitchApplyDecision {
+    if !kill_switch {
+        return KillSwitchApplyDecision::Disable;
+    }
+    let pre_eff = pre.unwrap_or(post);
+    let (merged_ips, unresolved_hosts) = merge_kill_switch_allowlists(cfg_val, pre_eff, post);
+    if has_node && !cfg_has_any_resolved_server_ip(cfg_val, &merged_ips) {
+        KillSwitchApplyDecision::SkipUnresolved { unresolved_hosts }
+    } else {
+        KillSwitchApplyDecision::Enable {
+            allowed_ips: merged_ips,
+            unresolved_hosts,
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -19609,5 +20309,224 @@ Endpoint = 198.51.100.1:51820\n";
                 "node IP {node_ip} must be excluded from blocked CIDR {cidr}"
             );
         }
+    }
+
+    #[test]
+    fn kill_switch_apply_decision_covers_noop_toggle_in_place_switch_and_unresolved_skip() {
+        let host_a = "ks-decision-a.invalid";
+        let host_b = "ks-decision-b.invalid";
+        let ip_a = "194.55.10.1".to_string();
+        let ip_b = "194.55.10.2".to_string();
+        let cfg_a = json!({
+            "outbounds": [{ "type": "vless", "tag": "a", "server": host_a, "server_port": 443 }]
+        });
+        let cfg_b = json!({
+            "outbounds": [{ "type": "vless", "tag": "b", "server": host_b, "server_port": 443 }]
+        });
+        let cfg_unresolved = json!({
+            "outbounds": [{ "type": "vless", "tag": "u", "server": "ks-never-resolved-xyz.invalid", "server_port": 443 }]
+        });
+
+        // Disable always yields Disable.
+        assert_eq!(
+            decide_kill_switch_apply(&cfg_a, false, true, None, &KillSwitchAllowlist::default()),
+            KillSwitchApplyDecision::Disable
+        );
+
+        // Noop toggle enable with cached node IP succeeds without pre-start allowlist.
+        cache_kill_switch_host_ips(host_a, std::slice::from_ref(&ip_a));
+        let post_a = KillSwitchAllowlist {
+            ips: vec![ip_a.clone()],
+            unresolved_server_hosts: Vec::new(),
+        };
+        assert_eq!(
+            decide_kill_switch_apply(&cfg_a, true, true, None, &post_a),
+            KillSwitchApplyDecision::Enable {
+                allowed_ips: vec![ip_a.clone()],
+                unresolved_hosts: Vec::new(),
+            }
+        );
+
+        // In-place switch merges pre-reload IP with new node IP.
+        cache_kill_switch_host_ips(host_b, std::slice::from_ref(&ip_b));
+        let pre_b = KillSwitchAllowlist {
+            ips: vec![ip_b.clone()],
+            unresolved_server_hosts: Vec::new(),
+        };
+        let post_empty = KillSwitchAllowlist {
+            ips: Vec::new(),
+            unresolved_server_hosts: vec![host_b.to_string()],
+        };
+        assert_eq!(
+            decide_kill_switch_apply(&cfg_b, true, true, Some(&pre_b), &post_empty),
+            KillSwitchApplyDecision::Enable {
+                allowed_ips: vec![ip_b],
+                unresolved_hosts: Vec::new(),
+            }
+        );
+
+        // Completely unresolved node skips firewall block rules.
+        let post_unres = KillSwitchAllowlist {
+            ips: Vec::new(),
+            unresolved_server_hosts: vec!["ks-never-resolved-xyz.invalid".to_string()],
+        };
+        assert_eq!(
+            decide_kill_switch_apply(&cfg_unresolved, true, true, None, &post_unres),
+            KillSwitchApplyDecision::SkipUnresolved {
+                unresolved_hosts: vec!["ks-never-resolved-xyz.invalid".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn collect_server_hosts_includes_xhttp_download_settings_and_wg_peers() {
+        let cfg = json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "xhttp-node",
+                "server": "primary.example.com",
+                "transport": {
+                    "type": "xhttp",
+                    "download_settings": {
+                        "server": "dl-server.example.com",
+                        "address": "dl-addr.example.com:443"
+                    },
+                    "extra": {
+                        "downloadSettings": {
+                            "address": "https://extra-dl.example.com:8443/path"
+                        }
+                    }
+                }
+            }],
+            "endpoints": [{
+                "type": "wireguard",
+                "peers": [
+                    { "address": "wg-peer-addr.example.com:51820" },
+                    { "server": "wg-peer-srv.example.com" }
+                ]
+            }]
+        });
+        let hosts = collect_server_hosts(&cfg);
+        for expected in [
+            "primary.example.com",
+            "dl-server.example.com",
+            "dl-addr.example.com",
+            "extra-dl.example.com",
+            "wg-peer-addr.example.com",
+            "wg-peer-srv.example.com",
+        ] {
+            assert!(
+                hosts.iter().any(|h| h == expected),
+                "missing host {expected} in {hosts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_tun_iface_matching_handles_localized_alias_via_description() {
+        assert!(is_tachyon_wintun_iface("Tachyon", "Tachyon Tunnel"));
+        assert!(is_tachyon_wintun_iface(
+            "Подключение по локальной сети",
+            "Tachyon Tunnel"
+        ));
+        assert!(is_tachyon_wintun_iface(
+            "Local Area Connection",
+            "Wintun Userspace Tunnel"
+        ));
+        assert!(!is_tachyon_wintun_iface(
+            "Ethernet",
+            "Intel(R) Ethernet Controller"
+        ));
+        assert!(!is_tachyon_wintun_iface(
+            "Wi-Fi",
+            "Qualcomm Atheros Wireless"
+        ));
+    }
+
+    #[test]
+    fn extract_expected_windows_tun_v4_and_repair_commands_use_numeric_if_index() {
+        let cfg = json!({
+            "inbounds": [
+                { "type": "mixed", "listen_port": 7897 },
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                    "mtu": 1400,
+                    "auto_route": true
+                }
+            ]
+        });
+        let expected = extract_expected_windows_tun_v4(&cfg).expect("expected tun config");
+        assert_eq!(expected.ip, std::net::Ipv4Addr::new(172, 19, 0, 1));
+        assert_eq!(expected.prefix_len, 30);
+        assert_eq!(expected.mtu, 1400);
+        assert!(expected.auto_route);
+        assert_eq!(
+            prefix_to_ipv4_netmask(30),
+            std::net::Ipv4Addr::new(255, 255, 255, 252)
+        );
+
+        let missing = windows_tun_missing_requirements(false, false, true, true);
+        assert_eq!(
+            missing,
+            WindowsTunMissing {
+                ip: true,
+                route_0: true,
+                route_128: false,
+            }
+        );
+        let cmds = build_windows_tun_repair_netsh_commands(42, &expected, missing);
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            vec![
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                "name=42",
+                "source=static",
+                "addr=172.19.0.1",
+                "mask=255.255.255.252"
+            ]
+        );
+        assert_eq!(
+            cmds[1],
+            vec![
+                "interface",
+                "ipv4",
+                "set",
+                "subinterface",
+                "42",
+                "mtu=1400",
+                "store=active"
+            ]
+        );
+        assert_eq!(
+            cmds[2],
+            vec![
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                "0.0.0.0/1",
+                "42",
+                "172.19.0.1",
+                "metric=1",
+                "store=active"
+            ]
+        );
+
+        let no_auto = json!({
+            "inbounds": [{
+                "type": "tun",
+                "inet4_address": "172.19.0.1/30",
+                "auto_route": false
+            }]
+        });
+        let exp2 = extract_expected_windows_tun_v4(&no_auto).expect("inet4_address fallback");
+        assert!(!exp2.auto_route);
+        assert!(windows_tun_missing_requirements(true, false, false, false).is_empty());
     }
 }
