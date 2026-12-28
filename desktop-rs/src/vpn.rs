@@ -9569,7 +9569,7 @@ fn is_tachyon_wintun_iface_name(name: &str) -> bool {
     low.starts_with("tachyon") || low.starts_with("wintun")
 }
 
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(target_os = "windows")]
 const MIB_IF_ROW2_FILTER_INTERFACE: u8 = 0x02;
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
