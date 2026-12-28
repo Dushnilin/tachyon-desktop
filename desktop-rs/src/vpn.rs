@@ -9570,13 +9570,88 @@ fn is_tachyon_wintun_iface_name(name: &str) -> bool {
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const MIB_IF_ROW2_FILTER_INTERFACE: u8 = 0x02;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_windows_ndis_filter_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if [
+        "lightweight filter",
+        "ndis 6 filter",
+        "ndis filter",
+        "packet scheduler",
+        "npcap",
+        "winpcap",
+        "kaspersky",
+        "wfp native mac",
+        "wfp 802.3",
+        "filter-00",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+    {
+        return true;
+    }
+    let bytes = low.as_bytes();
+    bytes.len() >= 5
+        && bytes[bytes.len() - 5] == b'-'
+        && bytes[bytes.len() - 4..].iter().all(u8::is_ascii_digit)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn is_tachyon_wintun_iface(alias: &str, description: &str) -> bool {
+    if is_windows_ndis_filter_name(alias) || is_windows_ndis_filter_name(description) {
+        return false;
+    }
     let a = alias.trim().to_ascii_lowercase();
     let d = description.trim().to_ascii_lowercase();
     a.starts_with("tachyon")
         || a.starts_with("wintun")
         || d.contains("tachyon tunnel")
         || d.contains("wintun")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowsTunCandidate {
+    if_index: u32,
+    luid: u64,
+    alias: String,
+    description: String,
+    oper_up: bool,
+    is_filter: bool,
+    has_ipv4_if: bool,
+    has_expected_ip: bool,
+    has_route_0: bool,
+    has_route_128: bool,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn select_best_windows_tun_candidate(
+    candidates: &[WindowsTunCandidate],
+    auto_route: bool,
+) -> Option<WindowsTunCandidate> {
+    candidates
+        .iter()
+        .filter(|c| !c.is_filter && is_tachyon_wintun_iface(&c.alias, &c.description))
+        .max_by_key(|c| {
+            let desc = c.description.trim().to_ascii_lowercase();
+            let fully_configured =
+                c.has_expected_ip && (!auto_route || (c.has_route_0 && c.has_route_128));
+            let exact_desc = desc == "tachyon tunnel" || desc == "wintun userspace tunnel";
+            let desc_has_tachyon = desc.contains("tachyon");
+            let exact_alias = c.alias.trim().eq_ignore_ascii_case("tachyon");
+            (
+                fully_configured,
+                c.has_expected_ip,
+                c.has_ipv4_if,
+                c.oper_up,
+                exact_desc,
+                desc_has_tachyon,
+                exact_alias,
+            )
+        })
+        .cloned()
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -9772,11 +9847,13 @@ struct WindowsTunRuntimeState {
 #[cfg(target_os = "windows")]
 fn inspect_windows_tun_state(expected: &ExpectedWindowsTunV4) -> Option<WindowsTunRuntimeState> {
     use core::ffi::c_void;
+    use std::collections::{HashMap, HashSet};
     use std::net::Ipv4Addr;
     use windows_sys::Win32::Foundation::NO_ERROR;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIfTable2, GetIpForwardTable2, GetUnicastIpAddressTable, MIB_IF_TABLE2,
-        MIB_IPFORWARD_TABLE2, MIB_UNICASTIPADDRESS_TABLE,
+        FreeMibTable, GetIfTable2, GetIpForwardTable2, GetIpInterfaceTable,
+        GetUnicastIpAddressTable, MIB_IF_TABLE2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_TABLE,
+        MIB_UNICASTIPADDRESS_TABLE,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::AF_INET;
@@ -9785,67 +9862,91 @@ fn inspect_windows_tun_state(expected: &ExpectedWindowsTunV4) -> Option<WindowsT
     if unsafe { GetIfTable2(&mut if_ptr) } != NO_ERROR || if_ptr.is_null() {
         return None;
     }
-    let mut best: Option<(u8, u32, u64, String, String, bool)> = None;
+    let mut candidates: Vec<WindowsTunCandidate> = Vec::new();
+    let mut luid_to_idx: HashMap<u64, usize> = HashMap::new();
     let count = unsafe { (*if_ptr).NumEntries as usize };
     let rows = unsafe { std::slice::from_raw_parts((*if_ptr).Table.as_ptr(), count) };
     for row in rows {
+        let is_filter =
+            (row.InterfaceAndOperStatusFlags._bitfield & MIB_IF_ROW2_FILTER_INTERFACE) != 0;
+        if is_filter {
+            continue;
+        }
         let alias = decode_utf16_nul_local(&row.Alias);
         let desc = decode_utf16_nul_local(&row.Description);
         if !is_tachyon_wintun_iface(&alias, &desc) {
             continue;
         }
-        let oper_up = row.OperStatus == IfOperStatusUp;
-        let is_tachyon_desc = desc.to_ascii_lowercase().contains("tachyon");
-        let rank = if oper_up && is_tachyon_desc {
-            3
-        } else if oper_up {
-            2
-        } else if is_tachyon_desc {
-            1
-        } else {
-            0
-        };
         let luid = unsafe { row.InterfaceLuid.Value };
-        if best.as_ref().is_none_or(|b| rank > b.0) {
-            best = Some((rank, row.InterfaceIndex, luid, alias, desc, oper_up));
-        }
+        let oper_up = row.OperStatus == IfOperStatusUp;
+        let idx = candidates.len();
+        luid_to_idx.insert(luid, idx);
+        candidates.push(WindowsTunCandidate {
+            if_index: row.InterfaceIndex,
+            luid,
+            alias,
+            description: desc,
+            oper_up,
+            is_filter: false,
+            has_ipv4_if: false,
+            has_expected_ip: false,
+            has_route_0: false,
+            has_route_128: false,
+        });
     }
     unsafe { FreeMibTable(if_ptr.cast::<c_void>()) };
 
-    let (_, if_index, luid, alias, description, oper_up) = best?;
+    if candidates.is_empty() {
+        return None;
+    }
 
-    let mut has_expected_ip = false;
+    let mut ipv4_if_luids: HashSet<u64> = HashSet::new();
+    let mut ip_if_ptr: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
+    if unsafe { GetIpInterfaceTable(AF_INET, &mut ip_if_ptr) } == NO_ERROR && !ip_if_ptr.is_null() {
+        let icount = unsafe { (*ip_if_ptr).NumEntries as usize };
+        let irows = unsafe { std::slice::from_raw_parts((*ip_if_ptr).Table.as_ptr(), icount) };
+        for row in irows {
+            let luid = unsafe { row.InterfaceLuid.Value };
+            if luid_to_idx.contains_key(&luid) {
+                ipv4_if_luids.insert(luid);
+            }
+        }
+        unsafe { FreeMibTable(ip_if_ptr.cast::<c_void>()) };
+    }
+    for c in &mut candidates {
+        c.has_ipv4_if = ipv4_if_luids.contains(&c.luid);
+    }
+
     let mut uni_ptr: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
     if unsafe { GetUnicastIpAddressTable(AF_INET, &mut uni_ptr) } == NO_ERROR && !uni_ptr.is_null()
     {
         let ucount = unsafe { (*uni_ptr).NumEntries as usize };
         let urows = unsafe { std::slice::from_raw_parts((*uni_ptr).Table.as_ptr(), ucount) };
         for row in urows {
-            if unsafe { row.InterfaceLuid.Value } != luid {
+            let luid = unsafe { row.InterfaceLuid.Value };
+            let Some(&idx) = luid_to_idx.get(&luid) else {
                 continue;
-            }
+            };
             if unsafe { row.Address.si_family } == AF_INET {
                 let raw = unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr };
                 let ip = Ipv4Addr::from(raw.to_ne_bytes());
                 if ip == expected.ip && row.OnLinkPrefixLength == expected.prefix_len {
-                    has_expected_ip = true;
-                    break;
+                    candidates[idx].has_expected_ip = true;
                 }
             }
         }
         unsafe { FreeMibTable(uni_ptr.cast::<c_void>()) };
     }
 
-    let mut has_route_0 = false;
-    let mut has_route_128 = false;
     let mut fwd_ptr: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     if unsafe { GetIpForwardTable2(AF_INET, &mut fwd_ptr) } == NO_ERROR && !fwd_ptr.is_null() {
         let fcount = unsafe { (*fwd_ptr).NumEntries as usize };
         let frows = unsafe { std::slice::from_raw_parts((*fwd_ptr).Table.as_ptr(), fcount) };
         for row in frows {
-            if unsafe { row.InterfaceLuid.Value } != luid {
+            let luid = unsafe { row.InterfaceLuid.Value };
+            let Some(&idx) = luid_to_idx.get(&luid) else {
                 continue;
-            }
+            };
             if row.DestinationPrefix.PrefixLength != 1 {
                 continue;
             }
@@ -9853,24 +9954,25 @@ fn inspect_windows_tun_state(expected: &ExpectedWindowsTunV4) -> Option<WindowsT
                 let raw = unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr };
                 let net = Ipv4Addr::from(raw.to_ne_bytes());
                 if net == Ipv4Addr::new(0, 0, 0, 0) {
-                    has_route_0 = true;
+                    candidates[idx].has_route_0 = true;
                 } else if net == Ipv4Addr::new(128, 0, 0, 0) {
-                    has_route_128 = true;
+                    candidates[idx].has_route_128 = true;
                 }
             }
         }
         unsafe { FreeMibTable(fwd_ptr.cast::<c_void>()) };
     }
 
+    let best = select_best_windows_tun_candidate(&candidates, expected.auto_route)?;
     Some(WindowsTunRuntimeState {
-        if_index,
-        luid,
-        alias,
-        description,
-        oper_up,
-        has_expected_ip,
-        has_route_0,
-        has_route_128,
+        if_index: best.if_index,
+        luid: best.luid,
+        alias: best.alias,
+        description: best.description,
+        oper_up: best.oper_up,
+        has_expected_ip: best.has_expected_ip,
+        has_route_0: best.has_route_0,
+        has_route_128: best.has_route_128,
     })
 }
 
@@ -9892,6 +9994,9 @@ fn wait_for_windows_wintun_teardown(timeout: Duration) {
             let rows = unsafe { std::slice::from_raw_parts((*if_ptr).Table.as_ptr(), count) };
             for row in rows {
                 if row.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                if (row.InterfaceAndOperStatusFlags._bitfield & MIB_IF_ROW2_FILTER_INTERFACE) != 0 {
                     continue;
                 }
                 let alias = decode_utf16_nul_local(&row.Alias);
@@ -10073,6 +10178,9 @@ fn cleanup_orphaned_wintun_routes_native() -> bool {
         let count = unsafe { (*if_ptr).NumEntries as usize };
         let rows = unsafe { std::slice::from_raw_parts((*if_ptr).Table.as_ptr(), count) };
         for row in rows {
+            if (row.InterfaceAndOperStatusFlags._bitfield & MIB_IF_ROW2_FILTER_INTERFACE) != 0 {
+                continue;
+            }
             let luid = unsafe { row.InterfaceLuid.Value };
             let alias = decode_utf16_nul_local(&row.Alias);
             let desc = decode_utf16_nul_local(&row.Description);
@@ -20441,6 +20549,137 @@ Endpoint = 198.51.100.1:51820\n";
             "Wi-Fi",
             "Qualcomm Atheros Wireless"
         ));
+        assert!(!is_tachyon_wintun_iface(
+            "Tachyon-Kaspersky Lab NDIS 6 Filter-0000",
+            "Tachyon Tunnel-Kaspersky Lab NDIS 6 Filter-0000"
+        ));
+        assert!(!is_tachyon_wintun_iface(
+            "Tachyon-WFP Native MAC Layer LightWeight Filter-0000",
+            "Tachyon Tunnel-WFP Native MAC Layer LightWeight Filter-0000"
+        ));
+        assert!(!is_tachyon_wintun_iface(
+            "Tachyon-QoS Packet Scheduler-0000",
+            "Tachyon Tunnel-QoS Packet Scheduler-0000"
+        ));
+        assert!(!is_tachyon_wintun_iface(
+            "Tachyon-Custom Filter-0001",
+            "Tachyon Tunnel-0001"
+        ));
+    }
+
+    #[test]
+    fn select_best_windows_tun_candidate_ignores_ndis_filters_and_prefers_real_wintun() {
+        let real = WindowsTunCandidate {
+            if_index: 41,
+            luid: 1001,
+            alias: "Tachyon".to_string(),
+            description: "Tachyon Tunnel".to_string(),
+            oper_up: true,
+            is_filter: false,
+            has_ipv4_if: true,
+            has_expected_ip: true,
+            has_route_0: true,
+            has_route_128: true,
+        };
+        let kaspersky_flag = WindowsTunCandidate {
+            if_index: 42,
+            luid: 1002,
+            alias: "Tachyon-Kaspersky Lab NDIS 6 Filter-0000".to_string(),
+            description: "Tachyon Tunnel-Kaspersky Lab NDIS 6 Filter-0000".to_string(),
+            oper_up: true,
+            is_filter: true,
+            has_ipv4_if: false,
+            has_expected_ip: false,
+            has_route_0: false,
+            has_route_128: false,
+        };
+        let kaspersky_no_flag = WindowsTunCandidate {
+            is_filter: false,
+            ..kaspersky_flag.clone()
+        };
+        let wfp = WindowsTunCandidate {
+            if_index: 43,
+            luid: 1003,
+            alias: "Tachyon-WFP Native MAC Layer LightWeight Filter-0000".to_string(),
+            description: "Tachyon Tunnel-WFP Native MAC Layer LightWeight Filter-0000".to_string(),
+            oper_up: true,
+            is_filter: false,
+            has_ipv4_if: false,
+            has_expected_ip: false,
+            has_route_0: false,
+            has_route_128: false,
+        };
+        let qos = WindowsTunCandidate {
+            if_index: 44,
+            luid: 1004,
+            alias: "Tachyon-QoS Packet Scheduler-0000".to_string(),
+            description: "Tachyon Tunnel-QoS Packet Scheduler-0000".to_string(),
+            oper_up: true,
+            is_filter: false,
+            has_ipv4_if: false,
+            has_expected_ip: false,
+            has_route_0: false,
+            has_route_128: false,
+        };
+
+        // Filters must never win regardless of ordering or missing FilterInterface bit.
+        let picked_first = select_best_windows_tun_candidate(
+            &[
+                kaspersky_flag.clone(),
+                kaspersky_no_flag.clone(),
+                wfp.clone(),
+                qos.clone(),
+                real.clone(),
+            ],
+            true,
+        )
+        .expect("must pick real wintun");
+        assert_eq!(picked_first.if_index, 41);
+
+        let picked_reversed = select_best_windows_tun_candidate(
+            &[real.clone(), qos, wfp, kaspersky_no_flag, kaspersky_flag],
+            true,
+        )
+        .expect("must pick real wintun");
+        assert_eq!(picked_reversed.if_index, 41);
+
+        // Localized alias with Tachyon Tunnel description is still accepted.
+        let localized = WindowsTunCandidate {
+            if_index: 50,
+            luid: 2001,
+            alias: "Подключение по локальной сети".to_string(),
+            description: "Tachyon Tunnel".to_string(),
+            oper_up: true,
+            is_filter: false,
+            has_ipv4_if: true,
+            has_expected_ip: true,
+            has_route_0: true,
+            has_route_128: true,
+        };
+        assert_eq!(
+            select_best_windows_tun_candidate(std::slice::from_ref(&localized), true)
+                .map(|c| c.if_index),
+            Some(50)
+        );
+
+        // Among two non-filter adapters, prefer the one that is actually configured.
+        let stale_unconfigured = WindowsTunCandidate {
+            if_index: 40,
+            luid: 999,
+            alias: "Tachyon".to_string(),
+            description: "Tachyon Tunnel".to_string(),
+            oper_up: true,
+            is_filter: false,
+            has_ipv4_if: false,
+            has_expected_ip: false,
+            has_route_0: false,
+            has_route_128: false,
+        };
+        assert_eq!(
+            select_best_windows_tun_candidate(&[stale_unconfigured, real], true)
+                .map(|c| c.if_index),
+            Some(41)
+        );
     }
 
     #[test]
