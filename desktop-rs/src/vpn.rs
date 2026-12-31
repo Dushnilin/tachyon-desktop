@@ -15491,8 +15491,12 @@ fn parse_subscription_http_response(
     }
     let resolved_body = resolve_subscription_input(trimmed, Some(hwid), Some(hwid))
         .unwrap_or_else(|_| trimmed.to_string());
-    let nodes =
-        parse_subscription_payload_with_hwid(&resolved_body, Some(hwid), Some(hwid)).ok()?;
+    let parsed_stats = core_config::subscription::parse_subscription_payload_with_hwid_stats(
+        &resolved_body,
+        Some(hwid),
+        Some(hwid),
+    )
+    .ok()?;
     let mut metadata = extract_subscription_metadata(&resolved_body, Some(hwid), Some(hwid));
     let mut user_info = None;
     for (k, v) in headers {
@@ -15526,10 +15530,13 @@ fn parse_subscription_http_response(
     }
     Some(AdaptiveFetchResult {
         body: resolved_body,
-        nodes,
+        nodes: parsed_stats.nodes,
         user_info,
         user_agent: user_agent.to_string(),
         metadata,
+        dropped_stubs: parsed_stats.dropped_stubs,
+        dropped_invalid: parsed_stats.dropped_invalid,
+        unparsed_lines: parsed_stats.unparsed_lines,
     })
 }
 

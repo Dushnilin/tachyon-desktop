@@ -451,6 +451,7 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           name: ${{ needs.prepare.outputs.release_tag }}
+          prerelease: ${{ contains(needs.prepare.outputs.release_tag, '-') }}
           body_path: release_notes.md
           generate_release_notes: false
           files: release-assets/*
